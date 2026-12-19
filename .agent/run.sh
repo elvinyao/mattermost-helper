@@ -12,8 +12,58 @@ ensure_image() {
 }
 
 case "${1:-}" in
+  cleanup)
+    CONTAINERS="$(
+      {
+        docker ps -aq --filter "ancestor=mattermost-helper-agent:py3.13" 2>/dev/null || true
+        docker ps -aq --filter "ancestor=${IMAGE}" 2>/dev/null || true
+        docker ps -aq --filter "name=^/mm-helper-dev-" 2>/dev/null || true
+        docker ps -aq --filter "name=^/mm-e2e-server$" 2>/dev/null || true
+        docker ps -aq --filter "name=^/mm-e2e-pg$" 2>/dev/null || true
+      } | awk 'NF && !seen[$0]++'
+    )"
+
+    removed_containers=0
+    if [[ -n "${CONTAINERS}" ]]; then
+      # shellcheck disable=SC2086
+      removed_containers="$({ docker rm -f ${CONTAINERS} 2>/dev/null || true; } | awk 'NF { n++ } END { print n + 0 }')"
+    fi
+
+    removed_network="no"
+    if docker network inspect "${E2E_NET}" >/dev/null 2>&1; then
+      if docker network rm "${E2E_NET}" >/dev/null 2>&1; then
+        removed_network="yes"
+      fi
+    fi
+
+    removed_image="no"
+    if docker image inspect "mattermost-helper-agent:py3.13" >/dev/null 2>&1; then
+      if docker image rm -f "mattermost-helper-agent:py3.13" >/dev/null 2>&1; then
+        removed_image="yes"
+      fi
+    fi
+
+    removed_volume="no"
+    if docker volume inspect "mattermost-helper-uv-cache" >/dev/null 2>&1; then
+      if docker volume rm -f "mattermost-helper-uv-cache" >/dev/null 2>&1; then
+        removed_volume="yes"
+      fi
+    fi
+
+    summary="removed ${removed_containers} container(s)"
+    if [[ "${removed_network}" == "yes" ]]; then summary+=", network ${E2E_NET}"; fi
+    if [[ "${removed_image}" == "yes" ]]; then summary+=", image mattermost-helper-agent:py3.13"; fi
+    if [[ "${removed_volume}" == "yes" ]]; then summary+=", volume mattermost-helper-uv-cache"; fi
+    echo "Cleanup complete: ${summary}."
+    exit 0
+    ;;
   mm-e2e-down)
     docker rm -f mm-e2e-server mm-e2e-pg >/dev/null 2>&1 || true
+    DEV_CONTAINERS="$(docker ps -aq --filter "network=${E2E_NET}" --filter "name=^/mm-helper-dev-" 2>/dev/null || true)"
+    if [[ -n "${DEV_CONTAINERS}" ]]; then
+      # shellcheck disable=SC2086
+      docker rm -f ${DEV_CONTAINERS} >/dev/null 2>&1 || true
+    fi
     docker network rm "${E2E_NET}" >/dev/null 2>&1 || true
     exit 0
     ;;
@@ -89,6 +139,37 @@ fi
 
 if [[ -n "${AGENT_NETWORK:-}" ]]; then
   DOCKER_ARGS+=(--network "${AGENT_NETWORK}")
+fi
+
+CONTAINER_NAME="${AGENT_NAME:-}"
+if [[ -z "${CONTAINER_NAME}" && -n "${AGENT_PORT:-}" ]]; then
+  CONTAINER_NAME="mm-helper-dev-${AGENT_PORT}"
+fi
+
+if [[ -n "${CONTAINER_NAME}" ]]; then
+  docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  DOCKER_ARGS+=(--name "${CONTAINER_NAME}")
+
+  CHILD_PID=""
+  cleanup_container() {
+    local sig="$1"
+    trap - HUP INT TERM
+    docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+    if [[ -n "${CHILD_PID}" ]]; then
+      kill "${CHILD_PID}" 2>/dev/null || true
+      wait "${CHILD_PID}" 2>/dev/null || true
+    fi
+    exit $((128 + sig))
+  }
+  trap 'cleanup_container 1' HUP
+  trap 'cleanup_container 2' INT
+  trap 'cleanup_container 15' TERM
+
+  docker run "${DOCKER_ARGS[@]}" "${IMAGE}" "$@" &
+  CHILD_PID=$!
+  rc=0
+  wait "${CHILD_PID}" || rc=$?
+  exit "${rc}"
 fi
 
 exec docker run "${DOCKER_ARGS[@]}" "${IMAGE}" "$@"
