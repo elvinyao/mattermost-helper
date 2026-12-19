@@ -71,19 +71,26 @@ func makePost(id, msg string, opts ...func(*model.Post)) *model.Post {
 }
 
 func TestDeepLinksAndUnitKeys(t *testing.T) {
-	web, desk := BuildDeepLinks("https://chat.example.com/", "p123", "O", "core")
+	web, desk := BuildDeepLinks("https://chat.example.com/", "p123", "O", "core", "fallback")
 	if web != "https://chat.example.com/core/pl/p123" || desk != "mattermost://chat.example.com/core/pl/p123" {
 		t.Fatalf("unexpected channel links: %s | %s", web, desk)
 	}
 
-	webDM, deskDM := BuildDeepLinks("https://chat.example.com", "p456", "D", "ignored")
-	if webDM != "https://chat.example.com/_redirect/pl/p456" || deskDM != "mattermost://chat.example.com/_redirect/pl/p456" {
-		t.Fatalf("unexpected DM links: %s | %s", webDM, deskDM)
+	// DM/GM with defaultTeamName use /<defaultTeam>/pl/<postID>.
+	webDM, deskDM := BuildDeepLinks("https://chat.example.com", "p456", "D", "", "acme")
+	if webDM != "https://chat.example.com/acme/pl/p456" || deskDM != "mattermost://chat.example.com/acme/pl/p456" {
+		t.Fatalf("unexpected DM links with defaultTeam: %s | %s", webDM, deskDM)
 	}
 
-	webGM, deskGM := BuildDeepLinks("http://mm.local:8065/sub", "p789", "G", "")
-	if webGM != "http://mm.local:8065/sub/_redirect/pl/p789" || deskGM != "mattermost://mm.local:8065/sub/_redirect/pl/p789" {
-		t.Fatalf("unexpected GM links: %s | %s", webGM, deskGM)
+	webGM, deskGM := BuildDeepLinks("http://mm.local:8065/sub", "p789", "G", "", "acme")
+	if webGM != "http://mm.local:8065/sub/acme/pl/p789" || deskGM != "mattermost://mm.local:8065/sub/acme/pl/p789" {
+		t.Fatalf("unexpected GM links with defaultTeam: %s | %s", webGM, deskGM)
+	}
+
+	// Only when both teamName and defaultTeamName are empty do we fall back to /_redirect/pl/.
+	webFallback, deskFallback := BuildDeepLinks("https://chat.example.com", "p999", "D", "", "")
+	if webFallback != "https://chat.example.com/_redirect/pl/p999" || deskFallback != "mattermost://chat.example.com/_redirect/pl/p999" {
+		t.Fatalf("unexpected empty-team fallback links: %s | %s", webFallback, deskFallback)
 	}
 
 	if got := UnitKeyForPost(&model.Post{Id: "p1", ChannelId: "c1"}, "O", ""); got != "thread:p1" {
@@ -97,6 +104,26 @@ func TestDeepLinksAndUnitKeys(t *testing.T) {
 	}
 	if got := UnitKeyForPost(&model.Post{Id: "p4", ChannelId: "dm1", RootId: "p3"}, "D", ""); got != "thread:p3" {
 		t.Fatalf("got %q", got)
+	}
+
+	// ReplyTargetRootID cases.
+	if got := ReplyTargetRootID(nil); got != "" {
+		t.Fatalf("nil item -> %q", got)
+	}
+	if got := ReplyTargetRootID(&store.Item{UnitKey: "dm:ch1", ChannelType: "D", LatestPostID: "p1"}); got != "" {
+		t.Fatalf("flat DM -> %q, want empty", got)
+	}
+	if got := ReplyTargetRootID(&store.Item{UnitKey: "dm:ch2", ChannelType: "G", LatestPostID: "p2"}); got != "" {
+		t.Fatalf("flat GM -> %q, want empty", got)
+	}
+	if got := ReplyTargetRootID(&store.Item{UnitKey: "thread:p-dm-root", ChannelType: "D", RootID: "p-dm-root", LatestPostID: "p3"}); got != "p-dm-root" {
+		t.Fatalf("threaded DM -> %q", got)
+	}
+	if got := ReplyTargetRootID(&store.Item{UnitKey: "thread:p-ch-root", ChannelType: "O", RootID: "", LatestPostID: "p-ch-root"}); got != "p-ch-root" {
+		t.Fatalf("channel root post -> %q", got)
+	}
+	if got := ReplyTargetRootID(&store.Item{UnitKey: "custom:1", ChannelType: "O", RootID: "", LatestPostID: "p-last"}); got != "p-last" {
+		t.Fatalf("fallback to latest_post_id -> %q", got)
 	}
 }
 
@@ -762,5 +789,217 @@ func TestAutoResolveLastActivityAndIdempotentOutOfOrderGuards(t *testing.T) {
 	}
 	if cur, _ := db.GetItem("dm:ch-dm-ord"); cur.State != "done" {
 		t.Fatalf("expected item to remain done, got %s", cur.State)
+	}
+}
+
+func TestMatchReplyRulePriorityKeywordsShortcodesUnicodeAndCodeStrip(t *testing.T) {
+	rules := []config.EmojiRule{
+		{Emoji: "white_check_mark", ReplyKeywords: []string{"all set"}, Action: "done", Priority: "normal", SnoozeHours: 4},
+		{Emoji: "alarm_clock", ReplyKeywords: []string{"明天再看", "明日確認"}, Action: "snooze", Priority: "normal", SnoozeHours: 4},
+		{Emoji: "hourglass_flowing_sand", ReplyKeywords: []string{"麻烦确认", "お願いします"}, Action: "waiting", Priority: "normal", SnoozeHours: 4},
+		{Emoji: "pushpin", ReplyKeywords: []string{"我看下", "確認します", "todo", "on it"}, Action: "task", Priority: "normal", Tag: "t1", SnoozeHours: 4},
+		{Emoji: "rocket", ReplyKeywords: []string{"ship"}, Action: "task", Priority: "high", Tag: "release", SnoozeHours: 4},
+	}
+
+	// Action priority: task beats snooze even though snooze appeared earlier in slice.
+	r, tok, ok := MatchReplyRule("好的，明天再看，先我看下日志", rules)
+	if !ok || r.Action != "task" || tok != "我看下" {
+		t.Fatalf("expected task/我看下 to beat snooze, got action=%q tok=%q ok=%v", r.Action, tok, ok)
+	}
+
+	// Equal action priority preserves slice order: pushpin rule before rocket rule.
+	r, tok, ok = MatchReplyRule("todo and ship today", rules)
+	if !ok || r.Tag != "t1" || tok != "todo" {
+		t.Fatalf("expected first task rule to win on tie, got %+v tok=%q ok=%v", r, tok, ok)
+	}
+
+	// ASCII single-word boundary rejects substring inside longer word.
+	if _, _, ok := MatchReplyRule("autodo list", rules); ok {
+		t.Fatalf("autodo should not match ASCII keyword todo")
+	}
+	// Multi-word ASCII phrase matches case-insensitively.
+	r, tok, ok = MatchReplyRule("Sure, I'm On It right now", rules)
+	if !ok || r.Action != "task" || tok != "on it" {
+		t.Fatalf("multi-word phrase failed: %+v tok=%q ok=%v", r, tok, ok)
+	}
+
+	// Inline :shortcode: matches case-insensitively.
+	r, tok, ok = MatchReplyRule("Please check :HOURGLASS_FLOWING_SAND:", rules)
+	if !ok || r.Action != "waiting" || tok != ":hourglass_flowing_sand:" {
+		t.Fatalf("inline shortcode failed: %+v tok=%q ok=%v", r, tok, ok)
+	}
+
+	// Common Unicode emoji symbols match.
+	unicodeCases := []struct {
+		text   string
+		action string
+		token  string
+	}{
+		{"先记下 📌", "task", "📌"},
+		{"等你回复 ⏳", "waiting", "⏳"},
+		{"等你回复 ⌛", "waiting", "⌛"},
+		{"晚点看 ⏰", "snooze", "⏰"},
+		{"处理完了 ✅", "done", "✅"},
+		{"准备发布 🚀", "task", "🚀"},
+	}
+	for _, tc := range unicodeCases {
+		gotR, gotTok, gotOK := MatchReplyRule(tc.text, rules)
+		if !gotOK || gotR.Action != tc.action || gotTok != tc.token {
+			t.Errorf("unicode %q -> (%s, %q, %v), want (%s, %q, true)", tc.text, gotR.Action, gotTok, gotOK, tc.action, tc.token)
+		}
+	}
+
+	// Code blocks, inline code, and markdown quotes are stripped before matching.
+	for _, stripped := range []string{
+		"```\n我看下\n:pushpin:\n📌\n```",
+		"Run `我看下` or `:pushpin:`",
+		"> 麻烦确认一下这个",
+	} {
+		if gotR, gotTok, gotOK := MatchReplyRule(stripped, rules); gotOK {
+			t.Errorf("code/quote %q should not match, got (%s, %q)", stripped, gotR.Action, gotTok)
+		}
+	}
+}
+
+func TestUnifiedReplyRulesOutgoingWaitingDefaultTeamAndDueAtPreservation(t *testing.T) {
+	db, ss, eng := setupEngineEnv(t)
+	eng.SetDefaultTeam("acme")
+
+	settings := ss.Load()
+	settings.EmojiRules = append(settings.EmojiRules, config.EmojiRule{
+		Emoji:         "",
+		ReplyKeywords: []string{"escalate"},
+		Action:        "task",
+		Priority:      "high",
+		Tag:           "ops",
+		SnoozeHours:   4,
+	})
+	if _, err := ss.Save(settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	dm := makeChannel("ch-dm-u", "D", testAliceID+"__"+testMeID, "Alice Lin", "")
+	chEng := defaultEngChannel()
+
+	// 1. Incoming DM gets /acme/pl/ deep link via defaultTeamName.
+	dmItem, err := eng.ProcessPost(
+		makePost("p-dm-10", "Can you verify the failover script?", func(p *model.Post) { p.ChannelId = "ch-dm-u"; p.CreateAt = 1000 }),
+		dm, aliceSender(), nil, false,
+	)
+	if err != nil || dmItem == nil {
+		t.Fatalf("DM incoming failed: %+v err=%v", dmItem, err)
+	}
+	if dmItem.WebURL != "https://chat.example.com/acme/pl/p-dm-10" || dmItem.DesktopURL != "mattermost://chat.example.com/acme/pl/p-dm-10" {
+		t.Fatalf("expected /acme/pl/ DM deep links, got web=%s desktop=%s", dmItem.WebURL, dmItem.DesktopURL)
+	}
+
+	// 2. My reply matching "我看下" upgrades existing DM reply -> task (keeping counterparty SenderName & updating preview/links).
+	asTask, err := eng.ProcessPost(
+		makePost("p-dm-11", "我看下，半小时内确认", func(p *model.Post) { p.UserId = testMeID; p.ChannelId = "ch-dm-u"; p.CreateAt = 2000 }),
+		dm, meSender(), nil, false,
+	)
+	if err != nil || asTask == nil || asTask.State != "task" || asTask.NeedsReply ||
+		asTask.LatestPostID != "p-dm-11" || asTask.SenderName != "Alice Lin" ||
+		!strings.Contains(asTask.Preview, "我看下") ||
+		asTask.WebURL != "https://chat.example.com/acme/pl/p-dm-11" {
+		t.Fatalf("reply keyword -> task failed: %+v err=%v", asTask, err)
+	}
+
+	// 3. Set due_at on task, then incoming follow-up must preserve due_at!
+	dueTS := int64(9_999_999_999_000)
+	if _, err := db.UpdateItem(asTask.UnitKey, map[string]any{"due_at": dueTS}); err != nil {
+		t.Fatalf("set due_at: %v", err)
+	}
+	afterFollow, err := eng.ProcessPost(
+		makePost("p-dm-12", "Thanks, ping me when done!", func(p *model.Post) { p.ChannelId = "ch-dm-u"; p.CreateAt = 3000 }),
+		dm, aliceSender(), nil, false,
+	)
+	if err != nil || afterFollow == nil || afterFollow.State != "task" || !afterFollow.NeedsReply ||
+		afterFollow.DueAt == nil || *afterFollow.DueAt != dueTS {
+		t.Fatalf("follow-up must preserve due_at on task: %+v err=%v", afterFollow, err)
+	}
+
+	// 4. My reply matching "麻烦确认" -> waiting (with waiting_since = post.CreateAt).
+	asWaiting, err := eng.ProcessPost(
+		makePost("p-dm-13", "改好了，麻烦确认一下结果", func(p *model.Post) { p.UserId = testMeID; p.ChannelId = "ch-dm-u"; p.CreateAt = 4000 }),
+		dm, meSender(), nil, false,
+	)
+	if err != nil || asWaiting == nil || asWaiting.State != "waiting" || asWaiting.NeedsReply ||
+		asWaiting.WaitingSince == nil || *asWaiting.WaitingSince != 4000 || asWaiting.WaitingOverdue {
+		t.Fatalf("reply keyword -> waiting failed: %+v err=%v", asWaiting, err)
+	}
+
+	// 5. My reply matching "明天再看" -> snoozed (prev_state="waiting", snooze_until > now).
+	asSnoozed, err := eng.ProcessPost(
+		makePost("p-dm-14", "先放一放，明天再看", func(p *model.Post) { p.UserId = testMeID; p.ChannelId = "ch-dm-u"; p.CreateAt = 5000 }),
+		dm, meSender(), nil, false,
+	)
+	if err != nil || asSnoozed == nil || asSnoozed.State != "snoozed" || asSnoozed.PrevState != "waiting" ||
+		asSnoozed.SnoozeUntil == nil || *asSnoozed.SnoozeUntil <= nowMs() {
+		t.Fatalf("reply keyword -> snooze failed: %+v err=%v", asSnoozed, err)
+	}
+
+	// 6. Keyword-only rule ("escalate") sets Tag="ops" and Priority="high"; ProcessReaction skips empty-emoji rules.
+	asEscalated, err := eng.ProcessPost(
+		makePost("p-dm-15", "Need to escalate this right away", func(p *model.Post) { p.UserId = testMeID; p.ChannelId = "ch-dm-u"; p.CreateAt = 6000 }),
+		dm, meSender(), nil, false,
+	)
+	if err != nil || asEscalated == nil || asEscalated.State != "task" || asEscalated.Tag != "ops" || asEscalated.Priority != "high" {
+		t.Fatalf("keyword-only rule failed: %+v err=%v", asEscalated, err)
+	}
+	if reactRes, err := eng.ProcessReaction(&model.Reaction{UserId: testMeID, PostId: "p-dm-15", EmojiName: ""}, nil, dm, nil, false, 0); err != nil || reactRes != nil {
+		t.Fatalf("empty emoji reaction should be ignored: %+v err=%v", reactRes, err)
+	}
+
+	// 7. Untracked thread reply matching "確認します" creates new task item with trigger_kind="reply_rule".
+	newThreadTask, err := eng.ProcessPost(
+		makePost("p-thr-2", "承知しました、確認します", func(p *model.Post) { p.UserId = testMeID; p.RootId = "p-thr-root"; p.CreateAt = 7000 }),
+		chEng, meSender(), nil, false,
+	)
+	if err != nil || newThreadTask == nil || newThreadTask.UnitKey != "thread:p-thr-root" ||
+		newThreadTask.State != "task" || newThreadTask.TriggerKind != "reply_rule" {
+		t.Fatalf("untracked thread reply_rule failed: %+v err=%v", newThreadTask, err)
+	}
+	msgs, _ := db.ListMessages("thread:p-thr-root", 10)
+	if len(msgs) != 1 || !msgs[0].IsMe {
+		t.Fatalf("expected my message recorded on new reply_rule item, got %+v", msgs)
+	}
+
+	// 8. Untracked thread reply matching done (✅) does NOT pollute Done!
+	if doneNew, err := eng.ProcessPost(
+		makePost("p-done-untracked", "done ✅", func(p *model.Post) { p.UserId = testMeID; p.RootId = "p-never-tracked"; p.CreateAt = 7500 }),
+		chEng, meSender(), nil, false,
+	); err != nil || doneNew != nil {
+		t.Fatalf("done rule on untracked thread should not create card: %+v err=%v", doneNew, err)
+	}
+
+	// 9. Proactive outgoing waiting root post in channel: creates waiting when TrackOutgoingWaiting=true.
+	proactive, err := eng.ProcessPost(
+		makePost("p-out-wait-1", "@alice 麻烦确认这个接口文档", func(p *model.Post) { p.UserId = testMeID; p.CreateAt = 8000 }),
+		chEng, meSender(), nil, false,
+	)
+	if err != nil || proactive == nil || proactive.UnitKey != "thread:p-out-wait-1" ||
+		proactive.State != "waiting" || proactive.TriggerKind != "reply_rule" ||
+		proactive.WaitingSince == nil || *proactive.WaitingSince != 8000 {
+		t.Fatalf("proactive outgoing waiting failed: %+v err=%v", proactive, err)
+	}
+
+	// Non-waiting root post in channel (e.g. "我看下") does NOT create an item.
+	if rootTask, err := eng.ProcessPost(
+		makePost("p-out-task-1", "我看下今天的部署计划", func(p *model.Post) { p.UserId = testMeID; p.CreateAt = 8100 }),
+		chEng, meSender(), nil, false,
+	); err != nil || rootTask != nil {
+		t.Fatalf("channel root post with task keyword should not create item: %+v err=%v", rootTask, err)
+	}
+
+	// Disabling TrackOutgoingWaiting stops proactive outgoing waiting root posts.
+	settings = ss.Load()
+	settings.TrackOutgoingWaiting = false
+	_, _ = ss.Save(settings)
+	if skipped, err := eng.ProcessPost(
+		makePost("p-out-wait-2", "@bob 麻烦确认下测试结果", func(p *model.Post) { p.UserId = testMeID; p.CreateAt = 8200 }),
+		chEng, meSender(), nil, false,
+	); err != nil || skipped != nil {
+		t.Fatalf("proactive outgoing waiting should be skipped when disabled: %+v err=%v", skipped, err)
 	}
 }

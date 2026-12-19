@@ -51,6 +51,22 @@ func (a syncAdapter) Status() any {
 	return a.m.Status()
 }
 
+func (a syncAdapter) ReplyToItem(ctx context.Context, unitKey, text string) (*web.ReplyResult, error) {
+	res, err := a.m.ReplyToItem(ctx, unitKey, text)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &web.ReplyResult{
+		Item:          res.Item,
+		PostID:        res.PostID,
+		MatchedAction: res.MatchedAction,
+		MatchedToken:  res.MatchedToken,
+	}, nil
+}
+
 type helperStack struct {
 	db          *store.DB
 	settings    *config.SettingsStore
@@ -165,7 +181,7 @@ func connectSSE(t *testing.T, baseURL string) *sseClient {
 
 	sc := &sseClient{
 		cancel: cancel,
-		events: make(chan map[string]any, 128),
+		events: make(chan map[string]any, 256),
 		done:   make(chan struct{}),
 	}
 
@@ -263,6 +279,25 @@ type itemPatchResp struct {
 	Counts map[string]int `json:"counts"`
 }
 
+type itemReplyResp struct {
+	Item          *store.Item    `json:"item"`
+	PostID        string         `json:"post_id"`
+	MatchedAction string         `json:"matched_action"`
+	MatchedToken  string         `json:"matched_token"`
+	Counts        map[string]int `json:"counts"`
+}
+
+type bulkClearFYIResp struct {
+	Cleared      int            `json:"cleared"`
+	ClearedItems []store.Item   `json:"cleared_items"`
+	Counts       map[string]int `json:"counts"`
+}
+
+type bulkRestoreResp struct {
+	Restored int            `json:"restored"`
+	Counts   map[string]int `json:"counts"`
+}
+
 func doJSON(t *testing.T, method, rawURL string, body any) (int, []byte) {
 	t.Helper()
 
@@ -306,11 +341,24 @@ func getHealth(t *testing.T, baseURL string) healthResp {
 	return out
 }
 
-func listItems(t *testing.T, baseURL, state string) itemsListResp {
+func listItemsFiltered(t *testing.T, baseURL, state, query, channel, tag string) itemsListResp {
 	t.Helper()
-	u := baseURL + "/api/items"
+	q := url.Values{}
 	if state != "" {
-		u += "?state=" + url.QueryEscape(state)
+		q.Set("state", state)
+	}
+	if query != "" {
+		q.Set("q", query)
+	}
+	if channel != "" {
+		q.Set("channel", channel)
+	}
+	if tag != "" {
+		q.Set("tag", tag)
+	}
+	u := baseURL + "/api/items"
+	if encoded := q.Encode(); encoded != "" {
+		u += "?" + encoded
 	}
 	code, raw := doJSON(t, http.MethodGet, u, nil)
 	if code != http.StatusOK {
@@ -321,6 +369,11 @@ func listItems(t *testing.T, baseURL, state string) itemsListResp {
 		t.Fatalf("decode %s: %v (raw=%s)", u, err, string(raw))
 	}
 	return out
+}
+
+func listItems(t *testing.T, baseURL, state string) itemsListResp {
+	t.Helper()
+	return listItemsFiltered(t, baseURL, state, "", "", "")
 }
 
 func getItemDetail(t *testing.T, baseURL, unitKey string) (int, *itemDetailResp) {
@@ -350,6 +403,50 @@ func patchItem(t *testing.T, baseURL, unitKey string, patch map[string]any) item
 	var out itemPatchResp
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("decode PATCH %s: %v (raw=%s)", u, err, string(raw))
+	}
+	return out
+}
+
+func replyToItem(t *testing.T, baseURL, unitKey, message string) itemReplyResp {
+	t.Helper()
+	u := baseURL + "/api/items/" + url.PathEscape(unitKey) + "/reply"
+	code, raw := doJSON(t, http.MethodPost, u, map[string]any{
+		"message": message,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("POST %s status=%d body=%s", u, code, string(raw))
+	}
+	var out itemReplyResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode POST %s: %v (raw=%s)", u, err, string(raw))
+	}
+	return out
+}
+
+func bulkClearFYI(t *testing.T, baseURL string) bulkClearFYIResp {
+	t.Helper()
+	code, raw := doJSON(t, http.MethodPost, baseURL+"/api/items/bulk-clear-fyi", nil)
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/items/bulk-clear-fyi status=%d body=%s", code, string(raw))
+	}
+	var out bulkClearFYIResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode bulk-clear-fyi: %v (raw=%s)", err, string(raw))
+	}
+	return out
+}
+
+func bulkRestore(t *testing.T, baseURL string, items []map[string]any) bulkRestoreResp {
+	t.Helper()
+	code, raw := doJSON(t, http.MethodPost, baseURL+"/api/items/bulk-restore", map[string]any{
+		"items": items,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/items/bulk-restore status=%d body=%s", code, string(raw))
+	}
+	var out bulkRestoreResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode bulk-restore: %v (raw=%s)", err, string(raw))
 	}
 	return out
 }
@@ -445,21 +542,64 @@ func assertNotCaptured(t *testing.T, baseURL, unitKey, label string) {
 	}
 }
 
+func assertDeepLinks(t *testing.T, label string, item store.Item, teamName, postID string) {
+	t.Helper()
+	wantPL := "/" + teamName + "/pl/" + postID
+	if strings.Contains(item.WebURL, "/_redirect/pl/") {
+		t.Fatalf("%s: web_url must NOT contain /_redirect/pl/, got %q", label, item.WebURL)
+	}
+	if strings.Contains(item.DesktopURL, "/_redirect/pl/") {
+		t.Fatalf("%s: desktop_url must NOT contain /_redirect/pl/, got %q", label, item.DesktopURL)
+	}
+	if !strings.Contains(item.WebURL, wantPL) {
+		t.Fatalf("%s: expected web_url to contain %q, got %q", label, wantPL, item.WebURL)
+	}
+	if !strings.HasPrefix(item.DesktopURL, "mattermost://") {
+		t.Fatalf("%s: expected desktop_url to start with mattermost://, got %q", label, item.DesktopURL)
+	}
+	if !strings.Contains(item.DesktopURL, wantPL) {
+		t.Fatalf("%s: expected desktop_url to contain %q, got %q", label, wantPL, item.DesktopURL)
+	}
+}
+
+func equalInt64Ptr(a, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func snapshotPatch(it store.Item) map[string]any {
+	return map[string]any{
+		"state":           it.State,
+		"prev_state":      it.PrevState,
+		"needs_reply":     it.NeedsReply,
+		"waiting_since":   it.WaitingSince,
+		"snooze_until":    it.SnoozeUntil,
+		"waiting_overdue": it.WaitingOverdue,
+		"unread_count":    it.UnreadCount,
+		"due_at":          it.DueAt,
+	}
+}
+
 type mmBootstrap struct {
-	mmURL          string
-	meUser         *model.User
-	aliceUser      *model.User
-	bobUser        *model.User
-	meClient       *model.Client4
-	aliceClient    *model.Client4
-	bobClient      *model.Client4
-	pat            string
-	team           *model.Team
-	chInfra        *model.Channel
-	chWatercooler  *model.Channel
-	dmAlice        *model.Channel
-	selfDM         *model.Channel
-	gmChannel      *model.Channel
+	mmURL         string
+	meUser        *model.User
+	aliceUser     *model.User
+	bobUser       *model.User
+	meClient      *model.Client4
+	aliceClient   *model.Client4
+	bobClient     *model.Client4
+	pat           string
+	team          *model.Team
+	chInfra       *model.Channel
+	chWatercooler *model.Channel
+	dmAlice       *model.Channel
+	selfDM        *model.Channel
+	gmChannel     *model.Channel
 }
 
 func bootstrapMattermost(t *testing.T, mmURL string) *mmBootstrap {
@@ -620,8 +760,8 @@ func bootstrapMattermost(t *testing.T, mmURL string) *mmBootstrap {
 		t.Fatalf("CreateGroupChannel(me, alice, bob): %v", err)
 	}
 
-	t.Logf("Bootstrapped Mattermost: team=%s chInfra=%s dmAlice=%s selfDM=%s(name=%s) gm=%s",
-		team.Name, chInfra.Id, dmAlice.Id, selfDM.Id, selfDM.Name, gmChannel.Id)
+	t.Logf("Bootstrapped Mattermost: team=%s chInfra=%s chWatercooler=%s dmAlice=%s selfDM=%s(name=%s) gm=%s",
+		team.Name, chInfra.Id, chWatercooler.Id, dmAlice.Id, selfDM.Id, selfDM.Name, gmChannel.Id)
 
 	return &mmBootstrap{
 		mmURL:         mmURL,
@@ -647,7 +787,7 @@ func TestLiveMattermostEndToEnd(t *testing.T) {
 		mmURL = defaultE2EURL
 	}
 
-	// Step 1: Bootstrap real Mattermost instance, users, real PAT, team, channels, DMs, GM.
+	// Bootstrap real Mattermost instance, users, real PAT, team, channels, DMs, GM.
 	mm := bootstrapMattermost(t, mmURL)
 
 	// Prepare data dir: reuse MM_E2E_KEEP_DATA_DIR if provided so coordinator can inspect live UI afterwards.
@@ -666,74 +806,6 @@ func TestLiveMattermostEndToEnd(t *testing.T) {
 		dataDir = t.TempDir()
 	}
 
-	// Step 2: Start Mattermost Helper stack UNCONFIGURED and assert sync.state == "unconfigured".
-	stack := startHelperStack(t, dataDir)
-	defer stack.Close()
-
-	waitUntil(t, 5*time.Second, "initial unconfigured health state", func() (bool, string) {
-		h := getHealth(t, stack.server.URL)
-		if !h.OK {
-			return false, "ok=false"
-		}
-		return h.Sync.State == "unconfigured", fmt.Sprintf("state=%q", h.Sync.State)
-	})
-	t.Log("PASS Step 2: Helper started unconfigured (sync.state == unconfigured)")
-
-	// Step 3: Settings hot-reload connection via PUT /api/connection with real PAT.
-	verifySSL := true
-	code, rawPut := doJSON(t, http.MethodPut, stack.server.URL+"/api/connection", map[string]any{
-		"mm_url":     mm.mmURL,
-		"mm_token":   mm.pat,
-		"verify_ssl": verifySSL,
-	})
-	if code != http.StatusOK {
-		t.Fatalf("PUT /api/connection status=%d body=%s", code, string(rawPut))
-	}
-	if strings.Contains(string(rawPut), mm.pat) {
-		t.Fatalf("PUT /api/connection leaked raw PAT in response!")
-	}
-
-	code, rawConn := doJSON(t, http.MethodGet, stack.server.URL+"/api/connection", nil)
-	if code != http.StatusOK {
-		t.Fatalf("GET /api/connection status=%d body=%s", code, string(rawConn))
-	}
-	if strings.Contains(string(rawConn), mm.pat) {
-		t.Fatalf("GET /api/connection leaked raw PAT in response!")
-	}
-	var connView config.ConnectionView
-	if err := json.Unmarshal(rawConn, &connView); err != nil {
-		t.Fatalf("decode GET /api/connection: %v", err)
-	}
-	if !connView.HasToken {
-		t.Fatalf("expected has_token=true, got false")
-	}
-	if connView.TokenHint != config.MaskToken(mm.pat) || !strings.HasPrefix(connView.TokenHint, "••••") {
-		t.Fatalf("unexpected token_hint=%q (expected %q)", connView.TokenHint, config.MaskToken(mm.pat))
-	}
-	if connView.Source != "settings" {
-		t.Fatalf("expected source=settings, got %q", connView.Source)
-	}
-	if connView.MMURL != mm.mmURL {
-		t.Fatalf("expected mm_url=%q, got %q", mm.mmURL, connView.MMURL)
-	}
-	if fi, statErr := os.Stat(filepath.Join(dataDir, "connection.json")); statErr != nil {
-		t.Fatalf("stat connection.json: %v", statErr)
-	} else if perm := fi.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected connection.json mode 0600, got %o", perm)
-	}
-
-	// Poll /api/health until sync.state == "connected" and sync.me.username == me.Username.
-	health := waitForConnected(t, stack.server.URL, mm.meUser.Username)
-	t.Logf("PASS Step 3a: Hot-reload connected to live Mattermost as @%s (id=%s)", health.Sync.Me.Username, health.Sync.Me.ID)
-
-	// Connect real SSE client to GET /api/events and verify initial connected event.
-	sse := connectSSE(t, stack.server.URL)
-	defer sse.Close()
-	sse.WaitFor(t, 5*time.Second, "initial SSE connected event", func(ev map[string]any) bool {
-		return ev["type"] == "connected"
-	})
-	t.Log("PASS Step 3b: SSE client connected to /api/events")
-
 	ctx := context.Background()
 	createPost := func(client *model.Client4, post *model.Post) *model.Post {
 		t.Helper()
@@ -743,278 +815,6 @@ func TestLiveMattermostEndToEnd(t *testing.T) {
 		}
 		return p
 	}
-
-	// =========================================================================
-	// S1 — Live DM
-	// =========================================================================
-	dmPost := createPost(mm.aliceClient, &model.Post{
-		ChannelId: mm.dmAlice.Id,
-		Message:   "Hey, can you review the Q3 rollout plan today?",
-	})
-	dmUnitKey := "dm:" + mm.dmAlice.Id
-	dmDetail := waitForItem(t, stack.server.URL, dmUnitKey, "S1 live DM item", func(it *store.Item) (bool, string) {
-		return it.State == "reply" && it.TriggerKind == "dm" && it.LatestPostID == dmPost.Id, "waiting for DM"
-	})
-	if !strings.Contains(dmDetail.Item.DesktopURL, "/_redirect/pl/") {
-		t.Fatalf("S1: expected desktop_url to contain /_redirect/pl/, got %q", dmDetail.Item.DesktopURL)
-	}
-	if !strings.HasPrefix(dmDetail.Item.DesktopURL, "mattermost://") {
-		t.Fatalf("S1: expected mattermost:// desktop_url, got %q", dmDetail.Item.DesktopURL)
-	}
-	if dmDetail.Item.SenderName != "Alice Wang" {
-		t.Fatalf("S1: expected sender_name=%q, got %q", "Alice Wang", dmDetail.Item.SenderName)
-	}
-	if dmDetail.Item.ChannelName != mm.aliceUser.Username {
-		t.Fatalf("S1: expected DM channel_name=%q (not raw user1__user2), got %q", mm.aliceUser.Username, dmDetail.Item.ChannelName)
-	}
-	if len(dmDetail.Messages) == 0 {
-		t.Fatalf("S1: expected stored DM message in detail response")
-	}
-	replyList := listItems(t, stack.server.URL, "reply")
-	foundDMInList := false
-	for _, it := range replyList.Items {
-		if it.UnitKey == dmUnitKey {
-			foundDMInList = true
-			break
-		}
-	}
-	if !foundDMInList {
-		t.Fatalf("S1: expected %q in GET /api/items?state=reply, got %+v", dmUnitKey, replyList.Items)
-	}
-	sse.WaitFor(t, 5*time.Second, "S1 SSE refresh for DM", func(ev map[string]any) bool {
-		return ev["type"] == "refresh" && ev["unit_key"] == dmUnitKey
-	})
-	t.Logf("PASS S1: Live DM arrived in reply (unit_key=%s desktop_url=%s) + SSE refresh received", dmUnitKey, dmDetail.Item.DesktopURL)
-
-	// =========================================================================
-	// S2 — Self-DM ignored
-	// =========================================================================
-	_ = createPost(mm.meClient, &model.Post{
-		ChannelId: mm.selfDM.Id,
-		Message:   "Private scratchpad reminder for myself",
-	})
-	selfDMKey := "dm:" + mm.selfDM.Id
-
-	// =========================================================================
-	// S3 — Live GM
-	// =========================================================================
-	gmPost := createPost(mm.aliceClient, &model.Post{
-		ChannelId: mm.gmChannel.Id,
-		Message:   "Syncing with both of you on the database migration window",
-	})
-	gmUnitKey := "dm:" + mm.gmChannel.Id
-	gmDetail := waitForItem(t, stack.server.URL, gmUnitKey, "S3 live GM item", func(it *store.Item) (bool, string) {
-		return it.State == "reply" && it.TriggerKind == "gm" && it.LatestPostID == gmPost.Id, "waiting for GM"
-	})
-	if !strings.Contains(gmDetail.Item.DesktopURL, "/_redirect/pl/") {
-		t.Fatalf("S3: expected GM desktop_url to contain /_redirect/pl/, got %q", gmDetail.Item.DesktopURL)
-	}
-	// Now that S3 arrived over the same WS stream after S2, verify S2 was never captured!
-	assertNotCaptured(t, stack.server.URL, selfDMKey, "S2 Self-DM")
-	for _, it := range listItems(t, stack.server.URL, "").Items {
-		if it.ChannelID == mm.selfDM.Id {
-			t.Fatalf("S2: Self-DM channel appeared in items list: %+v", it)
-		}
-	}
-	t.Logf("PASS S2: Self-DM (%s) ignored", selfDMKey)
-	t.Logf("PASS S3: Live GM arrived in reply (unit_key=%s trigger_kind=%s)", gmUnitKey, gmDetail.Item.TriggerKind)
-
-	// =========================================================================
-	// S4 — Channel @me mention
-	// =========================================================================
-	mentionPost := createPost(mm.aliceClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		Message:   fmt.Sprintf("@%s check pgbouncer pool", mm.meUser.Username),
-	})
-	mentionKey := "thread:" + mentionPost.Id
-	mentionDetail := waitForItem(t, stack.server.URL, mentionKey, "S4 channel @me mention", func(it *store.Item) (bool, string) {
-		return it.State == "reply" && it.TriggerKind == "mention", "waiting for mention"
-	})
-	expectedTeamPL := "/" + mm.team.Name + "/pl/"
-	if !strings.Contains(mentionDetail.Item.DesktopURL, expectedTeamPL) {
-		t.Fatalf("S4: expected desktop_url to contain %q, got %q", expectedTeamPL, mentionDetail.Item.DesktopURL)
-	}
-	if mentionDetail.Item.TeamName != mm.team.Name {
-		t.Fatalf("S4: expected team_name=%q, got %q", mm.team.Name, mentionDetail.Item.TeamName)
-	}
-	if mentionDetail.Item.ChannelName != "Platform Infra" {
-		t.Fatalf("S4: expected channel_name=%q, got %q", "Platform Infra", mentionDetail.Item.ChannelName)
-	}
-	if len(mentionDetail.Messages) == 0 {
-		t.Fatalf("S4: expected stored mention message in detail response")
-	}
-	t.Logf("PASS S4: Channel @me mention arrived in reply (unit_key=%s desktop_url=%s)", mentionKey, mentionDetail.Item.DesktopURL)
-
-	// =========================================================================
-	// S5 — Code-block @me exclusion
-	// =========================================================================
-	codePost := createPost(mm.aliceClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		Message:   fmt.Sprintf("Sample config block:\n```\nreviewer = @%s\n```", mm.meUser.Username),
-	})
-	codeKey := "thread:" + codePost.Id
-
-	// =========================================================================
-	// S6 — post_edited adding @me
-	// =========================================================================
-	editPost := createPost(mm.aliceClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		Message:   "deploy started",
-	})
-	editKey := "thread:" + editPost.Id
-
-	// Brief wait to let both S5 and initial S6 WS events pass through, then assert neither was captured.
-	time.Sleep(1200 * time.Millisecond)
-	assertNotCaptured(t, stack.server.URL, codeKey, "S5 code-block @me")
-	assertNotCaptured(t, stack.server.URL, editKey, "S6 pre-edit post")
-
-	// Edit S6 post via real Mattermost UpdatePost to add @me.
-	editedCopy := editPost.Clone()
-	editedCopy.Message = fmt.Sprintf("deploy started @%s", mm.meUser.Username)
-	if _, _, err := mm.aliceClient.UpdatePost(ctx, editPost.Id, editedCopy); err != nil {
-		t.Fatalf("S6 UpdatePost: %v", err)
-	}
-	editDetail := waitForItem(t, stack.server.URL, editKey, "S6 post_edited adding @me", func(it *store.Item) (bool, string) {
-		return it.State == "reply" && it.TriggerKind == "mention" && strings.Contains(it.Preview, "@"+mm.meUser.Username), "waiting for edited mention"
-	})
-	// Re-check S5 after S6 succeeded over WS.
-	assertNotCaptured(t, stack.server.URL, codeKey, "S5 code-block @me (post-S6 check)")
-	t.Logf("PASS S5: Code-block @me excluded (%s)", codeKey)
-	t.Logf("PASS S6: post_edited adding @me captured in reply (unit_key=%s preview=%q)", editKey, editDetail.Item.Preview)
-
-	// =========================================================================
-	// S7 — @all -> fyi & VIP escalation
-	// =========================================================================
-	allPost := createPost(mm.aliceClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		Message:   "@all weekly maintenance notice",
-	})
-	allKey := "thread:" + allPost.Id
-	allDetail := waitForItem(t, stack.server.URL, allKey, "S7 @all -> fyi", func(it *store.Item) (bool, string) {
-		return it.State == "fyi" && it.TriggerKind == "broadcast", "waiting for @all fyi"
-	})
-	if allDetail.Item.Priority != "normal" {
-		t.Fatalf("S7: expected @all from non-VIP to have priority=normal, got %q", allDetail.Item.Priority)
-	}
-
-	// Update settings: add bob to vip_users and set language to "ja".
-	curSettings := getSettings(t, stack.server.URL)
-	curSettings.VIPUsers = []string{mm.bobUser.Username}
-	curSettings.Language = "ja"
-	savedSettings := putSettings(t, stack.server.URL, curSettings)
-	if savedSettings.Language != "ja" || len(savedSettings.VIPUsers) != 1 || savedSettings.VIPUsers[0] != mm.bobUser.Username {
-		t.Fatalf("S7: PUT /api/settings returned unexpected settings: %+v", savedSettings)
-	}
-
-	vipPost := createPost(mm.bobClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		Message:   "@channel urgent prod incident",
-	})
-	vipKey := "thread:" + vipPost.Id
-	vipDetail := waitForItem(t, stack.server.URL, vipKey, "S7 VIP @channel -> reply high", func(it *store.Item) (bool, string) {
-		return it.State == "reply" && it.Priority == "high" && it.TriggerKind == "broadcast", "waiting for VIP escalation"
-	})
-	t.Logf("PASS S7: @all -> fyi (%s), VIP @channel -> reply high (%s, language=ja)", allKey, vipDetail.Item.UnitKey)
-
-	// =========================================================================
-	// S8 — Tracked Thread follow-up + Polite closing filter
-	// =========================================================================
-	schemaRoot := createPost(mm.aliceClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		Message:   "API schema draft",
-	})
-	schemaKey := "thread:" + schemaRoot.Id
-	time.Sleep(600 * time.Millisecond)
-	assertNotCaptured(t, stack.server.URL, schemaKey, "S8 unmentioned root post")
-
-	// `me` replies in thread -> starts tracking thread.
-	time.Sleep(100 * time.Millisecond)
-	_ = createPost(mm.meClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		RootId:    schemaRoot.Id,
-		Message:   "Thanks, I will review the nullable columns shortly.",
-	})
-
-	// Wait briefly to ensure strictly increasing CreateAt and WS processing of me's reply.
-	time.Sleep(500 * time.Millisecond)
-
-	// `alice` replies polite closing "收到" -> must NOT trigger reply.
-	_ = createPost(mm.aliceClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		RootId:    schemaRoot.Id,
-		Message:   "收到",
-	})
-	time.Sleep(1000 * time.Millisecond)
-	assertNotCaptured(t, stack.server.URL, schemaKey, "S8 polite closing '收到'")
-
-	// `alice` replies with a real question (no @me) -> must wake up in reply (trigger_kind == "thread").
-	time.Sleep(100 * time.Millisecond)
-	questionReply := createPost(mm.aliceClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		RootId:    schemaRoot.Id,
-		Message:   "能确认一下字段类型吗？",
-	})
-	schemaDetail := waitForItem(t, stack.server.URL, schemaKey, "S8 tracked thread follow-up", func(it *store.Item) (bool, string) {
-		return it.State == "reply" && it.TriggerKind == "thread" && it.LatestPostID == questionReply.Id, "waiting for tracked thread reply"
-	})
-	t.Logf("PASS S8: Tracked thread ignored '收到' and woke up on follow-up (unit_key=%s trigger_kind=%s)", schemaKey, schemaDetail.Item.TriggerKind)
-
-	// =========================================================================
-	// S9 — Reply auto-resolve vs Task decoupling
-	// =========================================================================
-	// Part A: `me` replies in DM with alice -> DM item auto-transitions reply -> done.
-	time.Sleep(100 * time.Millisecond)
-	_ = createPost(mm.meClient, &model.Post{
-		ChannelId: mm.dmAlice.Id,
-		Message:   "Reviewed and approved the Q3 rollout plan!",
-	})
-	waitForItem(t, stack.server.URL, dmUnitKey, "S9 DM auto-resolve to done", func(it *store.Item) (bool, string) {
-		return it.State == "done" && !it.NeedsReply && it.UnreadCount == 0, "waiting for DM auto-resolve"
-	})
-
-	// Part B: Move tracked thread item to `task` (and clear needs_reply first so we verify false -> true -> false).
-	patchedTask := patchItem(t, stack.server.URL, schemaKey, map[string]any{
-		"state":       "task",
-		"needs_reply": false,
-	})
-	if patchedTask.Item.State != "task" || patchedTask.Item.NeedsReply {
-		t.Fatalf("S9: expected state=task needs_reply=false after PATCH, got %+v", patchedTask.Item)
-	}
-
-	// `alice` replies again -> needs_reply becomes true, state stays task.
-	time.Sleep(100 * time.Millisecond)
-	aliceTaskReply := createPost(mm.aliceClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		RootId:    schemaRoot.Id,
-		Message:   "还有超时配置也请确认一下？",
-	})
-	waitForItem(t, stack.server.URL, schemaKey, "S9 task needs_reply=true on colleague reply", func(it *store.Item) (bool, string) {
-		return it.State == "task" && it.NeedsReply && it.LatestPostID == aliceTaskReply.Id, "waiting for task needs_reply=true"
-	})
-
-	// `me` replies in thread -> needs_reply clears to false, state STAYS task.
-	time.Sleep(100 * time.Millisecond)
-	_ = createPost(mm.meClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		RootId:    schemaRoot.Id,
-		Message:   "超时配置保持 30 秒即可。",
-	})
-	waitForItem(t, stack.server.URL, schemaKey, "S9 task stays task with needs_reply=false on my reply", func(it *store.Item) (bool, string) {
-		return it.State == "task" && !it.NeedsReply && it.UnreadCount == 0, "waiting for task needs_reply=false"
-	})
-	t.Logf("PASS S9: DM auto-resolved reply->done; Task flipped needs_reply false->true->false while staying task")
-
-	// =========================================================================
-	// S10 — Live Custom Emoji triggers (reaction_added)
-	// =========================================================================
-	authPost := createPost(mm.aliceClient, &model.Post{
-		ChannelId: mm.chInfra.Id,
-		Message:   "Refactor auth middleware",
-	})
-	authKey := "thread:" + authPost.Id
-	time.Sleep(600 * time.Millisecond)
-	assertNotCaptured(t, stack.server.URL, authKey, "S10 unmentioned auth post")
-
 	saveReaction := func(postID, emoji string) {
 		t.Helper()
 		_, _, err := mm.meClient.SaveReaction(ctx, &model.Reaction{
@@ -1027,40 +827,417 @@ func TestLiveMattermostEndToEnd(t *testing.T) {
 		}
 	}
 
-	// pushpin -> task
+	// =========================================================================
+	// TC-01 — Zero-config start & Settings Hot-Reconnect
+	// =========================================================================
+	stack := startHelperStack(t, dataDir)
+	defer stack.Close()
+
+	waitUntil(t, 5*time.Second, "TC-01 initial unconfigured health state", func() (bool, string) {
+		h := getHealth(t, stack.server.URL)
+		if !h.OK {
+			return false, "ok=false"
+		}
+		return h.Sync.State == "unconfigured", fmt.Sprintf("state=%q", h.Sync.State)
+	})
+
+	// Connect SSE before hot-reconnect so we observe live SSE connected + refresh events.
+	sse := connectSSE(t, stack.server.URL)
+	defer sse.Close()
+	sse.WaitFor(t, 5*time.Second, "TC-01 initial SSE connected event", func(ev map[string]any) bool {
+		return ev["type"] == "connected"
+	})
+
+	code, rawPut := doJSON(t, http.MethodPut, stack.server.URL+"/api/connection", map[string]any{
+		"mm_url":     mm.mmURL,
+		"mm_token":   mm.pat,
+		"verify_ssl": true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("TC-01: PUT /api/connection status=%d body=%s", code, string(rawPut))
+	}
+	if strings.Contains(string(rawPut), mm.pat) {
+		t.Fatalf("TC-01: PUT /api/connection leaked raw PAT in response!")
+	}
+
+	code, rawConn := doJSON(t, http.MethodGet, stack.server.URL+"/api/connection", nil)
+	if code != http.StatusOK {
+		t.Fatalf("TC-01: GET /api/connection status=%d body=%s", code, string(rawConn))
+	}
+	if strings.Contains(string(rawConn), mm.pat) {
+		t.Fatalf("TC-01: GET /api/connection leaked raw PAT in response!")
+	}
+	var connView config.ConnectionView
+	if err := json.Unmarshal(rawConn, &connView); err != nil {
+		t.Fatalf("TC-01: decode GET /api/connection: %v", err)
+	}
+	if !connView.HasToken {
+		t.Fatalf("TC-01: expected has_token=true, got false")
+	}
+	if connView.TokenHint != config.MaskToken(mm.pat) || !strings.HasPrefix(connView.TokenHint, "••••") {
+		t.Fatalf("TC-01: unexpected token_hint=%q (expected %q)", connView.TokenHint, config.MaskToken(mm.pat))
+	}
+	if connView.Source != "settings" {
+		t.Fatalf("TC-01: expected source=settings, got %q", connView.Source)
+	}
+	if connView.MMURL != mm.mmURL {
+		t.Fatalf("TC-01: expected mm_url=%q, got %q", mm.mmURL, connView.MMURL)
+	}
+	if fi, statErr := os.Stat(filepath.Join(dataDir, "connection.json")); statErr != nil {
+		t.Fatalf("TC-01: stat connection.json: %v", statErr)
+	} else if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("TC-01: expected connection.json mode 0600, got %o", perm)
+	}
+
+	health := waitForConnected(t, stack.server.URL, mm.meUser.Username)
+	sse.WaitFor(t, 5*time.Second, "TC-01 SSE refresh on connection_updated", func(ev map[string]any) bool {
+		return ev["type"] == "refresh" && ev["reason"] == "connection_updated"
+	})
+	t.Logf("PASS TC-01: Zero-config -> hot-reconnect connected as @%s (token_hint=%s, mode=0600, SSE connected+refresh verified)",
+		health.Sync.Me.Username, connView.TokenHint)
+
+	// =========================================================================
+	// TC-02 — Deep Links Fix (/<default_team>/pl/<post_id>) + Live DM / GM / Self-DM
+	// =========================================================================
+	dmPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.dmAlice.Id,
+		Message:   "Hey, can you review the Q3 rollout plan today?",
+	})
+	dmUnitKey := "dm:" + mm.dmAlice.Id
+	dmDetail := waitForItem(t, stack.server.URL, dmUnitKey, "TC-02 live DM item", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.TriggerKind == "dm" && it.LatestPostID == dmPost.Id, "waiting for DM"
+	})
+	assertDeepLinks(t, "TC-02 DM", dmDetail.Item, mm.team.Name, dmPost.Id)
+	if dmDetail.Item.SenderName != "Alice Wang" {
+		t.Fatalf("TC-02: expected DM sender_name=%q, got %q", "Alice Wang", dmDetail.Item.SenderName)
+	}
+	if dmDetail.Item.ChannelName != mm.aliceUser.Username {
+		t.Fatalf("TC-02: expected DM channel_name=%q (not raw user1__user2), got %q", mm.aliceUser.Username, dmDetail.Item.ChannelName)
+	}
+	if len(dmDetail.Messages) == 0 {
+		t.Fatalf("TC-02: expected stored DM message in detail response")
+	}
+	sse.WaitFor(t, 5*time.Second, "TC-02 SSE refresh for DM", func(ev map[string]any) bool {
+		return ev["type"] == "refresh" && ev["unit_key"] == dmUnitKey
+	})
+
+	// HTTP GET the DM web_url against real Mattermost and confirm HTTP 200 (not 404!).
+	noRedirectClient := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	plReq, err := http.NewRequestWithContext(ctx, http.MethodGet, dmDetail.Item.WebURL, nil)
+	if err != nil {
+		t.Fatalf("TC-02: build GET %s: %v", dmDetail.Item.WebURL, err)
+	}
+	plResp, err := noRedirectClient.Do(plReq)
+	if err != nil {
+		t.Fatalf("TC-02: HTTP GET DM web_url %s failed: %v", dmDetail.Item.WebURL, err)
+	}
+	_, _ = io.ReadAll(plResp.Body)
+	_ = plResp.Body.Close()
+	if plResp.StatusCode != http.StatusOK {
+		t.Fatalf("TC-02: expected HTTP 200 from live Mattermost for DM web_url %s, got status=%d location=%q",
+			dmDetail.Item.WebURL, plResp.StatusCode, plResp.Header.Get("Location"))
+	}
+
+	// Self-DM must never be captured.
+	_ = createPost(mm.meClient, &model.Post{
+		ChannelId: mm.selfDM.Id,
+		Message:   "Private scratchpad reminder for myself",
+	})
+	selfDMKey := "dm:" + mm.selfDM.Id
+
+	// Live GM must arrive in reply with /<default_team>/pl/<post_id> deep links.
+	gmPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.gmChannel.Id,
+		Message:   "Syncing with both of you on the database migration window",
+	})
+	gmUnitKey := "dm:" + mm.gmChannel.Id
+	gmDetail := waitForItem(t, stack.server.URL, gmUnitKey, "TC-02 live GM item", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.TriggerKind == "gm" && it.LatestPostID == gmPost.Id, "waiting for GM"
+	})
+	assertDeepLinks(t, "TC-02 GM", gmDetail.Item, mm.team.Name, gmPost.Id)
+
+	// Confirm Self-DM was ignored after GM arrived over the same WS stream.
+	assertNotCaptured(t, stack.server.URL, selfDMKey, "TC-02 Self-DM")
+	for _, it := range listItems(t, stack.server.URL, "").Items {
+		if it.ChannelID == mm.selfDM.Id {
+			t.Fatalf("TC-02: Self-DM channel appeared in items list: %+v", it)
+		}
+	}
+	t.Logf("PASS TC-02: DM (%s -> HTTP 200) & GM (%s) deep links use /%s/pl/ (zero /_redirect/pl/); Self-DM ignored",
+		dmDetail.Item.WebURL, gmDetail.Item.WebURL, mm.team.Name)
+
+	// =========================================================================
+	// TC-03 — Channel @me, Code-Block Exclusion, post_edited Adding @me
+	// =========================================================================
+	mentionPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   fmt.Sprintf("@%s check pgbouncer pool", mm.meUser.Username),
+	})
+	mentionKey := "thread:" + mentionPost.Id
+	mentionDetail := waitForItem(t, stack.server.URL, mentionKey, "TC-03 channel @me mention", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.TriggerKind == "mention", "waiting for mention"
+	})
+	assertDeepLinks(t, "TC-03 mention", mentionDetail.Item, mm.team.Name, mentionPost.Id)
+	if mentionDetail.Item.TeamName != mm.team.Name {
+		t.Fatalf("TC-03: expected team_name=%q, got %q", mm.team.Name, mentionDetail.Item.TeamName)
+	}
+	if mentionDetail.Item.ChannelName != "Platform Infra" {
+		t.Fatalf("TC-03: expected channel_name=%q, got %q", "Platform Infra", mentionDetail.Item.ChannelName)
+	}
+	if len(mentionDetail.Messages) == 0 {
+		t.Fatalf("TC-03: expected stored mention message in detail response")
+	}
+
+	// Code-block @me exclusion.
+	codePost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   fmt.Sprintf("Sample config block:\n```\nreviewer = @%s\n```", mm.meUser.Username),
+	})
+	codeKey := "thread:" + codePost.Id
+
+	// Uncaptured post edited via UpdatePost to add @me.
+	editPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   "deploy started",
+	})
+	editKey := "thread:" + editPost.Id
+
+	time.Sleep(1200 * time.Millisecond)
+	assertNotCaptured(t, stack.server.URL, codeKey, "TC-03 code-block @me")
+	assertNotCaptured(t, stack.server.URL, editKey, "TC-03 pre-edit post")
+
+	editedCopy := editPost.Clone()
+	editedCopy.Message = fmt.Sprintf("deploy started @%s", mm.meUser.Username)
+	if _, _, err := mm.aliceClient.UpdatePost(ctx, editPost.Id, editedCopy); err != nil {
+		t.Fatalf("TC-03 UpdatePost: %v", err)
+	}
+	editDetail := waitForItem(t, stack.server.URL, editKey, "TC-03 post_edited adding @me", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.TriggerKind == "mention" && strings.Contains(it.Preview, "@"+mm.meUser.Username), "waiting for edited mention"
+	})
+	assertDeepLinks(t, "TC-03 edited mention", editDetail.Item, mm.team.Name, editPost.Id)
+	assertNotCaptured(t, stack.server.URL, codeKey, "TC-03 code-block @me (post-edit check)")
+	t.Logf("PASS TC-03: Channel @me (%s), code-block @me excluded, post_edited adding @me captured (%s)", mentionKey, editKey)
+
+	// =========================================================================
+	// TC-04 — @all/@channel FYI Noise Reduction vs VIP Escalation
+	// =========================================================================
+	allPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   "@all weekly maintenance notice",
+	})
+	allKey := "thread:" + allPost.Id
+	allDetail := waitForItem(t, stack.server.URL, allKey, "TC-04 @all -> fyi", func(it *store.Item) (bool, string) {
+		return it.State == "fyi" && it.TriggerKind == "broadcast", "waiting for @all fyi"
+	})
+	if allDetail.Item.Priority != "normal" {
+		t.Fatalf("TC-04: expected @all from non-VIP to have priority=normal, got %q", allDetail.Item.Priority)
+	}
+
+	curSettings := getSettings(t, stack.server.URL)
+	curSettings.VIPUsers = []string{mm.bobUser.Username}
+	savedSettings := putSettings(t, stack.server.URL, curSettings)
+	if len(savedSettings.VIPUsers) != 1 || savedSettings.VIPUsers[0] != mm.bobUser.Username {
+		t.Fatalf("TC-04: PUT /api/settings returned unexpected vip_users: %+v", savedSettings.VIPUsers)
+	}
+
+	vipPost := createPost(mm.bobClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   "@channel urgent prod incident",
+	})
+	vipKey := "thread:" + vipPost.Id
+	vipDetail := waitForItem(t, stack.server.URL, vipKey, "TC-04 VIP @channel -> reply high", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.Priority == "high" && it.TriggerKind == "broadcast", "waiting for VIP escalation"
+	})
+	t.Logf("PASS TC-04: @all -> fyi (%s), VIP @channel -> reply high (%s)", allKey, vipDetail.Item.UnitKey)
+
+	// =========================================================================
+	// TC-05 — Tracked Thread Follow-up + Polite Closing Filter
+	// =========================================================================
+	schemaRoot := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   "API schema draft",
+	})
+	schemaKey := "thread:" + schemaRoot.Id
+	time.Sleep(600 * time.Millisecond)
+	assertNotCaptured(t, stack.server.URL, schemaKey, "TC-05 unmentioned root post")
+
+	time.Sleep(100 * time.Millisecond)
+	_ = createPost(mm.meClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		RootId:    schemaRoot.Id,
+		Message:   "Thanks, I will review the nullable columns shortly.",
+	})
+	time.Sleep(500 * time.Millisecond)
+
+	// Polite closing "收到" must NOT trigger/reopen.
+	_ = createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		RootId:    schemaRoot.Id,
+		Message:   "收到",
+	})
+	time.Sleep(1000 * time.Millisecond)
+	assertNotCaptured(t, stack.server.URL, schemaKey, "TC-05 polite closing '收到'")
+
+	// Real question wakes up in reply (trigger_kind == "thread").
+	time.Sleep(100 * time.Millisecond)
+	questionReply := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		RootId:    schemaRoot.Id,
+		Message:   "能确认一下字段类型吗？",
+	})
+	schemaDetail := waitForItem(t, stack.server.URL, schemaKey, "TC-05 tracked thread follow-up", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.TriggerKind == "thread" && it.LatestPostID == questionReply.Id, "waiting for tracked thread reply"
+	})
+	t.Logf("PASS TC-05: Tracked thread ignored '收到' and woke up on follow-up (%s, trigger=%s)", schemaKey, schemaDetail.Item.TriggerKind)
+
+	// =========================================================================
+	// TC-06 — Unified Trigger Rules (Reply Keywords OR Inline Emoji)
+	// =========================================================================
+	// 1) Reply keyword "我看下" -> task (NOT done!) with needs_reply=false.
+	slowPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   fmt.Sprintf("@%s 需要排查慢查询", mm.meUser.Username),
+	})
+	slowKey := "thread:" + slowPost.Id
+	waitForItem(t, stack.server.URL, slowKey, "TC-06.1 initial @me slow query", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.NeedsReply, "waiting for initial reply item"
+	})
+	time.Sleep(120 * time.Millisecond)
+	slowReply := createPost(mm.meClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		RootId:    slowPost.Id,
+		Message:   "收到，下午我看下",
+	})
+	slowDetail := waitForItem(t, stack.server.URL, slowKey, "TC-06.1 reply keyword '我看下' -> task", func(it *store.Item) (bool, string) {
+		return it.State == "task" && !it.NeedsReply && it.UnreadCount == 0 && it.LatestPostID == slowReply.Id, "waiting for task transition"
+	})
+
+	// 2) Reply keyword "麻烦确认" -> waiting with waiting_since != nil.
+	relPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   fmt.Sprintf("@%s 请确认发布时间", mm.meUser.Username),
+	})
+	relKey := "thread:" + relPost.Id
+	waitForItem(t, stack.server.URL, relKey, "TC-06.2 initial @me release time", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.NeedsReply, "waiting for initial reply item"
+	})
+	time.Sleep(120 * time.Millisecond)
+	relReply := createPost(mm.meClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		RootId:    relPost.Id,
+		Message:   "麻烦确认一下回滚窗口",
+	})
+	relDetail := waitForItem(t, stack.server.URL, relKey, "TC-06.2 reply keyword '麻烦确认' -> waiting", func(it *store.Item) (bool, string) {
+		return it.State == "waiting" && it.WaitingSince != nil && !it.NeedsReply && it.LatestPostID == relReply.Id, "waiting for waiting transition"
+	})
+
+	// 3) Inline Unicode emoji 📌 matching pushpin -> task.
+	designPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   fmt.Sprintf("@%s 设计稿评审", mm.meUser.Username),
+	})
+	designKey := "thread:" + designPost.Id
+	waitForItem(t, stack.server.URL, designKey, "TC-06.3 initial @me design review", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.NeedsReply, "waiting for initial reply item"
+	})
+	time.Sleep(120 * time.Millisecond)
+	designReply := createPost(mm.meClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		RootId:    designPost.Id,
+		Message:   "承知しました 📌",
+	})
+	designDetail := waitForItem(t, stack.server.URL, designKey, "TC-06.3 inline emoji 📌 -> task", func(it *store.Item) (bool, string) {
+		return it.State == "task" && !it.NeedsReply && it.LatestPostID == designReply.Id, "waiting for inline emoji task transition"
+	})
+	t.Logf("PASS TC-06: Unified reply rules verified ('我看下'->%s, '麻烦确认'->%s waiting_since=%d, '📌'->%s)",
+		slowDetail.Item.State, relDetail.Item.State, *relDetail.Item.WaitingSince, designDetail.Item.State)
+
+	// =========================================================================
+	// TC-07 — Proactive Outgoing Waiting Tracking (track_outgoing_waiting)
+	// =========================================================================
+	if !getSettings(t, stack.server.URL).TrackOutgoingWaiting {
+		t.Fatalf("TC-07: expected track_outgoing_waiting default to be true")
+	}
+	outgoingPost := createPost(mm.meClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   fmt.Sprintf("@%s 麻烦确认一下发版 checklist", mm.aliceUser.Username),
+	})
+	outgoingKey := "thread:" + outgoingPost.Id
+	outgoingDetail := waitForItem(t, stack.server.URL, outgoingKey, "TC-07 proactive outgoing waiting item", func(it *store.Item) (bool, string) {
+		return it.State == "waiting" && it.TriggerKind == "reply_rule" && it.WaitingSince != nil && !it.NeedsReply, "waiting for proactive waiting item"
+	})
+	assertDeepLinks(t, "TC-07 outgoing waiting", outgoingDetail.Item, mm.team.Name, outgoingPost.Id)
+
+	// Alice replies in that thread -> wakes back up into reply!
+	time.Sleep(150 * time.Millisecond)
+	aliceConfirmReply := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		RootId:    outgoingPost.Id,
+		Message:   "已确认，明天 10:00 可以发",
+	})
+	wokenDetail := waitForItem(t, stack.server.URL, outgoingKey, "TC-07 outgoing waiting wakes up on reply", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.NeedsReply && it.WaitingSince == nil && it.LatestPostID == aliceConfirmReply.Id, "waiting for wake-up to reply"
+	})
+	t.Logf("PASS TC-07: Proactive outgoing waiting created (%s, trigger=reply_rule) and woke up to reply on colleague response (latest=%s)",
+		outgoingKey, wokenDetail.Item.LatestPostID)
+
+	// =========================================================================
+	// TC-08 — Reaction Emoji Triggers & Custom Rule (rocket)
+	// =========================================================================
+	authPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   "Refactor auth middleware",
+	})
+	authKey := "thread:" + authPost.Id
+	time.Sleep(600 * time.Millisecond)
+	assertNotCaptured(t, stack.server.URL, authKey, "TC-08 unmentioned auth post")
+
 	saveReaction(authPost.Id, "pushpin")
-	waitForItem(t, stack.server.URL, authKey, "S10 pushpin -> task", func(it *store.Item) (bool, string) {
+	waitForItem(t, stack.server.URL, authKey, "TC-08 pushpin -> task", func(it *store.Item) (bool, string) {
 		return it.State == "task" && it.TriggerKind == "emoji", "waiting for pushpin->task"
 	})
 
-	// hourglass_flowing_sand -> waiting
 	saveReaction(authPost.Id, "hourglass_flowing_sand")
-	waitForItem(t, stack.server.URL, authKey, "S10 hourglass_flowing_sand -> waiting", func(it *store.Item) (bool, string) {
+	waitForItem(t, stack.server.URL, authKey, "TC-08 hourglass_flowing_sand -> waiting", func(it *store.Item) (bool, string) {
 		return it.State == "waiting" && it.WaitingSince != nil, "waiting for hourglass->waiting"
 	})
 
-	// alarm_clock -> snoozed
 	saveReaction(authPost.Id, "alarm_clock")
-	waitForItem(t, stack.server.URL, authKey, "S10 alarm_clock -> snoozed", func(it *store.Item) (bool, string) {
+	waitForItem(t, stack.server.URL, authKey, "TC-08 alarm_clock -> snoozed", func(it *store.Item) (bool, string) {
 		return it.State == "snoozed" && it.SnoozeUntil != nil, "waiting for alarm_clock->snoozed"
 	})
 
-	// white_check_mark -> done
 	saveReaction(authPost.Id, "white_check_mark")
-	waitForItem(t, stack.server.URL, authKey, "S10 white_check_mark -> done", func(it *store.Item) (bool, string) {
+	waitForItem(t, stack.server.URL, authKey, "TC-08 white_check_mark -> done", func(it *store.Item) (bool, string) {
 		return it.State == "done", "waiting for white_check_mark->done"
 	})
 
-	// Add custom emoji rule: rocket -> task (tag: "ship", priority: "high").
+	// Add custom rule: rocket + reply_keywords ["发版", "release"] -> task (tag: "ship", priority: "high").
 	curSettings = getSettings(t, stack.server.URL)
 	curSettings.EmojiRules = append(curSettings.EmojiRules, config.EmojiRule{
-		Emoji:       "rocket",
-		Action:      "task",
-		Priority:    "high",
-		Tag:         "ship",
-		SnoozeHours: 4,
+		Emoji:         "rocket",
+		ReplyKeywords: []string{"发版", "release"},
+		Action:        "task",
+		Priority:      "high",
+		Tag:           "ship",
+		SnoozeHours:   4,
 	})
-	_ = putSettings(t, stack.server.URL, curSettings)
+	savedWithRocket := putSettings(t, stack.server.URL, curSettings)
+	foundRocket := false
+	for _, r := range savedWithRocket.EmojiRules {
+		if r.Emoji == "rocket" && r.Tag == "ship" && r.Priority == "high" && len(r.ReplyKeywords) == 2 {
+			foundRocket = true
+			break
+		}
+	}
+	if !foundRocket {
+		t.Fatalf("TC-08: custom rocket rule not persisted cleanly: %+v", savedWithRocket.EmojiRules)
+	}
 
 	shipPost := createPost(mm.aliceClient, &model.Post{
 		ChannelId: mm.chInfra.Id,
@@ -1068,82 +1245,381 @@ func TestLiveMattermostEndToEnd(t *testing.T) {
 	})
 	shipKey := "thread:" + shipPost.Id
 	saveReaction(shipPost.Id, "rocket")
-	shipDetail := waitForItem(t, stack.server.URL, shipKey, "S10 custom rocket -> task(tag=ship,priority=high)", func(it *store.Item) (bool, string) {
+	shipDetail := waitForItem(t, stack.server.URL, shipKey, "TC-08 custom rocket -> task(tag=ship,priority=high)", func(it *store.Item) (bool, string) {
 		return it.State == "task" && it.Tag == "ship" && it.Priority == "high", "waiting for rocket rule"
 	})
-	t.Logf("PASS S10: Emoji rules pushpin->task, hourglass->waiting, alarm_clock->snoozed, check->done, custom rocket->task(tag=%s,priority=%s)",
+	t.Logf("PASS TC-08: Reaction triggers pushpin->task, hourglass->waiting, alarm_clock->snoozed, check->done; custom rocket->task(tag=%s,priority=%s)",
 		shipDetail.Item.Tag, shipDetail.Item.Priority)
 
 	// =========================================================================
-	// S11 — Offline gap & REST catch-up
+	// TC-09 — Direct Reply from Helper Drawer (POST /api/items/:key/reply)
 	// =========================================================================
+	// Part A: Channel @me reply containing keyword "我看下" -> task + real Mattermost thread post.
+	time.Sleep(120 * time.Millisecond)
+	chReplyRes := replyToItem(t, stack.server.URL, mentionKey, "收到，我看下主库指标后反馈")
+	if chReplyRes.MatchedAction != "task" {
+		t.Fatalf("TC-09a: expected matched_action=%q, got %q (resp=%+v)", "task", chReplyRes.MatchedAction, chReplyRes)
+	}
+	if chReplyRes.MatchedToken != "我看下" {
+		t.Fatalf("TC-09a: expected matched_token=%q, got %q (resp=%+v)", "我看下", chReplyRes.MatchedToken, chReplyRes)
+	}
+	if chReplyRes.PostID == "" {
+		t.Fatalf("TC-09a: expected non-empty post_id")
+	}
+	if chReplyRes.Item == nil || chReplyRes.Item.State != "task" || chReplyRes.Item.NeedsReply {
+		t.Fatalf("TC-09a: expected item state=task needs_reply=false, got %+v", chReplyRes.Item)
+	}
+
+	// Verify via REAL Mattermost API that the reply post exists inside that exact thread!
+	threadList, _, err := mm.meClient.GetPostThread(ctx, mentionPost.Id, "", false)
+	if err != nil {
+		t.Fatalf("TC-09a: GetPostThread(%s): %v", mentionPost.Id, err)
+	}
+	realThreadReply, ok := threadList.Posts[chReplyRes.PostID]
+	if !ok || realThreadReply == nil {
+		t.Fatalf("TC-09a: reply post %s not found in real Mattermost thread %s (posts=%v)", chReplyRes.PostID, mentionPost.Id, threadList.Order)
+	}
+	if realThreadReply.RootId != mentionPost.Id {
+		t.Fatalf("TC-09a: expected real Mattermost reply RootId=%q, got %q", mentionPost.Id, realThreadReply.RootId)
+	}
+	if realThreadReply.ChannelId != mm.chInfra.Id {
+		t.Fatalf("TC-09a: expected real Mattermost reply ChannelId=%q, got %q", mm.chInfra.Id, realThreadReply.ChannelId)
+	}
+	if realThreadReply.UserId != mm.meUser.Id {
+		t.Fatalf("TC-09a: expected real Mattermost reply UserId=%q, got %q", mm.meUser.Id, realThreadReply.UserId)
+	}
+	if realThreadReply.Message != "收到，我看下主库指标后反馈" {
+		t.Fatalf("TC-09a: unexpected real Mattermost reply Message=%q", realThreadReply.Message)
+	}
+
+	// Part B: Normal Direct Reply without keywords on live DM item -> posted in real DM + auto-resolves to done!
+	time.Sleep(120 * time.Millisecond)
+	dmReplyRes := replyToItem(t, stack.server.URL, dmUnitKey, "好的，已签核")
+	if dmReplyRes.MatchedAction != "" || dmReplyRes.MatchedToken != "" {
+		t.Fatalf("TC-09b: expected empty matched_action/matched_token for normal reply, got action=%q token=%q",
+			dmReplyRes.MatchedAction, dmReplyRes.MatchedToken)
+	}
+	if dmReplyRes.PostID == "" {
+		t.Fatalf("TC-09b: expected non-empty post_id")
+	}
+	if dmReplyRes.Item == nil || dmReplyRes.Item.State != "done" || dmReplyRes.Item.NeedsReply || dmReplyRes.Item.UnreadCount != 0 {
+		t.Fatalf("TC-09b: expected DM item auto-resolved to done (needs_reply=false unread=0), got %+v", dmReplyRes.Item)
+	}
+
+	realDMReply, _, err := mm.meClient.GetPost(ctx, dmReplyRes.PostID, "")
+	if err != nil || realDMReply == nil {
+		t.Fatalf("TC-09b: GetPost(%s) on real Mattermost failed: %v", dmReplyRes.PostID, err)
+	}
+	if realDMReply.ChannelId != mm.dmAlice.Id || realDMReply.RootId != "" || realDMReply.UserId != mm.meUser.Id || realDMReply.Message != "好的，已签核" {
+		t.Fatalf("TC-09b: unexpected real Mattermost DM reply post: ch=%s root=%q user=%s msg=%q",
+			realDMReply.ChannelId, realDMReply.RootId, realDMReply.UserId, realDMReply.Message)
+	}
+
+	// Allow WS echo of both direct replies to settle and confirm states remain clean & idempotent.
+	time.Sleep(400 * time.Millisecond)
+	if _, d := getItemDetail(t, stack.server.URL, mentionKey); d == nil || d.Item.State != "task" {
+		t.Fatalf("TC-09a: item did not remain in task after WS echo: %+v", d)
+	}
+	if _, d := getItemDetail(t, stack.server.URL, dmUnitKey); d == nil || d.Item.State != "done" {
+		t.Fatalf("TC-09b: DM item did not remain in done after WS echo: %+v", d)
+	}
+	t.Logf("PASS TC-09: Direct Reply posted real Mattermost thread reply (%s -> matched_action=task, token='我看下') & DM reply (%s -> auto-resolved done)",
+		chReplyRes.PostID, dmReplyRes.PostID)
+
+	// =========================================================================
+	// TC-10 — Task Due Date, Inline Channel/Tag Filtering, and Undo Snapshot / Bulk Restore
+	// =========================================================================
+	now := time.Now()
+	yesterdayDue := now.Add(-24 * time.Hour).UnixMilli()
+	todayDue := now.Add(30 * time.Minute).UnixMilli()
+	if endToday := time.Date(now.Year(), now.Month(), now.Day(), 23, 59, 59, 0, now.Location()).UnixMilli(); todayDue > endToday {
+		todayDue = endToday
+	}
+	tomorrowDue := now.Add(24 * time.Hour).UnixMilli()
+
+	// Set overdue yesterday due_at on slowKey (priority=normal) and tomorrow due_at on shipKey (priority=high, tag=ship).
+	slowPatched := patchItem(t, stack.server.URL, slowKey, map[string]any{"due_at": yesterdayDue})
+	if slowPatched.Item.DueAt == nil || *slowPatched.Item.DueAt != yesterdayDue {
+		t.Fatalf("TC-10: expected slowKey due_at=%d, got %v", yesterdayDue, slowPatched.Item.DueAt)
+	}
+	shipPatched := patchItem(t, stack.server.URL, shipKey, map[string]any{"due_at": tomorrowDue})
+	if shipPatched.Item.DueAt == nil || *shipPatched.Item.DueAt != tomorrowDue {
+		t.Fatalf("TC-10: expected shipKey due_at=%d, got %v", tomorrowDue, shipPatched.Item.DueAt)
+	}
+
+	// Verify GET /api/items?state=task returns overdue task FIRST (even ahead of high-priority non-overdue shipKey!).
+	taskList := listItems(t, stack.server.URL, "task")
+	if len(taskList.Items) < 2 {
+		t.Fatalf("TC-10: expected at least 2 tasks, got %d", len(taskList.Items))
+	}
+	if taskList.Items[0].UnitKey != slowKey {
+		t.Fatalf("TC-10: expected overdue task %s first in GET /api/items?state=task, got %s (items=%+v)",
+			slowKey, taskList.Items[0].UnitKey, taskList.Items)
+	}
+	slowIdx, shipIdx := -1, -1
+	for i, it := range taskList.Items {
+		if it.UnitKey == slowKey {
+			slowIdx = i
+		}
+		if it.UnitKey == shipKey {
+			shipIdx = i
+		}
+	}
+	if slowIdx != 0 || shipIdx <= slowIdx {
+		t.Fatalf("TC-10: expected overdue task (%s at %d) before tomorrow task (%s at %d)", slowKey, slowIdx, shipKey, shipIdx)
+	}
+
+	// Verify inline channel + tag filtering: GET /api/items?state=task&channel=Platform+Infra&tag=ship.
+	filteredShip := listItemsFiltered(t, stack.server.URL, "task", "", "Platform Infra", "ship")
+	if len(filteredShip.Items) != 1 || filteredShip.Items[0].UnitKey != shipKey {
+		t.Fatalf("TC-10: expected only %s for channel='Platform Infra'&tag='ship', got %+v", shipKey, filteredShip.Items)
+	}
+	filteredEmpty := listItemsFiltered(t, stack.server.URL, "task", "", "Watercooler", "ship")
+	if len(filteredEmpty.Items) != 0 {
+		t.Fatalf("TC-10: expected 0 items for channel='Watercooler'&tag='ship', got %d", len(filteredEmpty.Items))
+	}
+
+	// Undo snapshot restoration via PATCH on both a task (preserving due_at) and a waiting item (preserving exact waiting_since).
+	slowSnap := slowPatched.Item
+	doneSlow := patchItem(t, stack.server.URL, slowKey, map[string]any{"state": "done"})
+	if doneSlow.Item.State != "done" {
+		t.Fatalf("TC-10: expected slowKey state=done, got %q", doneSlow.Item.State)
+	}
+	undoneSlow := patchItem(t, stack.server.URL, slowKey, snapshotPatch(slowSnap))
+	if undoneSlow.Item.State != slowSnap.State ||
+		undoneSlow.Item.PrevState != slowSnap.PrevState ||
+		undoneSlow.Item.NeedsReply != slowSnap.NeedsReply ||
+		!equalInt64Ptr(undoneSlow.Item.DueAt, slowSnap.DueAt) ||
+		!equalInt64Ptr(undoneSlow.Item.WaitingSince, slowSnap.WaitingSince) ||
+		!equalInt64Ptr(undoneSlow.Item.SnoozeUntil, slowSnap.SnoozeUntil) ||
+		undoneSlow.Item.WaitingOverdue != slowSnap.WaitingOverdue ||
+		undoneSlow.Item.UnreadCount != slowSnap.UnreadCount {
+		t.Fatalf("TC-10: task undo snapshot mismatch: got %+v want %+v", undoneSlow.Item, slowSnap)
+	}
+
+	relSnap := relDetail.Item
+	doneRel := patchItem(t, stack.server.URL, relKey, map[string]any{"state": "done"})
+	if doneRel.Item.State != "done" || doneRel.Item.WaitingSince != nil {
+		t.Fatalf("TC-10: expected relKey moved to done with waiting_since=nil, got %+v", doneRel.Item)
+	}
+	undoneRel := patchItem(t, stack.server.URL, relKey, snapshotPatch(relSnap))
+	if undoneRel.Item.State != "waiting" || !equalInt64Ptr(undoneRel.Item.WaitingSince, relSnap.WaitingSince) {
+		t.Fatalf("TC-10: waiting undo snapshot mismatch: got state=%q waiting_since=%v want state=waiting waiting_since=%v",
+			undoneRel.Item.State, undoneRel.Item.WaitingSince, relSnap.WaitingSince)
+	}
+
+	// Bulk Clear FYI + Bulk Restore.
+	fyiBefore := listItems(t, stack.server.URL, "fyi")
+	if len(fyiBefore.Items) < 1 {
+		t.Fatalf("TC-10: expected at least 1 fyi item before bulk-clear-fyi, got 0")
+	}
+	clearedRes := bulkClearFYI(t, stack.server.URL)
+	if clearedRes.Cleared != len(fyiBefore.Items) || len(clearedRes.ClearedItems) != clearedRes.Cleared {
+		t.Fatalf("TC-10: bulk-clear-fyi cleared=%d len(cleared_items)=%d expected=%d",
+			clearedRes.Cleared, len(clearedRes.ClearedItems), len(fyiBefore.Items))
+	}
+	if clearedRes.Counts["fyi"] != 0 || len(listItems(t, stack.server.URL, "fyi").Items) != 0 {
+		t.Fatalf("TC-10: expected 0 fyi items after bulk-clear-fyi, counts=%v", clearedRes.Counts)
+	}
+
+	restoreEntries := make([]map[string]any, 0, len(clearedRes.ClearedItems))
+	for _, it := range clearedRes.ClearedItems {
+		entry := snapshotPatch(it)
+		entry["unit_key"] = it.UnitKey
+		restoreEntries = append(restoreEntries, entry)
+	}
+	restoredRes := bulkRestore(t, stack.server.URL, restoreEntries)
+	if restoredRes.Restored != clearedRes.Cleared {
+		t.Fatalf("TC-10: bulk-restore restored=%d expected=%d", restoredRes.Restored, clearedRes.Cleared)
+	}
+	fyiAfter := listItems(t, stack.server.URL, "fyi")
+	if restoredRes.Counts["fyi"] != clearedRes.Cleared || len(fyiAfter.Items) != clearedRes.Cleared {
+		t.Fatalf("TC-10: expected %d fyi items after bulk-restore, got len=%d counts=%v",
+			clearedRes.Cleared, len(fyiAfter.Items), restoredRes.Counts)
+	}
+	t.Logf("PASS TC-10: Due-date sorting (overdue first), channel+tag filter (1 match), Undo snapshots (task+waiting), and bulk-clear-fyi/bulk-restore (%d items) verified",
+		restoredRes.Restored)
+
+	// =========================================================================
+	// TC-11 — Task/Reply Decoupling + Offline Gap REST Catch-up
+	// =========================================================================
+	// Part A: Move tracked thread item to task (needs_reply=false) -> colleague reply sets needs_reply=true while staying task -> my reply clears needs_reply=false while staying task.
+	patchedTask := patchItem(t, stack.server.URL, schemaKey, map[string]any{
+		"state":       "task",
+		"needs_reply": false,
+	})
+	if patchedTask.Item.State != "task" || patchedTask.Item.NeedsReply {
+		t.Fatalf("TC-11a: expected state=task needs_reply=false after PATCH, got %+v", patchedTask.Item)
+	}
+
+	time.Sleep(120 * time.Millisecond)
+	aliceTaskReply := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		RootId:    schemaRoot.Id,
+		Message:   "还有超时配置也请确认一下？",
+	})
+	waitForItem(t, stack.server.URL, schemaKey, "TC-11a task needs_reply=true on colleague reply", func(it *store.Item) (bool, string) {
+		return it.State == "task" && it.NeedsReply && it.LatestPostID == aliceTaskReply.Id, "waiting for task needs_reply=true"
+	})
+
+	time.Sleep(120 * time.Millisecond)
+	_ = createPost(mm.meClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		RootId:    schemaRoot.Id,
+		Message:   "超时配置保持 30 秒即可。",
+	})
+	waitForItem(t, stack.server.URL, schemaKey, "TC-11a task stays task with needs_reply=false on my reply", func(it *store.Item) (bool, string) {
+		return it.State == "task" && !it.NeedsReply && it.UnreadCount == 0, "waiting for task needs_reply=false"
+	})
+
+	// Part B: Stop Helper, post offline DM + offline @me mention, restart fresh stack on same DB -> both recovered, zero duplicates.
 	beforeOffline := listItems(t, stack.server.URL, "")
 	prevCount := len(beforeOffline.Items)
-	t.Logf("Pre-offline item count: %d (counts=%v)", prevCount, beforeOffline.Counts)
+	t.Logf("TC-11b pre-offline item count: %d (counts=%v)", prevCount, beforeOffline.Counts)
 
-	// Stop the first Helper stack cleanly so it is completely offline.
 	sse.Close()
 	stack.Close()
 
-	// Ensure offline messages have strictly newer timestamps than recorded channel watermarks.
 	time.Sleep(250 * time.Millisecond)
 	offlineDMPost := createPost(mm.aliceClient, &model.Post{
 		ChannelId: mm.dmAlice.Id,
-		Message:   "Offline DM test",
+		Message:   "Offline DM test: 请查收生产发布窗口最终确认单",
 	})
 	offlineMentionPost := createPost(mm.aliceClient, &model.Post{
 		ChannelId: mm.chInfra.Id,
-		Message:   fmt.Sprintf("@%s offline mention test", mm.meUser.Username),
+		Message:   fmt.Sprintf("@%s offline mention test: 主库连接数告警阈值调整", mm.meUser.Username),
 	})
 	offlineMentionKey := "thread:" + offlineMentionPost.Id
 
-	// Start a brand-new Helper stack on the SAME SQLite DB & ConnectionStore (no env creds).
 	stack2 := startHelperStack(t, dataDir)
 	defer stack2.Close()
 
 	waitForConnected(t, stack2.server.URL, mm.meUser.Username)
 
-	// Both offline messages must be recovered via REST watermark catch-up.
-	recoveredDM := waitForItem(t, stack2.server.URL, dmUnitKey, "S11 offline DM catch-up", func(it *store.Item) (bool, string) {
+	recoveredDM := waitForItem(t, stack2.server.URL, dmUnitKey, "TC-11b offline DM catch-up", func(it *store.Item) (bool, string) {
 		return it.State == "reply" && it.LatestPostID == offlineDMPost.Id && strings.Contains(it.Preview, "Offline DM test"), "waiting for offline DM"
 	})
-	recoveredMention := waitForItem(t, stack2.server.URL, offlineMentionKey, "S11 offline mention catch-up", func(it *store.Item) (bool, string) {
+	assertDeepLinks(t, "TC-11b recovered DM", recoveredDM.Item, mm.team.Name, offlineDMPost.Id)
+
+	recoveredMention := waitForItem(t, stack2.server.URL, offlineMentionKey, "TC-11b offline mention catch-up", func(it *store.Item) (bool, string) {
 		return it.State == "reply" && it.TriggerKind == "mention" && strings.Contains(it.Preview, "offline mention test"), "waiting for offline mention"
 	})
+	assertDeepLinks(t, "TC-11b recovered mention", recoveredMention.Item, mm.team.Name, offlineMentionPost.Id)
 
-	// Verify manual POST /api/sync succeeds cleanly against live Mattermost and creates zero duplicates.
 	syncCode, syncRaw := doJSON(t, http.MethodPost, stack2.server.URL+"/api/sync", nil)
 	if syncCode != http.StatusOK {
-		t.Fatalf("S11: POST /api/sync status=%d body=%s", syncCode, string(syncRaw))
+		t.Fatalf("TC-11b: POST /api/sync status=%d body=%s", syncCode, string(syncRaw))
 	}
 	var syncPayload struct {
 		OK     bool               `json:"ok"`
 		Result syncmgr.SyncResult `json:"result"`
 	}
 	if err := json.Unmarshal(syncRaw, &syncPayload); err != nil {
-		t.Fatalf("S11: decode POST /api/sync: %v (raw=%s)", err, string(syncRaw))
+		t.Fatalf("TC-11b: decode POST /api/sync: %v (raw=%s)", err, string(syncRaw))
 	}
 	if !syncPayload.OK || !syncPayload.Result.OK {
-		t.Fatalf("S11: POST /api/sync returned not-ok: %+v", syncPayload)
+		t.Fatalf("TC-11b: POST /api/sync returned not-ok: %+v", syncPayload)
 	}
 
-	// Assert no duplicate items were created during catch-up or manual sync.
 	afterOffline := listItems(t, stack2.server.URL, "")
 	seenKeys := make(map[string]bool, len(afterOffline.Items))
 	for _, it := range afterOffline.Items {
 		if seenKeys[it.UnitKey] {
-			t.Fatalf("S11: duplicate unit_key %q found after catch-up", it.UnitKey)
+			t.Fatalf("TC-11b: duplicate unit_key %q found after catch-up", it.UnitKey)
 		}
 		seenKeys[it.UnitKey] = true
-		t.Logf("  final item: key=%s state=%s trigger=%s ch=%q sender=%q priority=%s tag=%q preview=%q",
-			it.UnitKey, it.State, it.TriggerKind, it.ChannelName, it.SenderName, it.Priority, it.Tag, it.Preview)
 	}
 	expectedCount := prevCount + 1 // dmAlice reopened in place, offlineMentionPost added 1 new item
 	if len(afterOffline.Items) != expectedCount {
-		t.Fatalf("S11: expected %d total items after catch-up (prev=%d + 1 new), got %d (counts=%v)",
+		t.Fatalf("TC-11b: expected %d total items after catch-up (prev=%d + 1 new), got %d (counts=%v)",
 			expectedCount, prevCount, len(afterOffline.Items), afterOffline.Counts)
 	}
+	t.Logf("PASS TC-11: Task/reply decoupling verified; offline gap REST catch-up recovered DM (%s) & mention (%s) with zero duplicates (total=%d)",
+		recoveredDM.Item.UnitKey, recoveredMention.Item.UnitKey, len(afterOffline.Items))
 
-	t.Logf("PASS S11: Offline gap REST catch-up recovered DM (%s) & mention (%s) with zero duplicates (total=%d, counts=%v)",
-		recoveredDM.Item.UnitKey, recoveredMention.Item.UnitKey, len(afterOffline.Items), afterOffline.Counts)
+	// =========================================================================
+	// Browser-Showcase Prep (live connected state saved to MM_E2E_KEEP_DATA_DIR)
+	// =========================================================================
+	// 1) Set language to "zh" so live browser walkthrough opens in crisp Chinese.
+	showcaseSettings := getSettings(t, stack2.server.URL)
+	showcaseSettings.Language = "zh"
+	savedShowcaseSettings := putSettings(t, stack2.server.URL, showcaseSettings)
+	if savedShowcaseSettings.Language != "zh" {
+		t.Fatalf("Showcase prep: expected language=zh, got %q", savedShowcaseSettings.Language)
+	}
+
+	// 2) Ensure tasks include overdue yesterday (slowKey), today (designKey), and tomorrow (shipKey).
+	todayPatched := patchItem(t, stack2.server.URL, designKey, map[string]any{"due_at": todayDue})
+	if todayPatched.Item.DueAt == nil || *todayPatched.Item.DueAt != todayDue {
+		t.Fatalf("Showcase prep: failed to set today due_at on %s", designKey)
+	}
+
+	// 3) Create 1 live snoozed item backed by a real Mattermost post (via reply keyword "明天再看" -> snooze).
+	snoozePost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chWatercooler.Id,
+		Message:   fmt.Sprintf("@%s 下周同步一下监控告警阈值和值班轮换", mm.meUser.Username),
+	})
+	snoozeKey := "thread:" + snoozePost.Id
+	waitForItem(t, stack2.server.URL, snoozeKey, "Showcase prep @me post for snooze", func(it *store.Item) (bool, string) {
+		return it.State == "reply", "waiting for snooze candidate"
+	})
+	time.Sleep(120 * time.Millisecond)
+	_ = createPost(mm.meClient, &model.Post{
+		ChannelId: mm.chWatercooler.Id,
+		RootId:    snoozePost.Id,
+		Message:   "收到，明天再看",
+	})
+	waitForItem(t, stack2.server.URL, snoozeKey, "Showcase prep snoozed item", func(it *store.Item) (bool, string) {
+		return it.State == "snoozed" && it.SnoozeUntil != nil, "waiting for snoozed state"
+	})
+
+	// 4) Final audit of every item in the live showcase DB.
+	finalAll := listItems(t, stack2.server.URL, "")
+	var (
+		hasReplyDM      bool
+		hasReplyInfra   bool
+		hasOverdueTask  bool
+		hasTodayTask    bool
+		hasTomorrowTask bool
+		nowCheckMs      = time.Now().UnixMilli()
+	)
+	for _, it := range finalAll.Items {
+		if strings.Contains(it.WebURL, "/_redirect/pl/") || strings.Contains(it.DesktopURL, "/_redirect/pl/") {
+			t.Fatalf("Showcase audit: item %s still contains /_redirect/pl/: web=%q desktop=%q", it.UnitKey, it.WebURL, it.DesktopURL)
+		}
+		if it.State == "reply" {
+			if it.ChannelType == "D" {
+				hasReplyDM = true
+			}
+			if it.ChannelName == "Platform Infra" {
+				hasReplyInfra = true
+			}
+		}
+		if it.State == "task" && it.DueAt != nil {
+			if *it.DueAt < nowCheckMs {
+				hasOverdueTask = true
+			}
+			if *it.DueAt == todayDue {
+				hasTodayTask = true
+			}
+			if *it.DueAt == tomorrowDue {
+				hasTomorrowTask = true
+			}
+		}
+		t.Logf("  showcase item: key=%s state=%s trigger=%s ch=%q sender=%q priority=%s tag=%q due=%v web=%s",
+			it.UnitKey, it.State, it.TriggerKind, it.ChannelName, it.SenderName, it.Priority, it.Tag, it.DueAt, it.WebURL)
+	}
+
+	if finalAll.Counts["reply"] < 3 || !hasReplyDM || !hasReplyInfra {
+		t.Fatalf("Showcase audit: expected >=3 reply items including DM & #Platform Infra, got reply=%d dm=%t infra=%t",
+			finalAll.Counts["reply"], hasReplyDM, hasReplyInfra)
+	}
+	if !hasOverdueTask || !hasTodayTask || !hasTomorrowTask {
+		t.Fatalf("Showcase audit: expected overdue/today/tomorrow tasks, got overdue=%t today=%t tomorrow=%t",
+			hasOverdueTask, hasTodayTask, hasTomorrowTask)
+	}
+	if finalAll.Counts["waiting"] < 1 || finalAll.Counts["fyi"] < 1 || finalAll.Counts["snoozed"] < 1 {
+		t.Fatalf("Showcase audit: expected waiting>=1 fyi>=1 snoozed>=1, got counts=%v", finalAll.Counts)
+	}
+	t.Logf("PASS Showcase Prep: language=zh, zero /_redirect/pl/ links, counts=%v (dataDir=%s)", finalAll.Counts, dataDir)
 }

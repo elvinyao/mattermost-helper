@@ -293,6 +293,72 @@ func TestClientUserThreadsCRTSafeAndNullReactions(t *testing.T) {
 	}
 }
 
+func TestClientCreatePostAndRetries(t *testing.T) {
+	var calls atomic.Int32
+	var gotAuth string
+	var gotBody map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v4/posts" {
+			http.NotFound(w, r)
+			return
+		}
+		n := calls.Add(1)
+		if n == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "rate limited", "status_code": 429})
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":         "p-created-1",
+			"user_id":    "u-me",
+			"channel_id": gotBody["channel_id"],
+			"root_id":    gotBody["root_id"],
+			"message":    gotBody["message"],
+			"create_at":  1_700_000_009_000,
+		})
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(
+		srv.URL,
+		"pat-create",
+		true,
+		WithHTTPClient(srv.Client()),
+		WithSleepFunc(func(context.Context, time.Duration) error { return nil }),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	if _, err := client.CreatePost(context.Background(), nil); err == nil {
+		t.Fatalf("expected error on nil post")
+	}
+
+	created, err := client.CreatePost(context.Background(), &model.Post{
+		ChannelId: "ch-1",
+		RootId:    "p-root",
+		Message:   "我看下，下午给你回复",
+	})
+	if err != nil {
+		t.Fatalf("CreatePost failed: %v", err)
+	}
+	if created.Id != "p-created-1" || created.ChannelId != "ch-1" || created.RootId != "p-root" || created.Message != "我看下，下午给你回复" {
+		t.Fatalf("unexpected created post: %+v", created)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 attempts (429 retry + 201), got %d", calls.Load())
+	}
+	if !strings.EqualFold(gotAuth, "Bearer pat-create") {
+		t.Fatalf("unexpected auth header: %q", gotAuth)
+	}
+}
+
 func TestClientSSLCertFileAndInsecureSkipVerify(t *testing.T) {
 	// Generate a self-signed PEM certificate file to validate SSL_CERT_FILE loading.
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

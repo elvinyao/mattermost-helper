@@ -485,6 +485,222 @@ func TestSeedDemoDataCompleteAndIdempotent(t *testing.T) {
 	if len(items2) != len(items) {
 		t.Fatalf("SeedDemoData duplicated items: %d -> %d", len(items), len(items2))
 	}
+
+	// Verify demo tasks have overdue, today, and future DueAt values, and zero /_redirect/pl/ links.
+	now := nowMs()
+	tasks, err := db.ListItems("task", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasOverdueDue := false
+	hasUpcomingDue := false
+	for _, tk := range tasks {
+		if tk.DueAt == nil {
+			continue
+		}
+		if *tk.DueAt < now {
+			hasOverdueDue = true
+		} else {
+			hasUpcomingDue = true
+		}
+	}
+	if !hasOverdueDue || !hasUpcomingDue {
+		t.Fatalf("expected demo tasks with overdue and upcoming DueAt, got %+v", tasks)
+	}
+	for _, it := range items {
+		if strings.Contains(it.WebURL, "/_redirect/pl/") || strings.Contains(it.DesktopURL, "/_redirect/pl/") {
+			t.Fatalf("demo item %s still has /_redirect/pl/ link: web=%s desktop=%s", it.UnitKey, it.WebURL, it.DesktopURL)
+		}
+	}
+}
+
+func TestDueAtMigrationSortingFilteredCountAndRepairLinks(t *testing.T) {
+	// 1. Legacy v0.1 DB without due_at column migrates idempotently on Open.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.db")
+	raw, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDDL := `
+	CREATE TABLE items (
+		unit_key TEXT PRIMARY KEY,
+		state TEXT NOT NULL,
+		prev_state TEXT DEFAULT 'reply',
+		needs_reply INTEGER DEFAULT 0,
+		waiting_overdue INTEGER DEFAULT 0,
+		priority TEXT DEFAULT 'normal',
+		tag TEXT DEFAULT '',
+		title TEXT DEFAULT '',
+		note TEXT DEFAULT '',
+		trigger_kind TEXT NOT NULL,
+		channel_id TEXT DEFAULT '',
+		channel_name TEXT DEFAULT '',
+		channel_type TEXT DEFAULT '',
+		team_name TEXT DEFAULT '',
+		root_id TEXT DEFAULT '',
+		latest_post_id TEXT DEFAULT '',
+		sender_id TEXT DEFAULT '',
+		sender_name TEXT DEFAULT '',
+		preview TEXT DEFAULT '',
+		unread_count INTEGER DEFAULT 1,
+		trigger_at INTEGER NOT NULL,
+		last_activity_at INTEGER NOT NULL,
+		snooze_until INTEGER,
+		waiting_since INTEGER,
+		desktop_url TEXT DEFAULT '',
+		web_url TEXT DEFAULT '',
+		updated_at INTEGER NOT NULL
+	);
+	INSERT INTO items (
+		unit_key, state, trigger_kind, channel_name, channel_type,
+		trigger_at, last_activity_at, desktop_url, web_url, updated_at
+	) VALUES (
+		'dm:legacy-1', 'reply', 'dm', 'alice', 'D',
+		1000, 1000,
+		'mattermost://chat.example.com/_redirect/pl/p-old',
+		'https://chat.example.com/_redirect/pl/p-old',
+		1000
+	);`
+	if _, err := raw.Exec(legacyDDL); err != nil {
+		t.Fatalf("seed legacy db: %v", err)
+	}
+	_ = raw.Close()
+
+	db, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("Open legacy db failed: %v", err)
+	}
+	legacyItem, err := db.GetItem("dm:legacy-1")
+	if err != nil || legacyItem == nil || legacyItem.DueAt != nil {
+		t.Fatalf("legacy item after migration = (%+v, %v)", legacyItem, err)
+	}
+	_ = db.Close()
+
+	// Re-opening is idempotent.
+	db, err = Open(legacyPath)
+	if err != nil {
+		t.Fatalf("re-open migrated db failed: %v", err)
+	}
+	defer db.Close()
+
+	// 2. RepairRedirectLinks fixes /_redirect/pl/ rows and leaves team links untouched.
+	_, _ = db.UpsertItem(Item{
+		UnitKey:        "thread:good-1",
+		State:          "reply",
+		Priority:       "high",
+		Tag:            "Release",
+		TriggerKind:    "mention",
+		ChannelID:      "ch-plat",
+		ChannelName:    "platform-infra",
+		ChannelType:    "O",
+		TeamName:       "eng",
+		TriggerAt:      2000,
+		LastActivityAt: 2000,
+		WebURL:         "https://chat.example.com/eng/pl/p-good",
+		DesktopURL:     "mattermost://chat.example.com/eng/pl/p-good",
+	})
+	if n, err := db.RepairRedirectLinks("https://chat.example.com", ""); err != nil || n != 0 {
+		t.Fatalf("RepairRedirectLinks with empty team = (%d, %v), want (0, nil)", n, err)
+	}
+	repaired, err := db.RepairRedirectLinks("https://chat.example.com", "acme")
+	if err != nil || repaired != 1 {
+		t.Fatalf("RepairRedirectLinks = (%d, %v), want (1, nil)", repaired, err)
+	}
+	fixed, _ := db.GetItem("dm:legacy-1")
+	if fixed.WebURL != "https://chat.example.com/acme/pl/p-old" || fixed.DesktopURL != "mattermost://chat.example.com/acme/pl/p-old" {
+		t.Fatalf("unexpected repaired links: web=%s desktop=%s", fixed.WebURL, fixed.DesktopURL)
+	}
+	good, _ := db.GetItem("thread:good-1")
+	if good.WebURL != "https://chat.example.com/eng/pl/p-good" {
+		t.Fatalf("existing team link was unexpectedly modified: %s", good.WebURL)
+	}
+	if n2, err := db.RepairRedirectLinks("https://chat.example.com", "acme"); err != nil || n2 != 0 {
+		t.Fatalf("second RepairRedirectLinks should be idempotent, got (%d, %v)", n2, err)
+	}
+
+	// 3. CountReplyAndVIP counts state='reply' and high priority subset.
+	replyCnt, vipCnt, err := db.CountReplyAndVIP()
+	if err != nil || replyCnt != 2 || vipCnt != 1 {
+		t.Fatalf("CountReplyAndVIP = (%d, %d, %v), want (2, 1, nil)", replyCnt, vipCnt, err)
+	}
+
+	// 4. ListItemsFiltered by channelFilter (#channel, DM) and tagFilter.
+	dmOnly, err := db.ListItemsFiltered("reply", "", "DM", "")
+	if err != nil || len(dmOnly) != 1 || dmOnly[0].UnitKey != "dm:legacy-1" {
+		t.Fatalf("channelFilter=DM got %+v err=%v", dmOnly, err)
+	}
+	chOnly, err := db.ListItemsFiltered("reply", "", "#Platform-Infra", "")
+	if err != nil || len(chOnly) != 1 || chOnly[0].UnitKey != "thread:good-1" {
+		t.Fatalf("channelFilter=#Platform-Infra got %+v err=%v", chOnly, err)
+	}
+	tagOnly, err := db.ListItemsFiltered("", "", "", "release")
+	if err != nil || len(tagOnly) != 1 || tagOnly[0].UnitKey != "thread:good-1" {
+		t.Fatalf("tagFilter=release got %+v err=%v", tagOnly, err)
+	}
+
+	// 5. Task ordering by overdue -> priority -> due_at ASC -> no due_at (last_activity DESC).
+	now := nowMs()
+	const hr int64 = 3_600_000
+	tasks := []Item{
+		{UnitKey: "t:no-due-old", State: "task", Priority: "normal", TriggerKind: "emoji", TriggerAt: now - 10*hr, LastActivityAt: now - 10*hr},
+		{UnitKey: "t:no-due-new", State: "task", Priority: "normal", TriggerKind: "emoji", TriggerAt: now - 1*hr, LastActivityAt: now - 1*hr},
+		{UnitKey: "t:future-later", State: "task", Priority: "normal", TriggerKind: "emoji", TriggerAt: now, LastActivityAt: now, DueAt: int64Ptr(now + 48*hr)},
+		{UnitKey: "t:future-sooner", State: "task", Priority: "normal", TriggerKind: "emoji", TriggerAt: now, LastActivityAt: now, DueAt: int64Ptr(now + 6*hr)},
+		{UnitKey: "t:high-no-due", State: "task", Priority: "high", TriggerKind: "emoji", TriggerAt: now, LastActivityAt: now},
+		{UnitKey: "t:high-future", State: "task", Priority: "high", TriggerKind: "emoji", TriggerAt: now, LastActivityAt: now, DueAt: int64Ptr(now + 12*hr)},
+		{UnitKey: "t:overdue-normal", State: "task", Priority: "normal", TriggerKind: "emoji", TriggerAt: now, LastActivityAt: now, DueAt: int64Ptr(now - 2*hr)},
+		{UnitKey: "t:overdue-high", State: "task", Priority: "high", TriggerKind: "emoji", TriggerAt: now, LastActivityAt: now, DueAt: int64Ptr(now - 1*hr)},
+	}
+	for _, tk := range tasks {
+		if _, err := db.UpsertItem(tk); err != nil {
+			t.Fatalf("upsert %s: %v", tk.UnitKey, err)
+		}
+	}
+	ordered, err := db.ListItems("task", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotKeys := make([]string, len(ordered))
+	for i, it := range ordered {
+		gotKeys[i] = it.UnitKey
+	}
+	wantKeys := []string{
+		"t:overdue-high",
+		"t:overdue-normal",
+		"t:high-future",
+		"t:high-no-due",
+		"t:future-sooner",
+		"t:future-later",
+		"t:no-due-new",
+		"t:no-due-old",
+	}
+	if !reflect.DeepEqual(gotKeys, wantKeys) {
+		t.Fatalf("task order mismatch:\ngot:  %v\nwant: %v", gotKeys, wantKeys)
+	}
+
+	// 6. UpdateItem sets & clears due_at and restores Undo snapshot fields cleanly.
+	dueVal := now + 24*hr
+	waitVal := now - 3*hr
+	snoozeVal := now + 4*hr
+	patched, err := db.UpdateItem("t:no-due-new", map[string]any{
+		"due_at":          dueVal,
+		"waiting_since":   waitVal,
+		"snooze_until":    snoozeVal,
+		"prev_state":      "waiting",
+		"needs_reply":     true,
+		"waiting_overdue": true,
+		"unread_count":    3,
+	})
+	if err != nil || patched == nil || patched.DueAt == nil || *patched.DueAt != dueVal ||
+		patched.WaitingSince == nil || *patched.WaitingSince != waitVal ||
+		patched.SnoozeUntil == nil || *patched.SnoozeUntil != snoozeVal ||
+		patched.PrevState != "waiting" || !patched.NeedsReply || !patched.WaitingOverdue || patched.UnreadCount != 3 {
+		t.Fatalf("unexpected patched snapshot item: %+v err=%v", patched, err)
+	}
+	cleared, err := db.UpdateItem("t:no-due-new", map[string]any{"due_at": nil})
+	if err != nil || cleared == nil || cleared.DueAt != nil {
+		t.Fatalf("expected cleared due_at, got %+v err=%v", cleared, err)
+	}
 }
 
 func TestMemoryDBValidationEmptyJSONAndConcurrency(t *testing.T) {

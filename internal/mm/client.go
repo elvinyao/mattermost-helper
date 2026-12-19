@@ -113,6 +113,7 @@ type API interface {
 	GetUser(ctx context.Context, userID string) (*model.User, error)
 	GetChannelPostsSince(ctx context.Context, channelID string, sinceMs int64) (*model.PostList, error)
 	GetPost(ctx context.Context, postID string) (*model.Post, error)
+	CreatePost(ctx context.Context, post *model.Post) (*model.Post, error)
 	GetPostThread(ctx context.Context, postID string) (*model.PostList, error)
 	GetUserThreads(ctx context.Context, teamID string, sinceMs int64) ([]*model.ThreadResponse, error)
 	SearchPosts(ctx context.Context, teamID, terms string) (*model.PostList, error)
@@ -729,6 +730,15 @@ func (c *Client) GetPost(ctx context.Context, postID string) (*model.Post, error
 	op := fmt.Sprintf("GET /posts/%s", postID)
 	return doWithRetry(ctx, c, op, func() (*model.Post, *model.Response, error) {
 		return c.api.GetPost(ctx, postID, "")
+	})
+}
+
+func (c *Client) CreatePost(ctx context.Context, post *model.Post) (*model.Post, error) {
+	if post == nil {
+		return nil, &MattermostError{Message: "CreatePost requires a non-nil post"}
+	}
+	return doWithRetry(ctx, c, "POST /posts", func() (*model.Post, *model.Response, error) {
+		return c.api.CreatePost(ctx, post)
 	})
 }
 

@@ -80,6 +80,7 @@ type Item struct {
 	LastActivityAt int64  `json:"last_activity_at"`
 	SnoozeUntil    *int64 `json:"snooze_until"`
 	WaitingSince   *int64 `json:"waiting_since"`
+	DueAt          *int64 `json:"due_at"`
 	DesktopURL     string `json:"desktop_url"`
 	WebURL         string `json:"web_url"`
 	UpdatedAt      int64  `json:"updated_at"`
@@ -121,6 +122,7 @@ CREATE TABLE IF NOT EXISTS items (
     last_activity_at INTEGER NOT NULL,
     snooze_until INTEGER,
     waiting_since INTEGER,
+    due_at INTEGER,
     desktop_url TEXT DEFAULT '',
     web_url TEXT DEFAULT '',
     updated_at INTEGER NOT NULL
@@ -182,7 +184,7 @@ CREATE TABLE IF NOT EXISTS kv (
 const itemSelectCols = `unit_key, state, prev_state, needs_reply, waiting_overdue,
 priority, tag, title, note, trigger_kind, channel_id, channel_name, channel_type,
 team_name, root_id, latest_post_id, sender_id, sender_name, preview, unread_count,
-trigger_at, last_activity_at, snooze_until, waiting_since, desktop_url, web_url, updated_at`
+trigger_at, last_activity_at, snooze_until, waiting_since, due_at, desktop_url, web_url, updated_at`
 
 func nowMs() int64 {
 	return time.Now().UnixMilli()
@@ -243,10 +245,55 @@ func Open(dbPath string) (*DB, error) {
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 
+	if err := migrateSchema(sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+
 	return &DB{
 		path: dbPath,
 		sql:  sqlDB,
 	}, nil
+}
+
+func migrateSchema(sqlDB *sql.DB) error {
+	rows, err := sqlDB.Query("PRAGMA table_info(items)")
+	if err != nil {
+		return err
+	}
+	hasDueAt := false
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			colType string
+			notNull int
+			dfltVal sql.NullString
+			pk      int
+		)
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dfltVal, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if strings.EqualFold(name, "due_at") {
+			hasDueAt = true
+		}
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return rowsErr
+	}
+
+	if !hasDueAt {
+		if _, err := sqlDB.Exec("ALTER TABLE items ADD COLUMN due_at INTEGER"); err != nil {
+			return err
+		}
+	}
+	if _, err := sqlDB.Exec("CREATE INDEX IF NOT EXISTS idx_items_due_at ON items(state, due_at)"); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Close closes the underlying SQLite connection.
@@ -460,6 +507,7 @@ func scanItem(s rowScanner) (Item, error) {
 		overdue     int
 		snoozeUntil sql.NullInt64
 		waiting     sql.NullInt64
+		dueAt       sql.NullInt64
 	)
 	err := s.Scan(
 		&it.UnitKey,
@@ -486,6 +534,7 @@ func scanItem(s rowScanner) (Item, error) {
 		&it.LastActivityAt,
 		&snoozeUntil,
 		&waiting,
+		&dueAt,
 		&it.DesktopURL,
 		&it.WebURL,
 		&it.UpdatedAt,
@@ -502,6 +551,10 @@ func scanItem(s rowScanner) (Item, error) {
 	if waiting.Valid {
 		v := waiting.Int64
 		it.WaitingSince = &v
+	}
+	if dueAt.Valid {
+		v := dueAt.Int64
+		it.DueAt = &v
 	}
 	return it, nil
 }
@@ -569,7 +622,7 @@ func (db *DB) UpsertItem(item Item) (*Item, error) {
 
 	_, err := db.sql.Exec(
 		`INSERT INTO items (`+itemSelectCols+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(unit_key) DO UPDATE SET
 		   state = excluded.state,
 		   prev_state = excluded.prev_state,
@@ -594,6 +647,7 @@ func (db *DB) UpsertItem(item Item) (*Item, error) {
 		   last_activity_at = excluded.last_activity_at,
 		   snooze_until = excluded.snooze_until,
 		   waiting_since = excluded.waiting_since,
+		   due_at = excluded.due_at,
 		   desktop_url = excluded.desktop_url,
 		   web_url = excluded.web_url,
 		   updated_at = excluded.updated_at`,
@@ -621,6 +675,7 @@ func (db *DB) UpsertItem(item Item) (*Item, error) {
 		item.LastActivityAt,
 		nullableInt64(item.SnoozeUntil),
 		nullableInt64(item.WaitingSince),
+		nullableInt64(item.DueAt),
 		item.DesktopURL,
 		item.WebURL,
 		item.UpdatedAt,
@@ -766,7 +821,7 @@ func (db *DB) UpdateItem(unitKey string, patch map[string]any) (*Item, error) {
 				}
 				cleaned[key] = n
 			}
-		case "snooze_until", "waiting_since":
+		case "snooze_until", "waiting_since", "due_at":
 			v, err := coerceNullableInt64(key, raw)
 			if err != nil {
 				return nil, err
@@ -803,8 +858,12 @@ func (db *DB) UpdateItem(unitKey string, patch map[string]any) (*Item, error) {
 }
 
 func (db *DB) ListItems(state, query string) ([]Item, error) {
-	clauses := make([]string, 0, 2)
-	params := make([]any, 0, 7)
+	return db.ListItemsFiltered(state, query, "", "")
+}
+
+func (db *DB) ListItemsFiltered(state, query, channelFilter, tagFilter string) ([]Item, error) {
+	clauses := make([]string, 0, 4)
+	params := make([]any, 0, 10)
 
 	if state != "" {
 		if !IsValidState(state) {
@@ -826,17 +885,47 @@ func (db *DB) ListItems(state, query string) ([]Item, error) {
 		params = append(params, q, q, q, q, q, q)
 	}
 
+	if cf := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(channelFilter), "#")); cf != "" {
+		cfLower := strings.ToLower(cf)
+		if cfLower == "dm" {
+			clauses = append(clauses, "(channel_type = 'D' OR lower(ltrim(channel_name, '#')) = ?)")
+			params = append(params, cfLower)
+		} else {
+			clauses = append(clauses, "lower(ltrim(channel_name, '#')) = ?")
+			params = append(params, cfLower)
+		}
+	}
+
+	if tf := strings.ToLower(strings.TrimSpace(tagFilter)); tf != "" {
+		clauses = append(clauses, "lower(tag) = ?")
+		params = append(params, tf)
+	}
+
 	whereSQL := ""
 	if len(clauses) > 0 {
 		whereSQL = "WHERE " + strings.Join(clauses, " AND ")
 	}
 
-	sqlStr := "SELECT " + itemSelectCols + " FROM items " + whereSQL + `
+	var orderSQL string
+	if state == "task" {
+		orderSQL = `
+		ORDER BY
+		  CASE WHEN due_at IS NOT NULL AND due_at < ? THEN 0 ELSE 1 END ASC,
+		  CASE WHEN priority = 'high' THEN 0 ELSE 1 END ASC,
+		  CASE WHEN due_at IS NULL THEN 1 ELSE 0 END ASC,
+		  due_at ASC,
+		  last_activity_at DESC`
+		params = append(params, nowMs())
+	} else {
+		orderSQL = `
 		ORDER BY
 		  CASE WHEN priority = 'high' OR waiting_overdue = 1 THEN 0 ELSE 1 END ASC,
 		  waiting_overdue DESC,
 		  CASE WHEN priority = 'high' THEN 0 ELSE 1 END ASC,
 		  last_activity_at DESC`
+	}
+
+	sqlStr := "SELECT " + itemSelectCols + " FROM items " + whereSQL + orderSQL
 
 	db.mu.RLock()
 	defer db.mu.RUnlock()
@@ -856,6 +945,44 @@ func (db *DB) ListItems(state, query string) ([]Item, error) {
 		items = append(items, it)
 	}
 	return items, rows.Err()
+}
+
+func (db *DB) CountReplyAndVIP() (replyCount int, vipReplyCount int, err error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	err = db.sql.QueryRow(
+		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN priority = 'high' THEN 1 ELSE 0 END), 0)
+		 FROM items WHERE state = 'reply'`,
+	).Scan(&replyCount, &vipReplyCount)
+	return replyCount, vipReplyCount, err
+}
+
+// RepairRedirectLinks replaces legacy /_redirect/pl/ deep links with /<defaultTeam>/pl/.
+func (db *DB) RepairRedirectLinks(mmURL, defaultTeam string) (int, error) {
+	team := strings.Trim(strings.TrimSpace(defaultTeam), "/")
+	if team == "" {
+		return 0, nil
+	}
+	replacement := "/" + team + "/pl/"
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	res, err := db.sql.Exec(
+		`UPDATE items
+		 SET web_url = replace(web_url, '/_redirect/pl/', ?),
+		     desktop_url = replace(desktop_url, '/_redirect/pl/', ?),
+		     updated_at = ?
+		 WHERE instr(web_url, '/_redirect/pl/') > 0
+		    OR instr(desktop_url, '/_redirect/pl/') > 0`,
+		replacement, replacement, nowMs(),
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
 }
 
 func (db *DB) CountsByState() (map[string]int, error) {
@@ -1032,9 +1159,14 @@ func (db *DB) SeedDemoData() error {
 		return nil
 	}
 
-	now := nowMs()
+	nowTime := time.Now()
+	now := nowTime.UnixMilli()
 	const minute int64 = 60_000
 	const hour int64 = 3_600_000
+	endOfDay := func(offsetDays int) int64 {
+		d := nowTime.AddDate(0, 0, offsetDays)
+		return time.Date(d.Year(), d.Month(), d.Day(), 23, 59, 59, 0, nowTime.Location()).UnixMilli()
+	}
 
 	type demoEntry struct {
 		item Item
@@ -1061,8 +1193,8 @@ func (db *DB) SeedDemoData() error {
 				UnreadCount:    2,
 				TriggerAt:      now - 22*minute,
 				LastActivityAt: now - 18*minute,
-				DesktopURL:     "mattermost://demo.mattermost.local/_redirect/pl/demo-p-102",
-				WebURL:         "https://demo.mattermost.local/_redirect/pl/demo-p-102",
+				DesktopURL:     "mattermost://demo.mattermost.local/acme/pl/demo-p-102",
+				WebURL:         "https://demo.mattermost.local/acme/pl/demo-p-102",
 			},
 			msgs: []Message{
 				{PostID: "demo-p-101", SenderID: "u-elena", SenderName: "Elena Chen", Text: "Canary metrics look flat for the last 40 minutes.", CreateAt: now - 22*minute, IsMe: false},
@@ -1151,6 +1283,7 @@ func (db *DB) SeedDemoData() error {
 				UnreadCount:    1,
 				TriggerAt:      now - 5*hour,
 				LastActivityAt: now - 2*hour,
+				DueAt:          int64Ptr(endOfDay(-1)),
 				DesktopURL:     "mattermost://demo.mattermost.local/engineering/pl/demo-p-402",
 				WebURL:         "https://demo.mattermost.local/engineering/pl/demo-p-402",
 			},
@@ -1182,12 +1315,45 @@ func (db *DB) SeedDemoData() error {
 				UnreadCount:    0,
 				TriggerAt:      now - 14*hour,
 				LastActivityAt: now - 10*hour,
+				DueAt:          int64Ptr(endOfDay(0)),
 				DesktopURL:     "mattermost://demo.mattermost.local/engineering/pl/demo-p-502",
 				WebURL:         "https://demo.mattermost.local/engineering/pl/demo-p-502",
 			},
 			msgs: []Message{
 				{PostID: "demo-p-501", SenderID: "u-zhou", SenderName: "周明", Text: "PR #842 已补充单元测试，有空帮忙 review 一下备份锁逻辑。", CreateAt: now - 14*hour, IsMe: false},
 				{PostID: "demo-p-502", SenderID: "u-me", SenderName: "Me", Text: "收到，今天下午看完给意见。", CreateAt: now - 10*hour, IsMe: true},
+			},
+		},
+		{
+			item: Item{
+				UnitKey:        "thread:demo-p-551",
+				State:          "task",
+				PrevState:      "reply",
+				NeedsReply:     false,
+				Priority:       "normal",
+				Tag:            "infra",
+				Title:          "Update Q2 incident runbook alert thresholds",
+				Note:           "Align p99 latency paging threshold with new canary SLO.",
+				TriggerKind:    "reply_rule",
+				ChannelID:      "demo-ch-platform",
+				ChannelName:    "platform-infra",
+				ChannelType:    "O",
+				TeamName:       "engineering",
+				RootID:         "demo-p-551",
+				LatestPostID:   "demo-p-552",
+				SenderID:       "u-kenji",
+				SenderName:     "Kenji Sato",
+				Preview:        "我看下，周五前把告警阈值文档一起更新。",
+				UnreadCount:    0,
+				TriggerAt:      now - 20*hour,
+				LastActivityAt: now - 19*hour,
+				DueAt:          int64Ptr(endOfDay(3)),
+				DesktopURL:     "mattermost://demo.mattermost.local/engineering/pl/demo-p-552",
+				WebURL:         "https://demo.mattermost.local/engineering/pl/demo-p-552",
+			},
+			msgs: []Message{
+				{PostID: "demo-p-551", SenderID: "u-kenji", SenderName: "Kenji Sato", Text: "Could we refresh the p99 alert thresholds in the runbook this week?", CreateAt: now - 20*hour, IsMe: false},
+				{PostID: "demo-p-552", SenderID: "u-me", SenderName: "Me", Text: "我看下，周五前把告警阈值文档一起更新。", CreateAt: now - 19*hour, IsMe: true},
 			},
 		},
 		{
@@ -1212,8 +1378,8 @@ func (db *DB) SeedDemoData() error {
 				TriggerAt:      now - 32*hour,
 				LastActivityAt: now - 30*hour,
 				WaitingSince:   int64Ptr(now - 30*hour),
-				DesktopURL:     "mattermost://demo.mattermost.local/_redirect/pl/demo-p-602",
-				WebURL:         "https://demo.mattermost.local/_redirect/pl/demo-p-602",
+				DesktopURL:     "mattermost://demo.mattermost.local/acme/pl/demo-p-602",
+				WebURL:         "https://demo.mattermost.local/acme/pl/demo-p-602",
 			},
 			msgs: []Message{
 				{PostID: "demo-p-601", SenderID: "u-david", SenderName: "David Kim", Text: "Sent you the vendor questionnaire — waiting for legal to share the updated SOC2 PDF.", CreateAt: now - 32*hour, IsMe: false},
@@ -1352,8 +1518,8 @@ func (db *DB) SeedDemoData() error {
 				UnreadCount:    0,
 				TriggerAt:      now - 28*hour,
 				LastActivityAt: now - 27*hour,
-				DesktopURL:     "mattermost://demo.mattermost.local/_redirect/pl/demo-p-1102",
-				WebURL:         "https://demo.mattermost.local/_redirect/pl/demo-p-1102",
+				DesktopURL:     "mattermost://demo.mattermost.local/acme/pl/demo-p-1102",
+				WebURL:         "https://demo.mattermost.local/acme/pl/demo-p-1102",
 			},
 			msgs: []Message{
 				{PostID: "demo-p-1101", SenderID: "u-alex", SenderName: "Alex Rivera", Text: "Do you have the updated Grafana link for worker latency?", CreateAt: now - 28*hour, IsMe: false},

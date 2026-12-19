@@ -411,10 +411,55 @@ button {
 
 .search-wrap {
   flex: 1;
-  max-width: 440px;
+  max-width: 580px;
+  min-width: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+
+.filter-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.filter-chip.tag-chip {
+  background: var(--bg-subtle);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.filter-chip-del {
+  border: none;
+  background: transparent;
+  color: currentColor;
+  opacity: 0.7;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.filter-chip-del:hover {
+  opacity: 1;
 }
 
 .search-icon {
@@ -481,8 +526,13 @@ button {
   transition: opacity 120ms ease;
 }
 
-.primary-btn:hover {
+.primary-btn:hover:not(:disabled) {
   opacity: 0.9;
+}
+
+.primary-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* Item List */
@@ -585,16 +635,44 @@ button {
   color: var(--text-muted);
   white-space: nowrap;
   flex-shrink: 0;
+  border: none;
+  background: transparent;
+  padding: 1px 5px;
+  margin: -1px 0;
+  border-radius: 4px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.row-channel:hover {
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+
+.row-channel.filter-active {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .row-tag {
   font-size: 11px;
   color: var(--text-secondary);
   background: var(--bg-subtle);
+  border: none;
   border-radius: 4px;
   padding: 1px 6px;
   white-space: nowrap;
   flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.row-tag:hover {
+  background: var(--bg-active);
+  color: var(--text);
+}
+
+.row-tag.filter-active {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .row-preview {
@@ -634,6 +712,36 @@ button {
 .row-age.age-red {
   color: var(--age-red);
   font-weight: 500;
+}
+
+.row-due {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: var(--text-muted);
+}
+
+.row-due.due-overdue {
+  color: var(--age-red);
+  background: rgba(217, 56, 58, 0.1);
+  font-weight: 500;
+}
+
+.row-due.due-today {
+  color: var(--age-amber);
+  background: rgba(217, 130, 43, 0.12);
+  font-weight: 500;
+}
+
+.row-due.due-tomorrow {
+  color: var(--text-secondary);
+}
+
+.row-due.due-future {
+  color: var(--text-muted);
 }
 
 .row-actions {
@@ -799,6 +907,114 @@ button {
   color: var(--text);
 }
 
+/* Quick Due Date Bar */
+.due-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.due-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  margin-right: 1px;
+}
+
+.due-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.due-chip {
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 2px 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.due-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.due-chip.active {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.due-chip.active.overdue {
+  background: rgba(217, 56, 58, 0.12);
+  color: var(--age-red);
+}
+
+.due-chip.active.today {
+  background: rgba(217, 130, 43, 0.13);
+  color: var(--age-amber);
+}
+
+.due-custom-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.due-date-input {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+  border: 0;
+  padding: 0;
+}
+
+.due-date-input.fallback-open {
+  position: static;
+  width: auto;
+  height: auto;
+  opacity: 1;
+  pointer-events: auto;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  padding: 1px 6px;
+  font-size: 11.5px;
+  margin-left: 4px;
+}
+
+.due-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.due-clear-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
 /* Conversation Timeline */
 .drawer-messages {
   flex: 1;
@@ -918,11 +1134,29 @@ button {
   background: var(--dot-high);
 }
 
+.note-toggle.active {
+  border-color: transparent;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.note-dot {
+  display: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.note-toggle.has-note .note-dot {
+  display: inline-block;
+}
+
 .note-input {
   width: 100%;
   resize: vertical;
-  min-height: 54px;
-  max-height: 160px;
+  min-height: 50px;
+  max-height: 140px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
@@ -934,6 +1168,81 @@ button {
 
 .note-input:focus {
   border-color: var(--accent);
+}
+
+/* Direct Reply Composer */
+.reply-composer {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.reply-composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.reply-input {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 8px 10px 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  resize: none;
+  min-height: 54px;
+  max-height: 160px;
+  outline: none;
+  color: var(--text);
+}
+
+.reply-input::placeholder {
+  color: var(--text-muted);
+}
+
+.reply-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 7px;
+  min-height: 34px;
+}
+
+.reply-rule-preview {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reply-send-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.btn-kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1;
+  opacity: 0.85;
 }
 
 /* Modals */
@@ -960,7 +1269,7 @@ button {
 
 .modal {
   width: 100%;
-  max-width: 780px;
+  max-width: 940px;
   max-height: 84vh;
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -972,7 +1281,7 @@ button {
 }
 
 .modal-guide {
-  max-width: 680px;
+  max-width: 740px;
 }
 
 .tip-cue {
@@ -1055,31 +1364,35 @@ button {
   color: var(--dot-red);
 }
 
-/* Emoji Rules Table */
+/* Trigger Rules Table */
 .rules-table {
   width: 100%;
   border-collapse: collapse;
   table-layout: fixed;
 }
 
-.rules-table th:nth-child(2) {
-  width: 164px;
+.rules-table th:nth-child(1) {
+  width: 210px;
 }
 
 .rules-table th:nth-child(3) {
-  width: 116px;
+  width: 144px;
 }
 
 .rules-table th:nth-child(4) {
-  width: 88px;
+  width: 94px;
 }
 
-.rules-table th:nth-child(5),
-.rules-table .col-hours {
-  width: 104px;
+.rules-table th:nth-child(5) {
+  width: 80px;
 }
 
 .rules-table th:nth-child(6),
+.rules-table .col-hours {
+  width: 84px;
+}
+
+.rules-table th:nth-child(7),
 .rules-table .col-del {
   width: 34px;
 }
@@ -1131,8 +1444,13 @@ button {
   text-align: right;
 }
 
-.add-rule-btn {
-  margin-top: 10px;
+.rules-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 12px;
 }
 
 /* Filters */
@@ -1490,6 +1808,28 @@ button {
   color: var(--text-secondary);
 }
 
+.rule-triggers {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.trigger-sep {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.rule-keywords-text {
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 200px;
+}
+
 .emoji-code {
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -1501,7 +1841,7 @@ button {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 210px;
+  max-width: 180px;
 }
 
 .emoji-effect {
@@ -1584,13 +1924,53 @@ button {
   position: fixed;
   bottom: 18px;
   right: 18px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   background: var(--text);
   color: var(--bg);
   padding: 7px 12px;
   border-radius: 7px;
   font-size: 12.5px;
+  box-shadow: var(--shadow);
   z-index: 60;
   animation: fadeIn 120ms ease;
+}
+
+.toast-undo-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.14);
+  color: inherit;
+  padding: 2px 7px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  transition: background-color 120ms ease;
+}
+
+.toast-undo-btn:hover {
+  background: rgba(255, 255, 255, 0.25);
+}
+
+.toast-kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  opacity: 0.85;
+}
+
+@media (prefers-color-scheme: dark) {
+  .toast-undo-btn {
+    border-color: rgba(0, 0, 0, 0.22);
+    background: rgba(0, 0, 0, 0.12);
+  }
+
+  .toast-undo-btn:hover {
+    background: rgba(0, 0, 0, 0.2);
+  }
 }
 
 @media (max-width: 900px) {
@@ -1615,7 +1995,9 @@ button {
 
 @media (max-width: 640px) {
   .item-row:hover .row-age,
-  .item-row.selected .row-age {
+  .item-row.selected .row-age,
+  .item-row:hover .row-due,
+  .item-row.selected .row-due {
     display: none;
   }
 

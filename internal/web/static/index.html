@@ -85,14 +85,14 @@
 
       <div class="rail-footer">
         <div class="rail-footer-actions">
-          <button id="settings-btn" class="rail-footer-btn" type="button" data-i18n-tip="footer.settingsTip" data-i18n-aria="footer.settings" data-tip="自定义 Emoji 规则、降噪过滤、语言与 Mattermost 连接" data-tip-pos="top" aria-label="设置">
+          <button id="settings-btn" class="rail-footer-btn" type="button" data-i18n-tip="footer.settingsTip" data-i18n-aria="footer.settings" data-tip="自定义触发规则、降噪过滤、语言与 Mattermost 连接" data-tip-pos="top" aria-label="设置">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="8" cy="8" r="2.2"/>
               <path d="M13.2 8a5.2 5.2 0 0 0-.1-.9l1.3-1-.9-1.6-1.5.5a5 5 0 0 0-1.5-.9L10.2 2.5H8.3l-.3 1.6a5 5 0 0 0-1.5.9L5 4.5l-.9 1.6 1.3 1a5 5 0 0 0 0 1.8l-1.3 1 .9 1.6 1.5-.5a5 5 0 0 0 1.5.9l.3 1.6h1.9l.3-1.6a5 5 0 0 0 1.5-.9l1.5.5.9-1.6-1.3-1c.1-.3.1-.6.1-.9Z"/>
             </svg>
             <span data-i18n="footer.settings">设置</span>
           </button>
-          <button id="shortcuts-btn" class="rail-footer-btn" type="button" data-i18n-tip="footer.guideTip" data-i18n-aria="guide.title" data-tip="查看快捷键与当前 Emoji 遥控规则" data-tip-kbd="?" data-tip-pos="top" aria-label="用法与快捷键">
+          <button id="shortcuts-btn" class="rail-footer-btn" type="button" data-i18n-tip="footer.guideTip" data-i18n-aria="guide.title" data-tip="查看快捷键与当前触发规则" data-tip-kbd="?" data-tip-pos="top" aria-label="用法与快捷键">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="8" cy="8" r="5.5"/>
               <path d="M6.4 6.3a1.7 1.7 0 0 1 3.1.9c0 1.1-1.5 1.3-1.5 2.2"/>
@@ -112,6 +112,7 @@
               <circle cx="7" cy="7" r="4.5"/>
               <path d="m10.5 10.5 3 3"/>
             </svg>
+            <div id="filter-chips" class="filter-chips hidden"></div>
             <input id="search-input" class="search-input" type="search" data-i18n-placeholder="search.placeholder" data-i18n-aria="search.aria" placeholder="搜索发件人、频道、内容或标签…" autocomplete="off" spellcheck="false" aria-label="搜索消息">
             <kbd id="search-kbd" class="kbd-hint" data-i18n-tip="search.focusTip" data-tip="按 / 快速聚焦搜索" data-tip-pos="bottom">/</kbd>
             <button id="search-clear" class="icon-btn hidden" type="button" data-i18n-tip="search.clearTip" data-i18n-aria="search.clearTip" data-tip="清除搜索" data-tip-pos="bottom" aria-label="清除搜索">
@@ -173,6 +174,23 @@
             <button class="chip-btn" type="button" data-snooze="4" data-i18n="snooze.plus4h" data-i18n-tip="snooze.plus4hTip" data-tip="4 小时后回到列表">+4 小时</button>
             <button class="chip-btn" type="button" data-snooze="tomorrow" data-i18n="snooze.tomorrow" data-i18n-tip="snooze.tomorrowTip" data-tip="明早 9:00 回到列表">明早 9:00</button>
           </div>
+
+          <div id="due-bar" class="due-bar">
+            <span class="due-icon" data-i18n-tip="due.labelTip" data-tip="设置截止日期" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2.5" y="3.5" width="11" height="10" rx="2"/>
+                <path d="M5.5 2v2.5M10.5 2v2.5M2.5 6.8h11"/>
+              </svg>
+            </span>
+            <button class="due-chip" type="button" data-due="today" data-i18n="due.today">今天</button>
+            <button class="due-chip" type="button" data-due="tomorrow" data-i18n="due.tomorrow">明天</button>
+            <button class="due-chip" type="button" data-due="week" data-i18n="due.thisWeek">本周</button>
+            <span class="due-custom-wrap">
+              <button id="due-custom-btn" class="due-chip" type="button" data-i18n="due.custom">日期…</button>
+              <input id="due-date-input" class="due-date-input" type="date" tabindex="-1" data-i18n-aria="due.customAria" aria-label="选择截止日期">
+            </span>
+            <button id="due-clear-btn" class="due-clear-btn hidden" type="button" data-i18n-tip="due.clearTip" data-i18n-aria="due.clearTip" data-tip="清除截止日期" aria-label="清除截止日期">×</button>
+          </div>
         </div>
 
         <div id="drawer-messages" class="drawer-messages"></div>
@@ -184,8 +202,22 @@
               <span class="priority-dot" aria-hidden="true"></span>
               <span data-i18n="drawer.highPriority">高优先级</span>
             </button>
+            <button id="drawer-note-toggle" class="prop-toggle note-toggle" type="button" aria-expanded="false" data-i18n-tip="drawer.noteToggleTip" data-tip="展开 / 收起私密备注">
+              <span class="note-dot" aria-hidden="true"></span>
+              <span data-i18n="drawer.noteToggle">备注</span>
+            </button>
           </div>
-          <textarea id="drawer-note" class="note-input" rows="2" maxlength="10000" data-i18n-placeholder="drawer.notePlaceholder" data-i18n-aria="drawer.noteAria" placeholder="添加私密备注（⌘/Ctrl + Enter 保存）…" aria-label="私密备注"></textarea>
+          <textarea id="drawer-note" class="note-input hidden" rows="2" maxlength="10000" data-i18n-placeholder="drawer.notePlaceholder" data-i18n-aria="drawer.noteAria" placeholder="添加私密备注（⌘/Ctrl + Enter 保存）…" aria-label="私密备注"></textarea>
+          <div class="reply-composer">
+            <textarea id="drawer-reply" class="reply-input" rows="2" maxlength="16000" data-i18n-placeholder="drawer.replyPlaceholder" data-i18n-aria="drawer.replyAria" placeholder="直接回复到原对话…" aria-label="直接回复"></textarea>
+            <div class="reply-footer">
+              <div id="reply-rule-preview" class="reply-rule-preview hidden" aria-live="polite"></div>
+              <button id="drawer-reply-send" class="primary-btn reply-send-btn" type="button" disabled data-i18n-tip="drawer.replySendTip" data-tip="发送回复到 Mattermost 原对话">
+                <span data-i18n="drawer.replySend">发送</span>
+                <kbd id="reply-send-kbd" class="btn-kbd">⌘↵</kbd>
+              </button>
+            </div>
+          </div>
         </div>
       </aside>
     </div>
@@ -195,7 +227,7 @@
     <div class="modal">
       <div class="modal-header">
         <div class="modal-tabs" role="tablist">
-          <button class="tab-btn active" type="button" role="tab" data-tab="emoji" aria-selected="true" data-i18n="settings.tabEmoji">Emoji 规则</button>
+          <button class="tab-btn active" type="button" role="tab" data-tab="emoji" aria-selected="true" data-i18n="settings.tabEmoji">触发规则</button>
           <button class="tab-btn" type="button" role="tab" data-tab="filters" aria-selected="false" data-i18n="settings.tabFilters">过滤与超时</button>
           <button class="tab-btn" type="button" role="tab" data-tab="system" aria-selected="false" data-i18n="settings.tabSystem">系统设置</button>
         </div>
@@ -211,17 +243,24 @@
           <table class="rules-table">
             <thead>
               <tr>
-                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colEmoji" data-i18n-tip="settings.colEmojiTip" data-tip="Mattermost 表情名，不含冒号，如 pushpin 或公司自定义表情">Emoji 名称</span></th>
-                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colAction" data-i18n-tip="settings.colActionTip" data-tip="给任意消息贴该 Emoji 后执行的动作">触发动作</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colEmoji" data-i18n-tip="settings.colEmojiTip" data-tip="可选，不含冒号的 Mattermost 表情名（贴表情或回复内带 :emoji: 均可触发）">Emoji 名称</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colKeywords" data-i18n-tip="settings.colKeywordsTip" data-tip="逗号分隔，回复消息包含任意关键词即自动触发">回复关键词（或）</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colAction" data-i18n-tip="settings.colActionTip" data-tip="贴 Emoji 或回复命中关键词后自动执行的动作">触发动作</span></th>
                 <th><span class="tip-cue" tabindex="0" data-i18n="settings.colTag" data-i18n-tip="settings.colTagTip" data-tip="可选，自动给卡片打上的标签">标签</span></th>
                 <th><span class="tip-cue" tabindex="0" data-i18n="settings.colPriority" data-i18n-tip="settings.colPriorityTip" data-tip="可选，设为高优先级置顶">优先级</span></th>
-                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colHours" data-i18n-tip="settings.colHoursTip" data-tip="仅动作选「延后」时生效">延后(小时)</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colHours" data-i18n-tip="settings.colHoursTip" data-tip="仅动作选「延后」时生效">延后(h)</span></th>
                 <th></th>
               </tr>
             </thead>
             <tbody id="emoji-rules-body"></tbody>
           </table>
-          <button id="add-rule-btn" class="quiet-btn add-rule-btn" type="button" data-i18n="settings.addRule" data-i18n-tip="settings.addRuleTip" data-tip="新增一条 Emoji 触发规则">+ 添加规则</button>
+          <div class="rules-bar">
+            <button id="add-rule-btn" class="quiet-btn" type="button" data-i18n="settings.addRule" data-i18n-tip="settings.addRuleTip" data-tip="新增一条触发规则">+ 添加规则</button>
+            <label class="checkbox-inline" for="set-track-outgoing-waiting">
+              <input id="set-track-outgoing-waiting" type="checkbox" checked>
+              <span class="tip-cue" tabindex="0" data-i18n="settings.trackOutgoingWaiting" data-i18n-tip="settings.trackOutgoingWaitingTip" data-tip="在频道主动发新帖时，若内容命中「等待对方」规则，自动创建等待对方卡片追踪回复">主动发帖命中「等待对方」时自动追踪</span>
+            </label>
+          </div>
         </section>
 
         <section id="tab-filters" class="tab-panel hidden">
@@ -347,16 +386,18 @@
               <div class="shortcut-row"><span data-i18n="shortcut.toWaiting">标为等待对方</span><kbd>w</kbd></div>
               <div class="shortcut-row"><span data-i18n="shortcut.snooze">延后提醒</span><kbd>s</kbd></div>
               <div class="shortcut-row"><span data-i18n="shortcut.toDone">标为已完成</span><kbd>e</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.undo">撤销上次操作</span><kbd>z</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.sendReply">发送回复</span><kbd>⌘/Ctrl ↵</kbd></div>
               <div class="shortcut-row"><span data-i18n="shortcut.search">聚焦搜索</span><kbd>/</kbd></div>
               <div class="shortcut-row"><span data-i18n="shortcut.switchView">切换视图</span><kbd>1–6</kbd></div>
               <div class="shortcut-row"><span data-i18n="shortcut.close">关闭面板</span><kbd>Esc</kbd></div>
             </div>
           </section>
 
-          <section class="guide-section" data-i18n-aria="guide.emojiHeading" aria-label="当前 Emoji 遥控">
+          <section class="guide-section" data-i18n-aria="guide.emojiHeading" aria-label="当前触发规则">
             <div class="guide-head">
-              <span class="guide-title" data-i18n="guide.emojiHeading">当前 Emoji 遥控</span>
-              <button id="guide-open-settings" class="guide-link-btn" type="button" data-i18n="guide.editRules" data-i18n-tip="guide.editRulesTip" data-tip="打开设置自定义 Emoji 规则">自定义规则 →</button>
+              <span class="guide-title" data-i18n="guide.emojiHeading">当前触发规则</span>
+              <button id="guide-open-settings" class="guide-link-btn" type="button" data-i18n="guide.editRules" data-i18n-tip="guide.editRulesTip" data-tip="打开设置自定义触发规则">自定义规则 →</button>
             </div>
             <div id="guide-emoji-list" class="guide-emoji-list"></div>
           </section>

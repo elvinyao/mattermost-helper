@@ -282,6 +282,8 @@ func TestEmojiRuleValidation(t *testing.T) {
 		NewEmojiRule(":::", "task"),
 		NewEmojiRule("bad emoji!", "task"),
 		NewEmojiRule("pushpin", "archive_forever"),
+		{Emoji: "", ReplyKeywords: []string{"  ", ""}, Action: "task", Priority: "normal", SnoozeHours: 4},
+		{Emoji: "bad emoji!", ReplyKeywords: []string{"我看下"}, Action: "task", Priority: "normal", SnoozeHours: 4},
 		{Emoji: "pushpin", Action: "task", Priority: "urgent", SnoozeHours: 4},
 		{Emoji: "alarm_clock", Action: "snooze", Priority: "normal", SnoozeHours: 0},
 		{Emoji: "alarm_clock", Action: "snooze", Priority: "normal", SnoozeHours: 999},
@@ -291,14 +293,89 @@ func TestEmojiRuleValidation(t *testing.T) {
 			t.Errorf("expected validation error for %+v", br)
 		}
 	}
+
+	// Keyword-only rule (empty Emoji) is valid.
+	kwOnly, err := EmojiRule{
+		Emoji:         "   ",
+		ReplyKeywords: []string{" 我看下 ", "", "on it"},
+		Action:        "task",
+		Priority:      "normal",
+		Tag:           "follow-up",
+		SnoozeHours:   4,
+	}.Validate()
+	if err != nil {
+		t.Fatalf("keyword-only rule should be valid: %v", err)
+	}
+	if kwOnly.Emoji != "" || !reflect.DeepEqual(kwOnly.ReplyKeywords, []string{"我看下", "on it"}) {
+		t.Fatalf("unexpected keyword-only rule: %+v", kwOnly)
+	}
+
+	// Emoji-only rule has non-nil empty ReplyKeywords slice.
+	emojiOnly, err := EmojiRule{
+		Emoji:       "rocket",
+		Action:      "task",
+		Priority:    "high",
+		SnoozeHours: 4,
+	}.Validate()
+	if err != nil {
+		t.Fatalf("emoji-only rule should be valid: %v", err)
+	}
+	if emojiOnly.ReplyKeywords == nil || len(emojiOnly.ReplyKeywords) != 0 {
+		t.Fatalf("expected non-nil empty ReplyKeywords, got %#v", emojiOnly.ReplyKeywords)
+	}
+
+	// Unified Emoji + ReplyKeywords OR rule.
+	both, err := EmojiRule{
+		Emoji:         ":hourglass_flowing_sand:",
+		ReplyKeywords: []string{"麻烦确认", " お願いします "},
+		Action:        "waiting",
+		Priority:      "normal",
+		SnoozeHours:   4,
+	}.Validate()
+	if err != nil {
+		t.Fatalf("emoji+keyword rule should be valid: %v", err)
+	}
+	if both.Emoji != "hourglass_flowing_sand" || !reflect.DeepEqual(both.ReplyKeywords, []string{"麻烦确认", "お願いします"}) {
+		t.Fatalf("unexpected unified rule: %+v", both)
+	}
 }
 
 func TestUserSettingsJSONAndStore(t *testing.T) {
 	defaults := DefaultUserSettings()
-	if len(defaults.EmojiRules) != 4 || !defaults.IgnoreBots ||
+	if len(defaults.EmojiRules) != 4 || !defaults.TrackOutgoingWaiting || !defaults.IgnoreBots ||
 		defaults.WaitingTimeoutHours != 24 || defaults.FYIAutoArchiveDays != 3 ||
 		defaults.DefaultSnoozeHours != 4 || defaults.Language != "" {
 		t.Fatalf("unexpected defaults: %+v", defaults)
+	}
+	wantDefaultRules := []EmojiRule{
+		{Emoji: "pushpin", ReplyKeywords: []string{"我看下", "確認します"}, Action: "task", Priority: "normal", Tag: "", SnoozeHours: 4},
+		{Emoji: "hourglass_flowing_sand", ReplyKeywords: []string{"麻烦确认", "お願いします"}, Action: "waiting", Priority: "normal", Tag: "", SnoozeHours: 4},
+		{Emoji: "alarm_clock", ReplyKeywords: []string{"明天再看", "明日確認"}, Action: "snooze", Priority: "normal", Tag: "", SnoozeHours: 4},
+		{Emoji: "white_check_mark", ReplyKeywords: []string{}, Action: "done", Priority: "normal", Tag: "", SnoozeHours: 4},
+	}
+	if !reflect.DeepEqual(defaults.EmojiRules, wantDefaultRules) {
+		t.Fatalf("default emoji rules mismatch:\ngot:  %+v\nwant: %+v", defaults.EmojiRules, wantDefaultRules)
+	}
+
+	// Legacy v0.1 settings JSON without reply_keywords or track_outgoing_waiting loads cleanly with defaults.
+	var legacy UserSettings
+	if err := json.Unmarshal([]byte(`{
+		"emoji_rules": [{"emoji": "pushpin", "action": "task"}],
+		"vip_users": ["boss"]
+	}`), &legacy); err != nil {
+		t.Fatalf("legacy unmarshal failed: %v", err)
+	}
+	if !legacy.TrackOutgoingWaiting || len(legacy.EmojiRules) != 1 || legacy.EmojiRules[0].ReplyKeywords == nil || len(legacy.EmojiRules[0].ReplyKeywords) != 0 {
+		t.Fatalf("unexpected legacy unmarshal: %+v", legacy)
+	}
+
+	// Explicit track_outgoing_waiting=false is preserved.
+	var disabledOutgoing UserSettings
+	if err := json.Unmarshal([]byte(`{"track_outgoing_waiting": false}`), &disabledOutgoing); err != nil {
+		t.Fatalf("track_outgoing_waiting=false unmarshal failed: %v", err)
+	}
+	if disabledOutgoing.TrackOutgoingWaiting {
+		t.Fatalf("expected track_outgoing_waiting=false")
 	}
 
 	// JSON roundtrip

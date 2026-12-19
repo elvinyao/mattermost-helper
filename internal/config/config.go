@@ -529,31 +529,41 @@ func NormalizeEmoji(name string) (string, error) {
 	return cleaned, nil
 }
 
-// EmojiRule maps one of the user's Mattermost reactions to an inbox action.
+// EmojiRule maps a user's Mattermost reaction emoji and/or reply keywords to an inbox action.
 type EmojiRule struct {
-	Emoji       string `json:"emoji"`
-	Action      string `json:"action"`
-	Priority    string `json:"priority"`
-	Tag         string `json:"tag"`
-	SnoozeHours int    `json:"snooze_hours"`
+	Emoji         string   `json:"emoji"`
+	ReplyKeywords []string `json:"reply_keywords"`
+	Action        string   `json:"action"`
+	Priority      string   `json:"priority"`
+	Tag           string   `json:"tag"`
+	SnoozeHours   int      `json:"snooze_hours"`
 }
 
 // NewEmojiRule constructs an EmojiRule with default Priority ("normal") and SnoozeHours (4).
 func NewEmojiRule(emoji, action string) EmojiRule {
 	return EmojiRule{
-		Emoji:       emoji,
-		Action:      action,
-		Priority:    "normal",
-		Tag:         "",
-		SnoozeHours: DefaultSnoozeHrs,
+		Emoji:         emoji,
+		ReplyKeywords: []string{},
+		Action:        action,
+		Priority:      "normal",
+		Tag:           "",
+		SnoozeHours:   DefaultSnoozeHrs,
 	}
 }
 
 // Validate normalizes and validates an EmojiRule.
 func (r EmojiRule) Validate() (EmojiRule, error) {
-	emoji, err := NormalizeEmoji(r.Emoji)
-	if err != nil {
-		return EmojiRule{}, err
+	replyKeywords := cleanStringList(r.ReplyKeywords)
+	var emoji string
+	if strings.TrimSpace(r.Emoji) != "" {
+		var err error
+		emoji, err = NormalizeEmoji(r.Emoji)
+		if err != nil {
+			return EmojiRule{}, err
+		}
+	}
+	if emoji == "" && len(replyKeywords) == 0 {
+		return EmojiRule{}, errors.New("emoji rule must specify an emoji or at least one reply keyword")
 	}
 	action := strings.ToLower(strings.TrimSpace(r.Action))
 	if !slices.Contains(ValidEmojiActions, action) {
@@ -567,11 +577,12 @@ func (r EmojiRule) Validate() (EmojiRule, error) {
 		return EmojiRule{}, fmt.Errorf("snooze_hours must be between 1 and %d", maxSnoozeHrs)
 	}
 	return EmojiRule{
-		Emoji:       emoji,
-		Action:      action,
-		Priority:    priority,
-		Tag:         strings.TrimSpace(r.Tag),
-		SnoozeHours: r.SnoozeHours,
+		Emoji:         emoji,
+		ReplyKeywords: replyKeywords,
+		Action:        action,
+		Priority:      priority,
+		Tag:           strings.TrimSpace(r.Tag),
+		SnoozeHours:   r.SnoozeHours,
 	}, nil
 }
 
@@ -580,8 +591,9 @@ func (r EmojiRule) Validate() (EmojiRule, error) {
 func (r *EmojiRule) UnmarshalJSON(data []byte) error {
 	type alias EmojiRule
 	aux := alias{
-		Priority:    "normal",
-		SnoozeHours: DefaultSnoozeHrs,
+		ReplyKeywords: []string{},
+		Priority:      "normal",
+		SnoozeHours:   DefaultSnoozeHrs,
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
@@ -594,29 +606,30 @@ func (r *EmojiRule) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// DefaultEmojiRules returns a fresh slice of default emoji reaction rules.
+// DefaultEmojiRules returns a fresh slice of default unified reaction/reply trigger rules.
 func DefaultEmojiRules() []EmojiRule {
 	return []EmojiRule{
-		{Emoji: "pushpin", Action: "task", Priority: "normal", Tag: "", SnoozeHours: DefaultSnoozeHrs},
-		{Emoji: "white_check_mark", Action: "done", Priority: "normal", Tag: "", SnoozeHours: DefaultSnoozeHrs},
-		{Emoji: "hourglass_flowing_sand", Action: "waiting", Priority: "normal", Tag: "", SnoozeHours: DefaultSnoozeHrs},
-		{Emoji: "alarm_clock", Action: "snooze", Priority: "normal", Tag: "", SnoozeHours: DefaultSnoozeHrs},
+		{Emoji: "pushpin", ReplyKeywords: []string{"我看下", "確認します"}, Action: "task", Priority: "normal", Tag: "", SnoozeHours: DefaultSnoozeHrs},
+		{Emoji: "hourglass_flowing_sand", ReplyKeywords: []string{"麻烦确认", "お願いします"}, Action: "waiting", Priority: "normal", Tag: "", SnoozeHours: DefaultSnoozeHrs},
+		{Emoji: "alarm_clock", ReplyKeywords: []string{"明天再看", "明日確認"}, Action: "snooze", Priority: "normal", Tag: "", SnoozeHours: DefaultSnoozeHrs},
+		{Emoji: "white_check_mark", ReplyKeywords: []string{}, Action: "done", Priority: "normal", Tag: "", SnoozeHours: DefaultSnoozeHrs},
 	}
 }
 
 // UserSettings holds user-editable triage rules, filters, timeouts, and UI language.
 type UserSettings struct {
-	EmojiRules          []EmojiRule `json:"emoji_rules"`
-	VIPUsers            []string    `json:"vip_users"`
-	VIPChannels         []string    `json:"vip_channels"`
-	MutedChannels       []string    `json:"muted_channels"`
-	IgnoreBots          bool        `json:"ignore_bots"`
-	Keywords            []string    `json:"keywords"`
-	PoliteClosings      []string    `json:"polite_closings"`
-	WaitingTimeoutHours int         `json:"waiting_timeout_hours"`
-	FYIAutoArchiveDays  int         `json:"fyi_auto_archive_days"`
-	DefaultSnoozeHours  int         `json:"default_snooze_hours"`
-	Language            string      `json:"language"`
+	EmojiRules           []EmojiRule `json:"emoji_rules"`
+	TrackOutgoingWaiting bool        `json:"track_outgoing_waiting"`
+	VIPUsers             []string    `json:"vip_users"`
+	VIPChannels          []string    `json:"vip_channels"`
+	MutedChannels        []string    `json:"muted_channels"`
+	IgnoreBots           bool        `json:"ignore_bots"`
+	Keywords             []string    `json:"keywords"`
+	PoliteClosings       []string    `json:"polite_closings"`
+	WaitingTimeoutHours  int         `json:"waiting_timeout_hours"`
+	FYIAutoArchiveDays   int         `json:"fyi_auto_archive_days"`
+	DefaultSnoozeHours   int         `json:"default_snooze_hours"`
+	Language             string      `json:"language"`
 }
 
 // DefaultUserSettings returns a fresh UserSettings populated with defaults.
@@ -624,17 +637,18 @@ func DefaultUserSettings() UserSettings {
 	closings := make([]string, len(DefaultPoliteClosings))
 	copy(closings, DefaultPoliteClosings)
 	return UserSettings{
-		EmojiRules:          DefaultEmojiRules(),
-		VIPUsers:            []string{},
-		VIPChannels:         []string{},
-		MutedChannels:       []string{},
-		IgnoreBots:          true,
-		Keywords:            []string{},
-		PoliteClosings:      closings,
-		WaitingTimeoutHours: DefaultWaitingTimeoutHrs,
-		FYIAutoArchiveDays:  DefaultFYIAutoArchiveDays,
-		DefaultSnoozeHours:  DefaultSnoozeHrs,
-		Language:            "",
+		EmojiRules:           DefaultEmojiRules(),
+		TrackOutgoingWaiting: true,
+		VIPUsers:             []string{},
+		VIPChannels:          []string{},
+		MutedChannels:        []string{},
+		IgnoreBots:           true,
+		Keywords:             []string{},
+		PoliteClosings:       closings,
+		WaitingTimeoutHours:  DefaultWaitingTimeoutHrs,
+		FYIAutoArchiveDays:   DefaultFYIAutoArchiveDays,
+		DefaultSnoozeHours:   DefaultSnoozeHrs,
+		Language:             "",
 	}
 }
 
@@ -675,17 +689,18 @@ func (u UserSettings) Validate() (UserSettings, error) {
 	}
 
 	return UserSettings{
-		EmojiRules:          rules,
-		VIPUsers:            cleanStringList(u.VIPUsers),
-		VIPChannels:         cleanStringList(u.VIPChannels),
-		MutedChannels:       cleanStringList(u.MutedChannels),
-		IgnoreBots:          u.IgnoreBots,
-		Keywords:            cleanStringList(u.Keywords),
-		PoliteClosings:      cleanStringList(u.PoliteClosings),
-		WaitingTimeoutHours: u.WaitingTimeoutHours,
-		FYIAutoArchiveDays:  u.FYIAutoArchiveDays,
-		DefaultSnoozeHours:  u.DefaultSnoozeHours,
-		Language:            lang,
+		EmojiRules:           rules,
+		TrackOutgoingWaiting: u.TrackOutgoingWaiting,
+		VIPUsers:             cleanStringList(u.VIPUsers),
+		VIPChannels:          cleanStringList(u.VIPChannels),
+		MutedChannels:        cleanStringList(u.MutedChannels),
+		IgnoreBots:           u.IgnoreBots,
+		Keywords:             cleanStringList(u.Keywords),
+		PoliteClosings:       cleanStringList(u.PoliteClosings),
+		WaitingTimeoutHours:  u.WaitingTimeoutHours,
+		FYIAutoArchiveDays:   u.FYIAutoArchiveDays,
+		DefaultSnoozeHours:   u.DefaultSnoozeHours,
+		Language:             lang,
 	}, nil
 }
 

@@ -3,8 +3,10 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,6 +65,7 @@ type mockAPI struct {
 	getUserFn        func(context.Context, string) (*model.User, error)
 	getPostsSinceFn  func(context.Context, string, int64) (*model.PostList, error)
 	getPostFn        func(context.Context, string) (*model.Post, error)
+	createPostFn     func(context.Context, *model.Post) (*model.Post, error)
 	getPostThreadFn  func(context.Context, string) (*model.PostList, error)
 	getUserThreadsFn func(context.Context, string, int64) ([]*model.ThreadResponse, error)
 	searchPostsFn    func(context.Context, string, string) (*model.PostList, error)
@@ -74,6 +77,7 @@ type mockAPI struct {
 	getChannelsCalls atomic.Int32
 	getPostsCalls    atomic.Int32
 	getPostCalls     atomic.Int32
+	createPostCalls  atomic.Int32
 	getUserCalls     atomic.Int32
 	searchCalls      atomic.Int32
 	dialCalls        []wsDialCall
@@ -134,6 +138,29 @@ func newDefaultMockAPI() *mockAPI {
 		return pl, nil
 	}
 	m.getPostFn = func(context.Context, string) (*model.Post, error) { return nil, nil }
+	m.createPostFn = func(_ context.Context, p *model.Post) (*model.Post, error) {
+		id := p.Id
+		if id == "" {
+			id = "p-created-mock"
+		}
+		uid := p.UserId
+		if uid == "" {
+			uid = "u-me"
+		}
+		createdAt := p.CreateAt
+		if createdAt == 0 {
+			createdAt = time.Now().UnixMilli()
+		}
+		return &model.Post{
+			Id:        id,
+			UserId:    uid,
+			ChannelId: p.ChannelId,
+			RootId:    p.RootId,
+			Message:   p.Message,
+			CreateAt:  createdAt,
+			UpdateAt:  createdAt,
+		}, nil
+	}
 	m.getPostThreadFn = func(context.Context, string) (*model.PostList, error) { return model.NewPostList(), nil }
 	m.getReactionsFn = func(context.Context, string) ([]*model.Reaction, error) { return nil, nil }
 	m.dialWSFn = func(ctx context.Context, _ string, _ int64) (mm.WSConn, error) {
@@ -172,6 +199,10 @@ func (m *mockAPI) GetChannelPostsSince(ctx context.Context, channelID string, si
 func (m *mockAPI) GetPost(ctx context.Context, postID string) (*model.Post, error) {
 	m.getPostCalls.Add(1)
 	return m.getPostFn(ctx, postID)
+}
+func (m *mockAPI) CreatePost(ctx context.Context, post *model.Post) (*model.Post, error) {
+	m.createPostCalls.Add(1)
+	return m.createPostFn(ctx, post)
 }
 func (m *mockAPI) GetPostThread(ctx context.Context, postID string) (*model.PostList, error) {
 	return m.getPostThreadFn(ctx, postID)
@@ -788,6 +819,247 @@ func TestFetchAllChannels404FallbackAndFirstNameMention(t *testing.T) {
 	if it == nil || it.State != "reply" || it.TriggerKind != "mention" {
 		t.Fatalf("expected reply item via first_name mention, got %+v", it)
 	}
+}
+
+func TestDefaultTeamPersistenceRedirectRepairAndDMDeepLinks(t *testing.T) {
+	db, ss := setupSyncEnv(t)
+	// Pre-seed a legacy item with /_redirect/pl/ deep links.
+	_, err := db.UpsertItem(store.Item{
+		UnitKey:        "dm:ch-old-dm",
+		State:          "reply",
+		TriggerKind:    "dm",
+		ChannelID:      "ch-old-dm",
+		ChannelName:    "alice",
+		ChannelType:    "D",
+		LatestPostID:   "p-old-dm",
+		TriggerAt:      1000,
+		LastActivityAt: 1000,
+		WebURL:         "https://chat.example.com/_redirect/pl/p-old-dm",
+		DesktopURL:     "mattermost://chat.example.com/_redirect/pl/p-old-dm",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	api := newDefaultMockAPI()
+	api.getChannelFn = func(_ context.Context, cid string) (*model.Channel, error) {
+		if cid == "ch-dm-live" {
+			return &model.Channel{Id: cid, TeamId: "", Type: model.ChannelTypeDirect, Name: "u-alice__u-me"}, nil
+		}
+		return &model.Channel{Id: cid, TeamId: "t-eng", Type: model.ChannelTypeOpen, Name: "backend", DisplayName: "Backend"}, nil
+	}
+
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-123", VerifySSL: true, Source: "env"}
+	mgr := NewManager(false, conn, db, ss, nil, WithClient(api))
+	ctx := context.Background()
+
+	res := mgr.SyncNow(ctx)
+	if !res.OK {
+		t.Fatalf("SyncNow failed: %+v", res)
+	}
+	if val, ok, _ := db.GetKV("default_team_name"); !ok || val != "engineering" {
+		t.Fatalf("expected default_team_name=engineering in kv, got (%q, %v)", val, ok)
+	}
+	if mgr.Engine().DefaultTeam() != "engineering" {
+		t.Fatalf("expected engine default team engineering, got %q", mgr.Engine().DefaultTeam())
+	}
+	repaired, _ := db.GetItem("dm:ch-old-dm")
+	if repaired.WebURL != "https://chat.example.com/engineering/pl/p-old-dm" ||
+		repaired.DesktopURL != "mattermost://chat.example.com/engineering/pl/p-old-dm" {
+		t.Fatalf("legacy redirect link not repaired: %+v", repaired)
+	}
+
+	// New DM arriving via WS uses /engineering/pl/<post_id>.
+	dmPostJSON, _ := json.Marshal(map[string]any{
+		"id":         "p-dm-new",
+		"user_id":    "u-alice",
+		"channel_id": "ch-dm-live",
+		"message":    "Quick sync?",
+		"create_at":  5000,
+		"update_at":  5000,
+	})
+	dmItem, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPosted, 1, map[string]any{
+		"post": string(dmPostJSON),
+	}))
+	if err != nil || dmItem == nil {
+		t.Fatalf("WS DM failed: %+v err=%v", dmItem, err)
+	}
+	if dmItem.WebURL != "https://chat.example.com/engineering/pl/p-dm-new" ||
+		dmItem.DesktopURL != "mattermost://chat.example.com/engineering/pl/p-dm-new" {
+		t.Fatalf("expected /engineering/pl/ DM links, got web=%s desktop=%s", dmItem.WebURL, dmItem.DesktopURL)
+	}
+}
+
+func TestReplyToItemDemoAndLiveModes(t *testing.T) {
+	t.Run("demo_mode", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		var mu sync.Mutex
+		var events []map[string]any
+		mgr := NewManager(true, config.ResolvedConnection{}, db, ss, func(ev map[string]any) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}, WithClient(api), WithMaintenanceInterval(time.Hour))
+		mgr.Start(context.Background())
+		defer mgr.Stop()
+
+		// Missing item -> ErrNotFound.
+		if _, err := mgr.ReplyToItem(context.Background(), "thread:does-not-exist", "hi"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+		// Empty message -> error.
+		if _, err := mgr.ReplyToItem(context.Background(), "dm:demo-ch-elena", "   "); err == nil {
+			t.Fatalf("expected error on empty reply text")
+		}
+
+		// Reply with keyword "我看下" transitions demo DM reply -> task!
+		res1, err := mgr.ReplyToItem(context.Background(), "dm:demo-ch-elena", "我看下，17:30 前给你签字")
+		if err != nil {
+			t.Fatalf("demo ReplyToItem keyword failed: %v", err)
+		}
+		if res1.Item == nil || res1.Item.State != "task" || res1.MatchedAction != "task" || res1.MatchedToken != "我看下" ||
+			!strings.HasPrefix(res1.PostID, "demo-reply-") {
+			t.Fatalf("unexpected demo keyword ReplyResult: %+v", res1)
+		}
+		if api.createPostCalls.Load() != 0 {
+			t.Fatalf("demo mode must make zero network calls")
+		}
+		msgs, _ := db.ListMessages("dm:demo-ch-elena", 30)
+		lastMsg := msgs[len(msgs)-1]
+		if lastMsg.PostID != res1.PostID || !lastMsg.IsMe || lastMsg.Text != "我看下，17:30 前给你签字" {
+			t.Fatalf("unexpected last demo message: %+v", lastMsg)
+		}
+
+		// Plain reply on demo channel thread resolves reply -> done.
+		res2, err := mgr.ReplyToItem(context.Background(), "thread:demo-p-201", "已经切到 transaction pooling 了")
+		if err != nil {
+			t.Fatalf("demo ReplyToItem plain failed: %v", err)
+		}
+		if res2.Item == nil || res2.Item.State != "done" || res2.MatchedAction != "" || res2.MatchedToken != "" {
+			t.Fatalf("unexpected demo plain ReplyResult: %+v", res2)
+		}
+
+		mu.Lock()
+		replyRefreshes := 0
+		for _, e := range events {
+			if e["type"] == "refresh" && e["reason"] == "reply" {
+				replyRefreshes++
+			}
+		}
+		mu.Unlock()
+		if replyRefreshes < 2 {
+			t.Fatalf("expected >= 2 SSE reply refresh events, got %d", replyRefreshes)
+		}
+	})
+
+	t.Run("live_mode_and_not_connected", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		_, _ = db.UpsertItem(store.Item{
+			UnitKey:        "thread:p-live-root",
+			State:          "reply",
+			NeedsReply:     true,
+			TriggerKind:    "mention",
+			ChannelID:      "ch-1",
+			ChannelName:    "backend",
+			ChannelType:    "O",
+			TeamName:       "engineering",
+			RootID:         "",
+			LatestPostID:   "p-live-root",
+			SenderID:       "u-alice",
+			SenderName:     "Alice",
+			Preview:        "@elvin please review",
+			TriggerAt:      1000,
+			LastActivityAt: 1000,
+		})
+
+		// Unconfigured manager -> ErrNotConnected.
+		unconf := NewManager(false, config.ResolvedConnection{Source: "none"}, db, ss, nil)
+		if _, err := unconf.ReplyToItem(context.Background(), "thread:p-live-root", "checking"); !errors.Is(err, ErrNotConnected) {
+			t.Fatalf("expected ErrNotConnected on unconfigured manager, got %v", err)
+		}
+
+		api := newDefaultMockAPI()
+		type sentPost struct {
+			ChannelID string
+			RootID    string
+			Message   string
+		}
+		var sentPosts []sentPost
+		api.createPostFn = func(_ context.Context, p *model.Post) (*model.Post, error) {
+			sentPosts = append(sentPosts, sentPost{
+				ChannelID: p.ChannelId,
+				RootID:    p.RootId,
+				Message:   p.Message,
+			})
+			return &model.Post{
+				Id:        "p-live-reply-1",
+				UserId:    "u-me",
+				ChannelId: p.ChannelId,
+				RootId:    p.RootId,
+				Message:   p.Message,
+				CreateAt:  9000,
+				UpdateAt:  9000,
+			}, nil
+		}
+
+		var mu sync.Mutex
+		var events []map[string]any
+		conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-live", VerifySSL: true, Source: "env"}
+		mgr := NewManager(false, conn, db, ss, func(ev map[string]any) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}, WithClient(api))
+		ctx := context.Background()
+
+		// Bootstrap client & engine via SyncNow.
+		if syncRes := mgr.SyncNow(ctx); !syncRes.OK {
+			t.Fatalf("SyncNow failed: %+v", syncRes)
+		}
+
+		// Live reply with "麻烦确认" -> calls CreatePost with RootId="p-live-root" and transitions item to waiting!
+		res, err := mgr.ReplyToItem(ctx, "thread:p-live-root", "已更新 PR，麻烦确认")
+		if err != nil {
+			t.Fatalf("live ReplyToItem failed: %v", err)
+		}
+		if len(sentPosts) != 1 || sentPosts[0].ChannelID != "ch-1" || sentPosts[0].RootID != "p-live-root" || sentPosts[0].Message != "已更新 PR，麻烦确认" {
+			t.Fatalf("unexpected CreatePost payload: %+v", sentPosts)
+		}
+		if res.PostID != "p-live-reply-1" || res.MatchedAction != "waiting" || res.MatchedToken != "麻烦确认" ||
+			res.Item == nil || res.Item.State != "waiting" || res.Item.WaitingSince == nil || *res.Item.WaitingSince != 9000 {
+			t.Fatalf("unexpected live ReplyResult: %+v", res)
+		}
+
+		// WS echo of the exact same created post is idempotent and returns nil (no duplicate update).
+		echoJSON, _ := json.Marshal(map[string]any{
+			"id":         "p-live-reply-1",
+			"user_id":    "u-me",
+			"channel_id": "ch-1",
+			"root_id":    "p-live-root",
+			"message":    "已更新 PR，麻烦确认",
+			"create_at":  9000,
+			"update_at":  9000,
+		})
+		echoItem, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPosted, 1, map[string]any{
+			"post": string(echoJSON),
+		}))
+		if err != nil || echoItem != nil {
+			t.Fatalf("WS echo of direct reply should be idempotent nil, got %+v err=%v", echoItem, err)
+		}
+
+		mu.Lock()
+		sawReplyRefresh := false
+		for _, e := range events {
+			if e["type"] == "refresh" && e["reason"] == "reply" && e["unit_key"] == "thread:p-live-root" {
+				sawReplyRefresh = true
+			}
+		}
+		mu.Unlock()
+		if !sawReplyRefresh {
+			t.Fatalf("expected SSE refresh for live ReplyToItem")
+		}
+	})
 }
 
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {

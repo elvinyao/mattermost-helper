@@ -2,10 +2,8 @@
 
 package main
 
-import "context"
-
 const isDesktopBuild = false
 
-func runUI(ctx context.Context, serverURL string, _ bool, stopFn func()) error {
-	return waitForSignal(ctx, serverURL, stopFn)
+func runUI(opts uiOptions) error {
+	return waitForSignal(opts.Ctx, opts.ServerURL, opts.StopFn)
 }

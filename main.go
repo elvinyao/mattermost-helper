@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,6 +23,29 @@ import (
 	syncmgr "mattermost-helper/internal/sync"
 	"mattermost-helper/internal/web"
 )
+
+type trayCallbacks struct {
+	OnShow func()
+	OnSync func()
+	OnQuit func()
+}
+
+type trayController interface {
+	Enabled() bool
+	Start()
+	Update(lang string, replyCount, vipCount int)
+	Stop()
+}
+
+type uiOptions struct {
+	Ctx         context.Context
+	ServerURL   string
+	Headless    bool
+	Broadcaster *web.Broadcaster
+	FetchTray   func() (lang string, replyCount int, vipCount int)
+	SyncNow     func()
+	StopFn      func()
+}
 
 type syncAdapter struct {
 	m *syncmgr.Manager
@@ -37,6 +61,22 @@ func (a syncAdapter) Reload(conn config.ResolvedConnection) {
 
 func (a syncAdapter) Status() any {
 	return a.m.Status()
+}
+
+func (a syncAdapter) ReplyToItem(ctx context.Context, unitKey, text string) (*web.ReplyResult, error) {
+	res, err := a.m.ReplyToItem(ctx, unitKey, text)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &web.ReplyResult{
+		Item:          res.Item,
+		PostID:        res.PostID,
+		MatchedAction: res.MatchedAction,
+		MatchedToken:  res.MatchedToken,
+	}, nil
 }
 
 func main() {
@@ -156,7 +196,45 @@ func main() {
 	}
 	defer stopFn()
 
-	if err := runUI(appCtx, serverURL, *headlessFlag, stopFn); err != nil {
+	fetchTray := func() (string, int, int) {
+		if appCtx.Err() != nil {
+			return "", 0, 0
+		}
+		lang := settingsStore.Load().Language
+		replyCount, vipCount, countErr := db.CountReplyAndVIP()
+		if countErr != nil {
+			return lang, 0, 0
+		}
+		return lang, replyCount, vipCount
+	}
+
+	var traySyncing atomic.Bool
+	triggerTraySync := func() {
+		if !traySyncing.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			defer traySyncing.Store(false)
+			syncCtx, cancel := context.WithTimeout(appCtx, 60*time.Second)
+			defer cancel()
+			_ = manager.SyncNow(syncCtx)
+			broadcaster.Publish(map[string]any{
+				"type":   "refresh",
+				"reason": "tray_sync",
+				"sync":   manager.Status(),
+			})
+		}()
+	}
+
+	if err := runUI(uiOptions{
+		Ctx:         appCtx,
+		ServerURL:   serverURL,
+		Headless:    *headlessFlag,
+		Broadcaster: broadcaster,
+		FetchTray:   fetchTray,
+		SyncNow:     triggerTraySync,
+		StopFn:      stopFn,
+	}); err != nil {
 		stopFn()
 		log.Fatalf("application exited with error: %v", err)
 	}

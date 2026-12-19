@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
@@ -26,6 +27,11 @@ type fakeSync struct {
 	state       string
 	syncCalls   int
 	reloadCalls []config.ResolvedConnection
+	replyCalls  []struct {
+		unitKey string
+		text    string
+	}
+	replyFn func(ctx context.Context, unitKey, text string) (*ReplyResult, error)
 }
 
 func newFakeSync() *fakeSync {
@@ -59,6 +65,22 @@ func (f *fakeSync) Status() any {
 		"error":        nil,
 		"me":           map[string]any{"id": "u-me", "username": "me"},
 	}
+}
+
+func (f *fakeSync) ReplyToItem(ctx context.Context, unitKey, text string) (*ReplyResult, error) {
+	f.mu.Lock()
+	f.replyCalls = append(f.replyCalls, struct {
+		unitKey string
+		text    string
+	}{unitKey: unitKey, text: text})
+	fn := f.replyFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, unitKey, text)
+	}
+	return &ReplyResult{
+		PostID: "post-reply-1",
+	}, nil
 }
 
 type testEnv struct {
@@ -298,6 +320,43 @@ func TestListItemsFilterAndSearch(t *testing.T) {
 	if recBad.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid state, got %d", recBad.Code)
 	}
+
+	// Channel and tag query filters
+	recDM := doReq(t, te.handler, http.MethodGet, "/api/items?state=reply&channel=DM", nil)
+	if recDM.Code != http.StatusOK {
+		t.Fatalf("expected 200 for channel=DM, got %d", recDM.Code)
+	}
+	_ = json.Unmarshal(recDM.Body.Bytes(), &resp)
+	if len(resp.Items) != 1 || resp.Items[0].UnitKey != "dm:ch-alice" {
+		t.Fatalf("expected dm:ch-alice for channel=DM, got %+v", resp.Items)
+	}
+
+	recCh := doReq(t, te.handler, http.MethodGet, "/api/items?state=fyi&channel=%23engineering", nil)
+	if recCh.Code != http.StatusOK {
+		t.Fatalf("expected 200 for channel=#engineering, got %d", recCh.Code)
+	}
+	_ = json.Unmarshal(recCh.Body.Bytes(), &resp)
+	if len(resp.Items) != 2 {
+		t.Fatalf("expected 2 engineering fyi items, got %d", len(resp.Items))
+	}
+
+	recTag := doReq(t, te.handler, http.MethodGet, "/api/items?state=reply&tag=URGENT", nil)
+	if recTag.Code != http.StatusOK {
+		t.Fatalf("expected 200 for tag=URGENT, got %d", recTag.Code)
+	}
+	_ = json.Unmarshal(recTag.Body.Bytes(), &resp)
+	if len(resp.Items) != 1 || resp.Items[0].UnitKey != "dm:ch-alice" {
+		t.Fatalf("expected dm:ch-alice for tag=URGENT, got %+v", resp.Items)
+	}
+
+	recNoTag := doReq(t, te.handler, http.MethodGet, "/api/items?state=reply&tag=nonexistent", nil)
+	if recNoTag.Code != http.StatusOK {
+		t.Fatalf("expected 200 for tag=nonexistent, got %d", recNoTag.Code)
+	}
+	_ = json.Unmarshal(recNoTag.Body.Bytes(), &resp)
+	if len(resp.Items) != 0 {
+		t.Fatalf("expected 0 items for tag=nonexistent, got %+v", resp.Items)
+	}
 }
 
 func TestGetItemDetailAnd404(t *testing.T) {
@@ -407,11 +466,163 @@ func TestPatchItemTransitionsAndValidation(t *testing.T) {
 		{"snooze_hours": 0},
 		{"snooze_hours": -4},
 		{"snooze_hours": true},
+		{"due_at": 0},
+		{"due_at": -100},
+		{"prev_state": "invalid"},
+		{"unread_count": -1},
 	} {
 		rec := doReq(t, te.handler, http.MethodPatch, "/api/items/dm:ch-alice", bad)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for %v, got %d", bad, rec.Code)
 		}
+	}
+}
+
+func TestPatchDueAtAndUndoSnapshotRestore(t *testing.T) {
+	te := setupTestRouter(t, nil)
+
+	dueMs := time.Now().Add(24 * time.Hour).UnixMilli()
+	var pResp struct {
+		Item   store.Item     `json:"item"`
+		Counts map[string]int `json:"counts"`
+	}
+
+	// Set due_at
+	rSet := doReq(t, te.handler, http.MethodPatch, "/api/items/dm:ch-alice", map[string]any{
+		"state":  "task",
+		"due_at": dueMs,
+	})
+	if rSet.Code != http.StatusOK {
+		t.Fatalf("set due_at expected 200, got %d (%s)", rSet.Code, rSet.Body.String())
+	}
+	_ = json.Unmarshal(rSet.Body.Bytes(), &pResp)
+	if pResp.Item.DueAt == nil || *pResp.Item.DueAt != dueMs {
+		t.Fatalf("expected due_at=%d, got %v", dueMs, pResp.Item.DueAt)
+	}
+
+	// Omitting due_at leaves it unchanged
+	rOmit := doReq(t, te.handler, http.MethodPatch, "/api/items/dm:ch-alice", map[string]any{
+		"tag": "ship",
+	})
+	if rOmit.Code != http.StatusOK {
+		t.Fatalf("omit due_at expected 200, got %d", rOmit.Code)
+	}
+	_ = json.Unmarshal(rOmit.Body.Bytes(), &pResp)
+	if pResp.Item.DueAt == nil || *pResp.Item.DueAt != dueMs || pResp.Item.Tag != "ship" {
+		t.Fatalf("expected due_at preserved on omit, got %+v", pResp.Item)
+	}
+
+	// Explicit null clears due_at
+	rClear := doReq(t, te.handler, http.MethodPatch, "/api/items/dm:ch-alice", map[string]any{
+		"due_at": nil,
+	})
+	if rClear.Code != http.StatusOK {
+		t.Fatalf("clear due_at expected 200, got %d (%s)", rClear.Code, rClear.Body.String())
+	}
+	_ = json.Unmarshal(rClear.Body.Bytes(), &pResp)
+	if pResp.Item.DueAt != nil {
+		t.Fatalf("expected due_at cleared to nil, got %v", *pResp.Item.DueAt)
+	}
+
+	// Undo snapshot restore preserves exact waiting_since, waiting_overdue, prev_state, unread_count
+	origWaitingSince := int64(1_700_000_123_000)
+	rDone := doReq(t, te.handler, http.MethodPatch, "/api/items/dm:ch-alice", map[string]any{"state": "done"})
+	if rDone.Code != http.StatusOK {
+		t.Fatalf("transition to done: %d", rDone.Code)
+	}
+	rUndo := doReq(t, te.handler, http.MethodPatch, "/api/items/dm:ch-alice", map[string]any{
+		"state":           "waiting",
+		"prev_state":      "reply",
+		"needs_reply":     false,
+		"waiting_since":   origWaitingSince,
+		"snooze_until":    nil,
+		"waiting_overdue": true,
+		"unread_count":    3,
+	})
+	if rUndo.Code != http.StatusOK {
+		t.Fatalf("undo restore expected 200, got %d (%s)", rUndo.Code, rUndo.Body.String())
+	}
+	_ = json.Unmarshal(rUndo.Body.Bytes(), &pResp)
+	if pResp.Item.State != "waiting" || pResp.Item.PrevState != "reply" ||
+		pResp.Item.WaitingSince == nil || *pResp.Item.WaitingSince != origWaitingSince ||
+		pResp.Item.SnoozeUntil != nil || !pResp.Item.WaitingOverdue || pResp.Item.UnreadCount != 3 {
+		t.Fatalf("undo snapshot mismatch: %+v", pResp.Item)
+	}
+}
+
+func TestReplyToItemEndpoint(t *testing.T) {
+	te := setupTestRouter(t, nil)
+
+	// Validation: empty & too long
+	if rec := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/reply", map[string]any{"message": "   "}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty message, got %d", rec.Code)
+	}
+	tooLong := strings.Repeat("a", 16001)
+	if rec := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/reply", map[string]any{"message": tooLong}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >16000 rune message, got %d", rec.Code)
+	}
+
+	// Error mapping: ErrNotFound -> 404, ErrNotConnected -> 409, generic -> 502
+	te.sync.replyFn = func(_ context.Context, _, _ string) (*ReplyResult, error) {
+		return nil, syncmgr.ErrNotFound
+	}
+	if rec := doReq(t, te.handler, http.MethodPost, "/api/items/missing:1/reply", map[string]any{"message": "hello"}); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for ErrNotFound, got %d", rec.Code)
+	}
+
+	te.sync.replyFn = func(_ context.Context, _, _ string) (*ReplyResult, error) {
+		return nil, syncmgr.ErrNotConnected
+	}
+	if rec := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/reply", map[string]any{"message": "hello"}); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for ErrNotConnected, got %d", rec.Code)
+	}
+
+	te.sync.replyFn = func(_ context.Context, _, _ string) (*ReplyResult, error) {
+		return nil, errors.New("upstream 500")
+	}
+	if rec := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/reply", map[string]any{"message": "hello"}); rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 for generic upstream error, got %d", rec.Code)
+	}
+
+	// Success with matched trigger rule
+	item, _ := te.db.GetItem("dm:ch-alice")
+	item.State = "task"
+	te.sync.replyFn = func(_ context.Context, unitKey, text string) (*ReplyResult, error) {
+		if unitKey != "dm:ch-alice" || text != "我看下，稍后回复" {
+			t.Fatalf("unexpected reply args: unitKey=%q text=%q", unitKey, text)
+		}
+		return &ReplyResult{
+			Item:          item,
+			PostID:        "post-999",
+			MatchedAction: "task",
+			MatchedToken:  "我看下",
+		}, nil
+	}
+	rec := doReq(t, te.handler, http.MethodPost, "/api/items/dm%3Ach-alice/reply", map[string]any{
+		"message": "  我看下，稍后回复  ",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on reply success, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var rResp struct {
+		Item          *store.Item    `json:"item"`
+		PostID        string         `json:"post_id"`
+		MatchedAction string         `json:"matched_action"`
+		MatchedToken  string         `json:"matched_token"`
+		Counts        map[string]int `json:"counts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rResp); err != nil {
+		t.Fatalf("unmarshal reply resp: %v", err)
+	}
+	if rResp.PostID != "post-999" || rResp.MatchedAction != "task" || rResp.MatchedToken != "我看下" ||
+		rResp.Item == nil || rResp.Item.UnitKey != "dm:ch-alice" || rResp.Counts == nil {
+		t.Fatalf("unexpected reply response: %+v", rResp)
+	}
+
+	// Nil sync controller returns 409
+	teNil := setupTestRouter(t, func(cfg *RouterConfig) { cfg.Sync = nil })
+	if recNil := doReq(t, teNil.handler, http.MethodPost, "/api/items/dm:ch-alice/reply", map[string]any{"message": "hi"}); recNil.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when Sync is nil, got %d", recNil.Code)
 	}
 }
 
@@ -423,14 +634,56 @@ func TestBulkClearFYIAndSync(t *testing.T) {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
 	var resp struct {
-		Cleared int            `json:"cleared"`
-		Counts  map[string]int `json:"counts"`
+		Cleared      int            `json:"cleared"`
+		ClearedItems []store.Item   `json:"cleared_items"`
+		Counts       map[string]int `json:"counts"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
-	if resp.Cleared != 2 || resp.Counts["fyi"] != 0 || resp.Counts["done"] != 2 || resp.Counts["reply"] != 1 {
+	if resp.Cleared != 2 || len(resp.ClearedItems) != 2 || resp.Counts["fyi"] != 0 || resp.Counts["done"] != 2 || resp.Counts["reply"] != 1 {
 		t.Fatalf("unexpected bulk clear response: %+v", resp)
 	}
 
+	// Bulk restore undo brings both FYI items back cleanly
+	restoreEntries := make([]map[string]any, 0, len(resp.ClearedItems))
+	for _, it := range resp.ClearedItems {
+		restoreEntries = append(restoreEntries, map[string]any{
+			"unit_key":        it.UnitKey,
+			"state":           it.State,
+			"prev_state":      it.PrevState,
+			"needs_reply":     it.NeedsReply,
+			"waiting_since":   it.WaitingSince,
+			"snooze_until":    it.SnoozeUntil,
+			"waiting_overdue": it.WaitingOverdue,
+			"unread_count":    it.UnreadCount,
+		})
+	}
+	restoreRec := doReq(t, te.handler, http.MethodPost, "/api/items/bulk-restore", map[string]any{
+		"items": restoreEntries,
+	})
+	if restoreRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on bulk-restore, got %d (%s)", restoreRec.Code, restoreRec.Body.String())
+	}
+	var restoreResp struct {
+		Restored int            `json:"restored"`
+		Counts   map[string]int `json:"counts"`
+	}
+	_ = json.Unmarshal(restoreRec.Body.Bytes(), &restoreResp)
+	if restoreResp.Restored != 2 || restoreResp.Counts["fyi"] != 2 || restoreResp.Counts["done"] != 0 {
+		t.Fatalf("unexpected bulk-restore response: %+v", restoreResp)
+	}
+
+	// Validation on bulk-restore
+	if doReq(t, te.handler, http.MethodPost, "/api/items/bulk-restore", map[string]any{"items": []any{}}).Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty bulk-restore")
+	}
+	if doReq(t, te.handler, http.MethodPost, "/api/items/bulk-restore", map[string]any{
+		"items": []map[string]any{{"unit_key": "thread:fyi-1", "state": "bogus"}},
+	}).Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid state in bulk-restore")
+	}
+
+	// Clear again and verify idempotency
+	_ = doReq(t, te.handler, http.MethodPost, "/api/items/bulk-clear-fyi", nil)
 	rec2 := doReq(t, te.handler, http.MethodPost, "/api/items/bulk-clear-fyi", nil)
 	_ = json.Unmarshal(rec2.Body.Bytes(), &resp)
 	if resp.Cleared != 0 {
@@ -465,13 +718,24 @@ func TestSettingsGetPutLanguageAndValidation(t *testing.T) {
 		t.Fatalf("expected >=4 default emoji rules, got %d", len(s.EmojiRules))
 	}
 
-	s.EmojiRules = append(s.EmojiRules, config.EmojiRule{
-		Emoji:       ":fire:",
-		Action:      "task",
-		Priority:    "high",
-		Tag:         "hotfix",
-		SnoozeHours: 4,
-	})
+	s.EmojiRules = append(s.EmojiRules,
+		config.EmojiRule{
+			Emoji:         ":fire:",
+			ReplyKeywords: []string{"紧急处理", "hotfix"},
+			Action:        "task",
+			Priority:      "high",
+			Tag:           "hotfix",
+			SnoozeHours:   4,
+		},
+		config.EmojiRule{
+			Emoji:         "",
+			ReplyKeywords: []string{"稍后看"},
+			Action:        "snooze",
+			Priority:      "normal",
+			SnoozeHours:   2,
+		},
+	)
+	s.TrackOutgoingWaiting = false
 	s.VIPUsers = []string{"alice", "ceo"}
 	s.WaitingTimeoutHours = 12
 	s.Language = "ja"
@@ -484,22 +748,27 @@ func TestSettingsGetPutLanguageAndValidation(t *testing.T) {
 	if err := json.Unmarshal(putRec.Body.Bytes(), &saved); err != nil {
 		t.Fatalf("unmarshal saved: %v", err)
 	}
-	if saved.Language != "ja" || saved.WaitingTimeoutHours != 12 || len(saved.VIPUsers) != 2 {
+	if saved.Language != "ja" || saved.WaitingTimeoutHours != 12 || len(saved.VIPUsers) != 2 || saved.TrackOutgoingWaiting {
 		t.Fatalf("unexpected saved settings: %+v", saved)
 	}
 	foundFire := false
+	foundKwOnly := false
 	for _, r := range saved.EmojiRules {
-		if r.Emoji == "fire" && r.Priority == "high" && r.Tag == "hotfix" {
+		if r.Emoji == "fire" && r.Priority == "high" && r.Tag == "hotfix" && len(r.ReplyKeywords) == 2 {
 			foundFire = true
 		}
+		if r.Emoji == "" && len(r.ReplyKeywords) == 1 && r.ReplyKeywords[0] == "稍后看" && r.Action == "snooze" {
+			foundKwOnly = true
+		}
 	}
-	if !foundFire {
-		t.Fatalf("expected normalized fire rule in %+v", saved.EmojiRules)
+	if !foundFire || !foundKwOnly {
+		t.Fatalf("expected normalized fire + keyword-only rules in %+v", saved.EmojiRules)
 	}
 
 	for _, bad := range []map[string]any{
 		{"emoji_rules": []map[string]any{{"emoji": "star", "action": "explode"}}},
 		{"emoji_rules": []map[string]any{{"emoji": "bad emoji!", "action": "task"}}},
+		{"emoji_rules": []map[string]any{{"emoji": "", "reply_keywords": []string{}, "action": "task"}}},
 		{"waiting_timeout_hours": 0},
 		{"language": "fr"},
 	} {
@@ -814,8 +1083,11 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 	}
 	if !strings.Contains(htmlSrc, `id="tooltip"`) || !strings.Contains(htmlSrc, `data-tab="system"`) ||
 		!strings.Contains(htmlSrc, `id="set-conn-url"`) || !strings.Contains(htmlSrc, `id="set-conn-token"`) ||
-		!strings.Contains(htmlSrc, `id="set-conn-verify-ssl"`) {
-		t.Fatalf("missing expected tooltip or Settings -> System controls in index.html")
+		!strings.Contains(htmlSrc, `id="set-conn-verify-ssl"`) || !strings.Contains(htmlSrc, `id="filter-chips"`) ||
+		!strings.Contains(htmlSrc, `id="due-bar"`) || !strings.Contains(htmlSrc, `id="drawer-reply"`) ||
+		!strings.Contains(htmlSrc, `id="reply-rule-preview"`) || !strings.Contains(htmlSrc, `id="drawer-reply-send"`) ||
+		!strings.Contains(htmlSrc, `id="drawer-note-toggle"`) || !strings.Contains(htmlSrc, `id="set-track-outgoing-waiting"`) {
+		t.Fatalf("missing expected v0.2 UI controls in index.html")
 	}
 	if strings.Index(htmlSrc, "/static/i18n.js") >= strings.Index(htmlSrc, "/static/app.js") {
 		t.Fatalf("i18n.js must load before app.js")
@@ -995,6 +1267,22 @@ func (a realSyncAdapter) Status() any {
 	return a.m.Status()
 }
 
+func (a realSyncAdapter) ReplyToItem(ctx context.Context, unitKey, text string) (*ReplyResult, error) {
+	res, err := a.m.ReplyToItem(ctx, unitKey, text)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &ReplyResult{
+		Item:          res.Item,
+		PostID:        res.PostID,
+		MatchedAction: res.MatchedAction,
+		MatchedToken:  res.MatchedToken,
+	}, nil
+}
+
 func TestRealSyncManagerDemoModeIntegration(t *testing.T) {
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "demo.db"))
@@ -1077,5 +1365,28 @@ func TestRealSyncManagerDemoModeIntegration(t *testing.T) {
 	}
 	if syncBody["result"].(map[string]any)["mode"] != "demo" {
 		t.Fatalf("expected result.mode=demo, got %+v", syncBody["result"])
+	}
+
+	// Direct reply in demo mode triggers unified reply-keyword rule ("我看下" -> task)
+	targetKey := itemsResp.Items[0].UnitKey
+	replyRec := doReq(t, router, http.MethodPost, "/api/items/"+targetKey+"/reply", map[string]any{
+		"message": "收到，我看下之后同步给你",
+	})
+	if replyRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/items/%s/reply in demo mode: %d (%s)", targetKey, replyRec.Code, replyRec.Body.String())
+	}
+	var replyResp struct {
+		Item          *store.Item    `json:"item"`
+		PostID        string         `json:"post_id"`
+		MatchedAction string         `json:"matched_action"`
+		MatchedToken  string         `json:"matched_token"`
+		Counts        map[string]int `json:"counts"`
+	}
+	if err := json.Unmarshal(replyRec.Body.Bytes(), &replyResp); err != nil {
+		t.Fatalf("unmarshal demo reply: %v", err)
+	}
+	if replyResp.PostID == "" || replyResp.MatchedAction != "task" || replyResp.MatchedToken != "我看下" ||
+		replyResp.Item == nil || replyResp.Item.State != "task" {
+		t.Fatalf("unexpected demo reply response: %+v", replyResp)
 	}
 }

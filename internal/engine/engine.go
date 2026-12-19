@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -29,6 +30,22 @@ var (
 	broadcastTokenRe   = regexp.MustCompile(`(?i)@(?:all|channel|here)`)
 	asciiKeywordRe     = regexp.MustCompile(`^[A-Za-z0-9_.\-]+$`)
 	politeInnerPunctRe = regexp.MustCompile(`[\s.,!?;:~'"()\[\]{}<>。，！？；：～、（）【】《》「」『』\-/]+`)
+
+	emojiUnicodeSymbols = map[string][]string{
+		"pushpin":                {"📌"},
+		"white_check_mark":       {"✅"},
+		"hourglass_flowing_sand": {"⏳", "⌛"},
+		"hourglass":              {"⌛", "⏳"},
+		"alarm_clock":            {"⏰"},
+		"rocket":                 {"🚀"},
+		"eyes":                   {"👀"},
+		"bookmark":               {"🔖"},
+		"fire":                   {"🔥"},
+		"star":                   {"⭐"},
+		"warning":                {"⚠️", "⚠"},
+		"memo":                   {"📝"},
+		"bell":                   {"🔔"},
+	}
 )
 
 // Sender carries normalized metadata about a post author.
@@ -147,7 +164,9 @@ func StripCodeAndQuotes(text string) string {
 }
 
 // BuildDeepLinks builds (webURL, desktopURL) permalinks for a Mattermost post.
-func BuildDeepLinks(mmURL, postID, channelType, teamName string) (webURL string, desktopURL string) {
+// Uses teamName, falling back to defaultTeamName (including for DMs and GMs so
+// Mattermost's /<team>/pl/<post_id> permalink route works reliably instead of /_redirect/pl/).
+func BuildDeepLinks(mmURL, postID, channelType, teamName, defaultTeamName string) (webURL string, desktopURL string) {
 	raw := strings.TrimRight(strings.TrimSpace(mmURL), "/")
 	parsed, err := url.Parse(raw)
 
@@ -163,16 +182,43 @@ func BuildDeepLinks(mmURL, postID, channelType, teamName string) (webURL string,
 		hostAndPath = strings.TrimLeft(raw, "/")
 	}
 
+	team := strings.Trim(strings.TrimSpace(teamName), "/")
+	if team == "" {
+		team = strings.Trim(strings.TrimSpace(defaultTeamName), "/")
+	}
+
 	var path string
-	if channelType == "D" || channelType == "G" || strings.TrimSpace(teamName) == "" {
-		path = "/_redirect/pl/" + postID
+	if team != "" {
+		path = "/" + team + "/pl/" + postID
 	} else {
-		path = "/" + strings.Trim(teamName, "/") + "/pl/" + postID
+		path = "/_redirect/pl/" + postID
 	}
 
 	webURL = scheme + "://" + hostAndPath + path
 	desktopURL = "mattermost://" + hostAndPath + path
 	return webURL, desktopURL
+}
+
+// ReplyTargetRootID determines the Mattermost root_id to target when replying directly to an item.
+// Returns item.RootID when non-empty; for channel threads without RootID returns the thread root post ID
+// (from unit_key or latest_post_id); returns "" for flat DM/GM conversations.
+func ReplyTargetRootID(item *store.Item) string {
+	if item == nil {
+		return ""
+	}
+	if r := strings.TrimSpace(item.RootID); r != "" {
+		return r
+	}
+	if item.ChannelType == "D" || item.ChannelType == "G" {
+		return ""
+	}
+	if after, ok := strings.CutPrefix(item.UnitKey, "thread:"); ok && strings.TrimSpace(after) != "" {
+		return strings.TrimSpace(after)
+	}
+	if strings.HasPrefix(item.UnitKey, "dm:") {
+		return ""
+	}
+	return strings.TrimSpace(item.LatestPostID)
 }
 
 // UnitKeyForPost derives a deterministic conversation unit key so replies fold into one card.
@@ -301,6 +347,84 @@ func matchesKeyword(cleanedText, keyword string) bool {
 	return strings.Contains(strings.ToLower(cleanedText), strings.ToLower(kw))
 }
 
+func replyRuleActionRank(action string) int {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "task":
+		return 0
+	case "waiting":
+		return 1
+	case "snooze":
+		return 2
+	case "reply":
+		return 3
+	case "fyi":
+		return 4
+	case "done":
+		return 5
+	case "ignore":
+		return 6
+	default:
+		return 99
+	}
+}
+
+func matchesReplyKeyword(cleaned, cleanedLower, kw string) bool {
+	if isASCII(kw) && asciiKeywordRe.MatchString(kw) {
+		re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(kw))
+		return findWithBoundary(cleaned, re, asciiWordBoundaryCheck)
+	}
+	return strings.Contains(cleanedLower, strings.ToLower(kw))
+}
+
+// MatchReplyRule checks a user's reply text against unified trigger rules
+// (reply keywords, inline :shortcode:, or mapped common Unicode emoji symbols).
+// Code blocks, inline code, and markdown quotes are stripped first.
+// Rules are checked by action priority (task > waiting > snooze > reply > fyi > done > ignore),
+// preserving configured slice order within equal priority.
+func MatchReplyRule(text string, rules []config.EmojiRule) (rule config.EmojiRule, matchedToken string, ok bool) {
+	if len(rules) == 0 || strings.TrimSpace(text) == "" {
+		return config.EmojiRule{}, "", false
+	}
+	cleaned := StripCodeAndQuotes(text)
+	if strings.TrimSpace(cleaned) == "" {
+		return config.EmojiRule{}, "", false
+	}
+	cleanedLower := strings.ToLower(cleaned)
+
+	ordered := make([]config.EmojiRule, len(rules))
+	copy(ordered, rules)
+	slices.SortStableFunc(ordered, func(a, b config.EmojiRule) int {
+		return replyRuleActionRank(a.Action) - replyRuleActionRank(b.Action)
+	})
+
+	for _, cand := range ordered {
+		for _, rawKW := range cand.ReplyKeywords {
+			kw := strings.TrimSpace(rawKW)
+			if kw == "" {
+				continue
+			}
+			if matchesReplyKeyword(cleaned, cleanedLower, kw) {
+				return cand, kw, true
+			}
+		}
+		emoji := strings.ToLower(strings.Trim(strings.TrimSpace(cand.Emoji), ":"))
+		if emoji != "" {
+			shortcode := ":" + emoji + ":"
+			if strings.Contains(cleanedLower, shortcode) {
+				return cand, shortcode, true
+			}
+			if syms, exists := emojiUnicodeSymbols[emoji]; exists {
+				for _, sym := range syms {
+					if strings.Contains(cleaned, sym) {
+						return cand, sym, true
+					}
+				}
+			}
+		}
+	}
+	return config.EmojiRule{}, "", false
+}
+
 func isPoliteClosing(text string, politeClosings []string) bool {
 	if text == "" || strings.Contains(text, "?") || strings.Contains(text, "？") {
 		return false
@@ -361,6 +485,24 @@ type ActionEngine struct {
 	meUsername    string
 	meFirstName   string
 	mentionRe     *regexp.Regexp
+
+	mu              sync.RWMutex
+	defaultTeamName string
+}
+
+// SetDefaultTeam sets the fallback team slug used for DM/GM permalink deep links.
+func (e *ActionEngine) SetDefaultTeam(name string) {
+	clean := strings.Trim(strings.TrimSpace(name), "/")
+	e.mu.Lock()
+	e.defaultTeamName = clean
+	e.mu.Unlock()
+}
+
+// DefaultTeam returns the current fallback team slug.
+func (e *ActionEngine) DefaultTeam() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.defaultTeamName
 }
 
 // New creates a new ActionEngine bound to db, settingsStore, and the authenticated user's identity.
@@ -434,6 +576,76 @@ func (e *ActionEngine) displayChannelName(ch *store.Channel, sender *Sender) str
 	return ch.ID
 }
 
+func applyReplyRuleAction(
+	base *store.Item,
+	existing *store.Item,
+	rule config.EmojiRule,
+	settings config.UserSettings,
+	postCreateAt int64,
+	now int64,
+) bool {
+	switch strings.ToLower(strings.TrimSpace(rule.Action)) {
+	case "task":
+		base.State = "task"
+		base.NeedsReply = false
+		base.WaitingOverdue = false
+		base.SnoozeUntil = nil
+		base.WaitingSince = nil
+		base.UnreadCount = 0
+	case "waiting":
+		w := postCreateAt
+		base.State = "waiting"
+		base.NeedsReply = false
+		base.WaitingSince = &w
+		base.WaitingOverdue = false
+		base.SnoozeUntil = nil
+		base.UnreadCount = 0
+	case "snooze":
+		var prevState string
+		if existing != nil && existing.State != "snoozed" && existing.State != "" {
+			prevState = existing.State
+		} else if existing != nil && existing.PrevState != "" && existing.PrevState != "snoozed" {
+			prevState = existing.PrevState
+		} else {
+			prevState = "reply"
+		}
+		snoozeHours := rule.SnoozeHours
+		if snoozeHours <= 0 {
+			snoozeHours = settings.DefaultSnoozeHours
+		}
+		until := now + int64(snoozeHours)*msPerHour
+		base.PrevState = prevState
+		base.State = "snoozed"
+		base.SnoozeUntil = &until
+		base.WaitingOverdue = false
+		base.WaitingSince = nil
+		base.UnreadCount = 0
+	case "done", "ignore":
+		base.State = "done"
+		base.NeedsReply = false
+		base.WaitingOverdue = false
+		base.UnreadCount = 0
+		base.SnoozeUntil = nil
+		base.WaitingSince = nil
+	case "reply":
+		base.State = "reply"
+		base.NeedsReply = true
+		base.WaitingOverdue = false
+		base.SnoozeUntil = nil
+		base.WaitingSince = nil
+	case "fyi":
+		base.State = "fyi"
+		base.NeedsReply = false
+		base.WaitingOverdue = false
+		base.UnreadCount = 0
+		base.SnoozeUntil = nil
+		base.WaitingSince = nil
+	default:
+		return false
+	}
+	return true
+}
+
 // ProcessPost evaluates a Mattermost post against triage rules and updates the SQLite store.
 // Returns the created/updated item, or (nil, nil) if no inbox state change occurred.
 func (e *ActionEngine) ProcessPost(
@@ -481,7 +693,7 @@ func (e *ActionEngine) ProcessPost(
 	unitKey := UnitKeyForPost(post, channelType, channelID)
 	senderDisplay := senderDisplayName(&sender, userID)
 
-	// Branch A: My own message -> track thread + auto-resolve reply (never close a Task).
+	// Branch A: My own message -> track thread + unified reply rules (or auto-resolve reply).
 	if userID == e.meUserID {
 		trackedRoot := rootID
 		if trackedRoot == "" {
@@ -492,7 +704,7 @@ func (e *ActionEngine) ProcessPost(
 		}
 
 		existing, err := e.db.GetItem(unitKey)
-		if err != nil || existing == nil {
+		if err != nil {
 			return nil, err
 		}
 
@@ -500,18 +712,140 @@ func (e *ActionEngine) ProcessPost(
 		if meName == "" {
 			meName = e.meUsername
 		}
-		if err := e.db.AddMessage(store.Message{
-			PostID:     postID,
-			UnitKey:    unitKey,
-			SenderID:   userID,
-			SenderName: meName,
-			Text:       text,
-			CreateAt:   createAt,
-			IsMe:       true,
-		}); err != nil {
-			return nil, err
+		if meName == "" {
+			meName = userID
 		}
 
+		if existing != nil {
+			if err := e.db.AddMessage(store.Message{
+				PostID:     postID,
+				UnitKey:    unitKey,
+				SenderID:   userID,
+				SenderName: meName,
+				Text:       text,
+				CreateAt:   createAt,
+				IsMe:       true,
+			}); err != nil {
+				return nil, err
+			}
+		}
+
+		settings := e.settingsStore.Load()
+		matchedRule, _, ruleMatched := MatchReplyRule(text, settings.EmojiRules)
+		if ruleMatched {
+			action := strings.ToLower(strings.TrimSpace(matchedRule.Action))
+			now := nowMs()
+
+			if existing != nil {
+				if !isEdit && (existing.LatestPostID == postID || createAt < existing.LastActivityAt) {
+					return nil, nil
+				}
+
+				base := *existing
+				effectiveType := channelType
+				if effectiveType == "" {
+					effectiveType = existing.ChannelType
+				}
+				effectiveTeam := teamName
+				if effectiveTeam == "" {
+					effectiveTeam = existing.TeamName
+				}
+				webURL, desktopURL := BuildDeepLinks(e.mmURL, postID, effectiveType, effectiveTeam, e.DefaultTeam())
+
+				lastActivity := existing.LastActivityAt
+				if createAt > lastActivity {
+					lastActivity = createAt
+				}
+				base.LatestPostID = postID
+				base.Preview = makePreview(text, defaultPreviewLimit)
+				base.LastActivityAt = lastActivity
+				base.WebURL = webURL
+				base.DesktopURL = desktopURL
+				if base.RootID == "" && rootID != "" {
+					base.RootID = rootID
+				}
+				if matchedRule.Tag != "" {
+					base.Tag = matchedRule.Tag
+				}
+				if matchedRule.Priority == "high" {
+					base.Priority = "high"
+				}
+
+				if !applyReplyRuleAction(&base, existing, matchedRule, settings, createAt, now) {
+					return nil, nil
+				}
+				base.UpdatedAt = now
+				return e.db.UpsertItem(base)
+			}
+
+			// Do not create brand-new done/ignore cards for untracked threads.
+			if action == "done" || action == "ignore" {
+				return nil, nil
+			}
+			canCreate := rootID != "" ||
+				channelType == "D" || channelType == "G" ||
+				(settings.TrackOutgoingWaiting && action == "waiting")
+			if !canCreate {
+				return nil, nil
+			}
+
+			webURL, desktopURL := BuildDeepLinks(e.mmURL, postID, channelType, teamName, e.DefaultTeam())
+			displayChannel := e.displayChannelName(&ch, nil)
+			priority := "normal"
+			if matchedRule.Priority == "high" {
+				priority = "high"
+			}
+
+			base := store.Item{
+				UnitKey:        unitKey,
+				State:          "reply",
+				PrevState:      "reply",
+				NeedsReply:     false,
+				WaitingOverdue: false,
+				Priority:       priority,
+				Tag:            matchedRule.Tag,
+				TriggerKind:    "reply_rule",
+				ChannelID:      channelID,
+				ChannelName:    displayChannel,
+				ChannelType:    channelType,
+				TeamName:       teamName,
+				RootID:         rootID,
+				LatestPostID:   postID,
+				SenderID:       userID,
+				SenderName:     meName,
+				Preview:        makePreview(text, defaultPreviewLimit),
+				UnreadCount:    0,
+				TriggerAt:      createAt,
+				LastActivityAt: createAt,
+				DesktopURL:     desktopURL,
+				WebURL:         webURL,
+				UpdatedAt:      now,
+			}
+			if !applyReplyRuleAction(&base, nil, matchedRule, settings, createAt, now) {
+				return nil, nil
+			}
+			saved, err := e.db.UpsertItem(base)
+			if err != nil {
+				return nil, err
+			}
+			if err := e.db.AddMessage(store.Message{
+				PostID:     postID,
+				UnitKey:    unitKey,
+				SenderID:   userID,
+				SenderName: meName,
+				Text:       text,
+				CreateAt:   createAt,
+				IsMe:       true,
+			}); err != nil {
+				return nil, err
+			}
+			return saved, nil
+		}
+
+		// No reply rule matched -> preserve existing auto-resolve behavior.
+		if existing == nil {
+			return nil, nil
+		}
 		if createAt < existing.LastActivityAt {
 			return nil, nil
 		}
@@ -700,7 +1034,7 @@ func (e *ActionEngine) ProcessPost(
 		priority = "high"
 	}
 
-	webURL, desktopURL := BuildDeepLinks(e.mmURL, postID, channelType, teamName)
+	webURL, desktopURL := BuildDeepLinks(e.mmURL, postID, channelType, teamName, e.DefaultTeam())
 	displayChannel := e.displayChannelName(&ch, &sender)
 	preview := makePreview(text, defaultPreviewLimit)
 
@@ -714,6 +1048,7 @@ func (e *ActionEngine) ProcessPost(
 		lastActivityAt   int64
 		snoozeUntil      *int64
 		waitingSince     *int64
+		dueAt            *int64
 		finalTriggerKind string
 		title            string
 		note             string
@@ -738,6 +1073,7 @@ func (e *ActionEngine) ProcessPost(
 		}
 		snoozeUntil = existing.SnoozeUntil
 		waitingSince = existing.WaitingSince
+		dueAt = existing.DueAt
 		waitingOverdue = existing.WaitingOverdue
 		if existing.State == "task" {
 			finalTriggerKind = existing.TriggerKind
@@ -822,6 +1158,7 @@ func (e *ActionEngine) ProcessPost(
 		LastActivityAt: lastActivityAt,
 		SnoozeUntil:    snoozeUntil,
 		WaitingSince:   waitingSince,
+		DueAt:          dueAt,
 		DesktopURL:     desktopURL,
 		WebURL:         webURL,
 	}
@@ -870,7 +1207,11 @@ func (e *ActionEngine) ProcessReaction(
 	var matchedRule *config.EmojiRule
 	for i := range settings.EmojiRules {
 		cand := settings.EmojiRules[i]
-		if strings.ToLower(strings.Trim(strings.TrimSpace(cand.Emoji), ":")) == emojiName {
+		candEmoji := strings.ToLower(strings.Trim(strings.TrimSpace(cand.Emoji), ":"))
+		if candEmoji == "" {
+			continue
+		}
+		if candEmoji == emojiName {
 			matchedRule = &cand
 			break
 		}
@@ -936,7 +1277,7 @@ func (e *ActionEngine) ProcessReaction(
 		teamName := ch.TeamName
 		text := post.Message
 		senderDisplay := senderDisplayName(sender, postUserID)
-		webURL, desktopURL := BuildDeepLinks(e.mmURL, postID, channelType, teamName)
+		webURL, desktopURL := BuildDeepLinks(e.mmURL, postID, channelType, teamName, e.DefaultTeam())
 
 		base = store.Item{
 			UnitKey:        unitKey,

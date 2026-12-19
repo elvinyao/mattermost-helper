@@ -2,7 +2,13 @@
 
 Local-first Action Inbox for Mattermost built in **Go 1.27** + **Gin** + **Mattermost Go SDK** + pure-Go **SQLite** + **Wails v2** (single-binary Windows `.exe`).
 
-Turns DMs, `@mentions`, tracked thread follow-ups, broadcasts, and your own emoji reactions into a keyboard-driven triage inbox (`Reply`, `Tasks`, `Waiting`, `FYI`, `Snoozed`, `Done`) with Japanese, English, and Chinese UI support.
+Turns DMs, `@mentions`, tracked thread follow-ups, broadcasts, emoji reactions, and your own reply keywords into a keyboard-driven triage inbox (`Reply`, `Tasks`, `Waiting`, `FYI`, `Snoozed`, `Done`) with Japanese, English, and Chinese UI support.
+
+**Highlights:**
+- **Unified Trigger Rules:** trigger actions from Mattermost emoji reactions **or** keywords / inline emoji in your replies, with optional proactive tracking when your outgoing message matches a `Waiting` rule.
+- **Direct Reply & Live Rule Preview:** reply straight to Mattermost threads/DMs from the detail drawer (`⌘/Ctrl+Enter`) with a real-time preview of any matched trigger rule.
+- **Task Due Dates, Inline Filters & Undo:** quick due-date chips (`Today`, `Tomorrow`, `This week`, date picker) with overdue-first task sorting, clickable `#channel` / `tag` filter chips, and a 5-second Undo (`z`) toast for single or bulk transitions.
+- **Windows 11 System Tray:** pure-Go taskbar icon with quiet unread/VIP badge dot, close-to-tray background monitoring, live localized tray menu, and a **Quiet Mode** toggle.
 
 **Strictly local:** binds to `127.0.0.1`, embeds all static assets into the binary with zero external CDNs/fonts/analytics, and makes zero outbound network calls except to your configured Mattermost server.
 
@@ -20,6 +26,7 @@ bash .agent/run.sh sh -lc \
 Double-click `dist/mm-helper-windows-amd64.exe` on Windows:
 
 - On first launch, click the top-left status badge (or open **Settings → System**) to enter your **Mattermost URL** and **Personal Access Token (PAT)** — saved locally in `data/connection.json` (`0600`) and hot-reloaded immediately without restarting.
+- Closing the window hides it to the Windows system tray so WebSocket monitoring continues in the background; left-click the tray icon to restore, right-click for **Sync Now**, **Quiet Mode**, or **Quit**.
 - Switch UI language (`日本語` / `EN` / `中文`) anytime under **Settings → System**.
 - Pass `--demo` to preview offline with built-in sample data, or `--headless` to run as a local web server without opening a desktop window.
 
@@ -50,18 +57,18 @@ Open `http://127.0.0.1:8787` in your browser. (`AGENT_PORT` forwards to `127.0.0
 
 > Behind a corporate proxy or internal CA? Set `HTTPS_PROXY` and/or `SSL_CERT_FILE` in `.env` (or disable **Verify TLS Certificate** in **Settings → System** / `MM_VERIFY_SSL=false` as a last resort).
 
-## Custom Emoji Rules
+## Trigger Rules (Emoji & Reply Keywords)
 
-React to any Mattermost message with a configured emoji to capture or transition it directly from Mattermost. Default rules (customizable in **Settings → Emoji Rules** or `data/settings.json`):
+React with an emoji **or** include matching keywords / inline emoji in your own Mattermost reply (from Mattermost or directly from the app drawer) to capture or transition items automatically. Default rules (customizable in **Settings → Trigger Rules** or `data/settings.json`):
 
-| Emoji | Default Action |
-| --- | --- |
-| `:pushpin:` | Add to **Tasks** |
-| `:white_check_mark:` | Mark **Done** |
-| `:hourglass_flowing_sand:` | Move to **Waiting** |
-| `:alarm_clock:` | **Snooze** (4 hours) |
+| Emoji | Reply Keywords (OR) | Default Action |
+| --- | --- | --- |
+| `:pushpin:` | `我看下`, `確認します` | Add to **Tasks** |
+| `:hourglass_flowing_sand:` | `麻烦确认`, `お願いします` | Move to **Waiting** |
+| `:alarm_clock:` | `明天再看`, `明日確認` | **Snooze** (4 hours) |
+| `:white_check_mark:` | — | Mark **Done** |
 
-Supported actions: `task`, `done`, `waiting`, `snooze`, `reply`, `fyi`, `ignore` (with optional `tag`, `priority`, and `snooze_hours`).
+Supported actions: `task`, `done`, `waiting`, `snooze`, `reply`, `fyi`, `ignore` (with optional `tag`, `priority`, `snooze_hours`, and `track_outgoing_waiting`).
 
 ## CLI Flags
 

@@ -30,6 +30,13 @@ const (
 	msPerHour                   = 3_600_000
 )
 
+var (
+	// ErrNotConnected is returned when a live Mattermost operation is attempted without an active session.
+	ErrNotConnected = errors.New("Mattermost is not connected")
+	// ErrNotFound is returned when the requested inbox item does not exist.
+	ErrNotFound = errors.New("item not found")
+)
+
 // MeInfo summarizes the currently authenticated Mattermost user for UI status.
 type MeInfo struct {
 	ID          string `json:"id"`
@@ -52,6 +59,14 @@ type SyncResult struct {
 	SyncedChannels int    `json:"synced_channels"`
 	UpdatedItems   int    `json:"updated_items"`
 	Error          string `json:"error,omitempty"`
+}
+
+// ReplyResult is returned by ReplyToItem after posting a direct reply and applying inbox rules.
+type ReplyResult struct {
+	Item          *store.Item `json:"item"`
+	PostID        string      `json:"post_id"`
+	MatchedAction string      `json:"matched_action"`
+	MatchedToken  string      `json:"matched_token"`
 }
 
 // ClientFactory builds a Mattermost API client for a resolved connection.
@@ -238,6 +253,8 @@ type Manager struct {
 	errMsg           *string
 	me               *MeInfo
 	teamNames        map[string]string
+	defaultTeamName  string
+	lastDemoReplyTS  int64
 	wsConnID         string
 	wsExpectedSeq    int64
 	hasExpectedSeq   bool
@@ -387,13 +404,17 @@ func (m *Manager) Start(ctx context.Context) {
 		if mmURL == "" {
 			mmURL = "https://demo.mattermost.local"
 		}
-		m.engine = engine.New(m.db, m.settingsStore, mmURL, "u-me", "me", "")
+		eng := engine.New(m.db, m.settingsStore, mmURL, "u-me", "me", "")
+		eng.SetDefaultTeam("acme")
+		m.engine = eng
+		m.defaultTeamName = "acme"
 		m.me = &MeInfo{ID: "u-me", Username: "me", DisplayName: "Demo User"}
 		m.state = "demo"
 		m.errMsg = nil
 		ts := nowMs()
 		m.lastSyncAt = &ts
 		m.stateMu.Unlock()
+		_, _ = m.db.RepairRedirectLinks(mmURL, "acme")
 
 		m.lifeMu.Unlock()
 		m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
@@ -509,6 +530,7 @@ func (m *Manager) startWorkerLocked(conn config.ResolvedConnection) bool {
 	m.engine = nil
 	m.me = nil
 	m.teamNames = make(map[string]string)
+	m.defaultTeamName = ""
 	m.wsConnID = ""
 	m.wsExpectedSeq = 0
 	m.hasExpectedSeq = false
@@ -663,12 +685,66 @@ func (m *Manager) ensureBootstrapped(ctx context.Context, client mm.API) (*engin
 
 	eng := engine.New(m.db, m.settingsStore, mmURL, meID, meUsername, firstName)
 
+	m.stateMu.RLock()
+	defaultTeam := m.defaultTeamName
+	m.stateMu.RUnlock()
+	if defaultTeam == "" {
+		if savedTeam, ok, kvErr := m.db.GetKV("default_team_name"); kvErr == nil && ok {
+			defaultTeam = strings.Trim(strings.TrimSpace(savedTeam), "/")
+		}
+	}
+	if defaultTeam != "" {
+		eng.SetDefaultTeam(defaultTeam)
+	}
+
 	m.stateMu.Lock()
 	m.me = &MeInfo{ID: meID, Username: meUsername, DisplayName: meDisplay}
 	m.engine = eng
+	if m.defaultTeamName == "" && defaultTeam != "" {
+		m.defaultTeamName = defaultTeam
+	}
 	m.stateMu.Unlock()
 
 	return eng, nil
+}
+
+func firstTeamName(teams []*model.Team) string {
+	for _, t := range teams {
+		if t != nil {
+			if name := strings.Trim(strings.TrimSpace(t.Name), "/"); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func (m *Manager) applyDefaultTeam(teamName string, eng *engine.ActionEngine) int {
+	clean := strings.Trim(strings.TrimSpace(teamName), "/")
+	if clean == "" {
+		return 0
+	}
+	m.stateMu.Lock()
+	m.defaultTeamName = clean
+	mmURL := m.conn.MMURL
+	activeEng := eng
+	if activeEng == nil {
+		activeEng = m.engine
+	}
+	m.stateMu.Unlock()
+
+	if activeEng != nil {
+		activeEng.SetDefaultTeam(clean)
+	}
+	if err := m.db.SetKV("default_team_name", clean); err != nil {
+		log.Printf("sync: persist default_team_name failed: %v", err)
+	}
+	repaired, err := m.db.RepairRedirectLinks(mmURL, clean)
+	if err != nil {
+		log.Printf("sync: repair redirect links failed: %v", err)
+		return 0
+	}
+	return repaired
 }
 
 func (m *Manager) getSender(ctx context.Context, client mm.API, userID, fallbackUsername string) (engine.Sender, error) {
@@ -806,7 +882,14 @@ func (m *Manager) lookupTeamName(ctx context.Context, client mm.API, teamID stri
 		}
 	}
 	name = m.teamNames[teamID]
+	needDefault := m.defaultTeamName == ""
 	m.stateMu.Unlock()
+
+	if needDefault {
+		if dt := firstTeamName(teams); dt != "" {
+			m.applyDefaultTeam(dt, nil)
+		}
+	}
 	return name, nil
 }
 
@@ -1001,6 +1084,11 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 	m.teamNames = teamMap
 	m.stateMu.Unlock()
 
+	repairedLinks := 0
+	if dt := firstTeamName(teams); dt != "" {
+		repairedLinks = m.applyDefaultTeam(dt, eng)
+	}
+
 	if err := m.seedTrackedThreads(ctx, client, teams); err != nil {
 		return m.handleSyncError(ctx, gen, err)
 	}
@@ -1112,7 +1200,7 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 		return m.handleSyncError(ctx, gen, firstErr)
 	}
 
-	updatedItems := 0
+	updatedItems := repairedLinks
 	for _, batch := range batches {
 		ch := batch.channel
 		maxTS := batch.remoteLast
@@ -1397,7 +1485,11 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 			rules := m.settingsStore.Load().EmojiRules
 			matched := false
 			for _, r := range rules {
-				if strings.ToLower(strings.Trim(strings.TrimSpace(r.Emoji), ":")) == emojiName {
+				candEmoji := strings.ToLower(strings.Trim(strings.TrimSpace(r.Emoji), ":"))
+				if candEmoji == "" {
+					continue
+				}
+				if candEmoji == emojiName {
 					matched = true
 					break
 				}
@@ -1460,6 +1552,233 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 	}
 
 	return nil, nil
+}
+
+func (m *Manager) nextDemoTimestamp(minTS int64) int64 {
+	now := nowMs()
+	if now < minTS {
+		now = minTS
+	}
+	m.stateMu.Lock()
+	if now <= m.lastDemoReplyTS {
+		now = m.lastDemoReplyTS + 1
+	}
+	m.lastDemoReplyTS = now
+	m.stateMu.Unlock()
+	return now
+}
+
+func (m *Manager) channelForItem(item *store.Item) *store.Channel {
+	ch := &store.Channel{
+		ID:          item.ChannelID,
+		Type:        item.ChannelType,
+		Name:        item.ChannelName,
+		DisplayName: item.ChannelName,
+		TeamName:    item.TeamName,
+	}
+	if item.ChannelID != "" {
+		if cached, err := m.db.GetChannel(item.ChannelID); err == nil && cached != nil {
+			merged := *cached
+			if merged.Type == "" {
+				merged.Type = item.ChannelType
+			}
+			if merged.DisplayName == "" {
+				merged.DisplayName = item.ChannelName
+			}
+			if merged.Name == "" {
+				merged.Name = item.ChannelName
+			}
+			if merged.TeamName == "" {
+				merged.TeamName = item.TeamName
+			}
+			return &merged
+		}
+	}
+	return ch
+}
+
+// ReplyToItem posts a direct reply to Mattermost (or simulates one in demo mode),
+// runs it through the unified reply-rule engine immediately, and publishes an SSE refresh.
+func (m *Manager) ReplyToItem(ctx context.Context, unitKey, text string) (*ReplyResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unitKey = strings.TrimSpace(unitKey)
+	msgText := strings.TrimSpace(text)
+	if msgText == "" {
+		return nil, errors.New("reply message cannot be empty")
+	}
+
+	item, err := m.db.GetItem(unitKey)
+	if err != nil {
+		return nil, err
+	}
+	if item == nil {
+		return nil, ErrNotFound
+	}
+
+	rootID := engine.ReplyTargetRootID(item)
+	settings := m.settingsStore.Load()
+	matchedRule, matchedToken, ruleMatched := engine.MatchReplyRule(msgText, settings.EmojiRules)
+	matchedAction := ""
+	if ruleMatched {
+		matchedAction = matchedRule.Action
+	} else {
+		matchedToken = ""
+	}
+
+	if m.demoMode {
+		ts := m.nextDemoTimestamp(item.LastActivityAt)
+		post := &model.Post{
+			Id:        fmt.Sprintf("demo-reply-%d", ts),
+			UserId:    "demo-me",
+			ChannelId: item.ChannelID,
+			RootId:    rootID,
+			Message:   msgText,
+			CreateAt:  ts,
+			UpdateAt:  ts,
+		}
+
+		m.stateMu.RLock()
+		mmURL := m.conn.MMURL
+		m.stateMu.RUnlock()
+		if mmURL == "" {
+			mmURL = "https://demo.mattermost.local"
+		}
+		demoEng := engine.New(m.db, m.settingsStore, mmURL, "demo-me", "me", "")
+		demoEng.SetDefaultTeam("acme")
+
+		ch := m.channelForItem(item)
+		updated, err := demoEng.ProcessPost(
+			post,
+			ch,
+			engine.Sender{ID: "demo-me", Username: "me", DisplayName: "Me"},
+			nil,
+			false,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if updated == nil {
+			updated, err = m.db.GetItem(unitKey)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		m.emitChange(map[string]any{
+			"type":     "refresh",
+			"reason":   "reply",
+			"unit_key": unitKey,
+			"sync":     m.Status(),
+		})
+		return &ReplyResult{
+			Item:          updated,
+			PostID:        post.Id,
+			MatchedAction: matchedAction,
+			MatchedToken:  matchedToken,
+		}, nil
+	}
+
+	m.stateMu.RLock()
+	configured := m.conn.IsConfigured()
+	client := m.client
+	eng := m.engine
+	me := m.me
+	m.stateMu.RUnlock()
+
+	if !configured || client == nil || eng == nil {
+		return nil, ErrNotConnected
+	}
+
+	created, err := client.CreatePost(ctx, &model.Post{
+		ChannelId: item.ChannelID,
+		RootId:    rootID,
+		Message:   msgText,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if created == nil {
+		return nil, &mm.MattermostError{Message: "empty post response from CreatePost"}
+	}
+	if created.UserId == "" && me != nil {
+		created.UserId = me.ID
+	}
+	if created.ChannelId == "" {
+		created.ChannelId = item.ChannelID
+	}
+	if created.RootId == "" && rootID != "" {
+		created.RootId = rootID
+	}
+	if created.Message == "" {
+		created.Message = msgText
+	}
+	if created.CreateAt == 0 {
+		created.CreateAt = nowMs()
+	}
+
+	m.cachePost(created)
+
+	fallbackData := map[string]any{
+		"channel_type":         item.ChannelType,
+		"channel_name":         item.ChannelName,
+		"channel_display_name": item.ChannelName,
+		"team_name":            item.TeamName,
+	}
+	resolvedCh, chErr := m.getChannel(ctx, client, created.ChannelId, fallbackData)
+	if chErr != nil {
+		return nil, chErr
+	}
+	if resolvedCh == nil {
+		resolvedCh = m.channelForItem(item)
+	} else {
+		chCopy := *resolvedCh
+		if chCopy.Type == "" {
+			chCopy.Type = item.ChannelType
+		}
+		if chCopy.DisplayName == "" {
+			chCopy.DisplayName = item.ChannelName
+		}
+		if chCopy.TeamName == "" {
+			chCopy.TeamName = item.TeamName
+		}
+		resolvedCh = &chCopy
+	}
+
+	meSender := engine.Sender{ID: created.UserId}
+	if me != nil {
+		meSender.ID = me.ID
+		meSender.Username = me.Username
+		meSender.DisplayName = me.DisplayName
+	}
+
+	updated, err := eng.ProcessPost(created, resolvedCh, meSender, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	if created.ChannelId != "" && created.CreateAt > 0 {
+		_ = m.db.UpdateChannelWatermark(created.ChannelId, created.CreateAt)
+	}
+	if updated == nil {
+		updated, err = m.db.GetItem(unitKey)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	m.emitChange(map[string]any{
+		"type":     "refresh",
+		"reason":   "reply",
+		"unit_key": unitKey,
+		"sync":     m.Status(),
+	})
+	return &ReplyResult{
+		Item:          updated,
+		PostID:        created.Id,
+		MatchedAction: matchedAction,
+		MatchedToken:  matchedToken,
+	}, nil
 }
 
 func (m *Manager) runLiveLoop(ctx context.Context, client mm.API, gen uint64) {

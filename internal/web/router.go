@@ -20,6 +20,7 @@ import (
 
 	"mattermost-helper/internal/config"
 	"mattermost-helper/internal/store"
+	syncmgr "mattermost-helper/internal/sync"
 )
 
 const (
@@ -27,13 +28,31 @@ const (
 
 	defaultSSEKeepalive = 25 * time.Second
 	maxRequestBodyBytes = 1 << 20 // 1 MiB
+	maxReplyRunes       = 16000
+	maxBulkRestoreItems = 500
 )
+
+var (
+	// ErrNotFound maps to HTTP 404 in POST /api/items/:unit_key/reply.
+	ErrNotFound = syncmgr.ErrNotFound
+	// ErrNotConnected maps to HTTP 409 in POST /api/items/:unit_key/reply.
+	ErrNotConnected = syncmgr.ErrNotConnected
+)
+
+// ReplyResult describes the outcome of posting a direct reply via SyncController.
+type ReplyResult struct {
+	Item          *store.Item `json:"item"`
+	PostID        string      `json:"post_id"`
+	MatchedAction string      `json:"matched_action"`
+	MatchedToken  string      `json:"matched_token"`
+}
 
 // SyncController abstracts internal/sync.Manager for HTTP handlers and tests.
 type SyncController interface {
 	SyncNow(ctx context.Context) (any, error)
 	Reload(conn config.ResolvedConnection)
 	Status() any
+	ReplyToItem(ctx context.Context, unitKey, text string) (*ReplyResult, error)
 }
 
 // Broadcaster fans out SSE JSON events to connected clients without blocking publishers.
@@ -183,14 +202,60 @@ type RouterConfig struct {
 	OpenURL      func(string) error
 }
 
+type nullableInt64 struct {
+	Set   bool
+	Value *int64
+}
+
+func (n *nullableInt64) UnmarshalJSON(data []byte) error {
+	n.Set = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "null" {
+		n.Value = nil
+		return nil
+	}
+	var v int64
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	n.Value = &v
+	return nil
+}
+
 type itemPatchPayload struct {
-	State       *string  `json:"state"`
-	Title       *string  `json:"title"`
-	Note        *string  `json:"note"`
-	Priority    *string  `json:"priority"`
-	Tag         *string  `json:"tag"`
-	SnoozeHours *float64 `json:"snooze_hours"`
-	NeedsReply  *bool    `json:"needs_reply"`
+	State          *string       `json:"state"`
+	PrevState      *string       `json:"prev_state"`
+	Title          *string       `json:"title"`
+	Note           *string       `json:"note"`
+	Priority       *string       `json:"priority"`
+	Tag            *string       `json:"tag"`
+	SnoozeHours    *float64      `json:"snooze_hours"`
+	NeedsReply     *bool         `json:"needs_reply"`
+	DueAt          nullableInt64 `json:"due_at"`
+	WaitingSince   nullableInt64 `json:"waiting_since"`
+	SnoozeUntil    nullableInt64 `json:"snooze_until"`
+	WaitingOverdue *bool         `json:"waiting_overdue"`
+	UnreadCount    *int          `json:"unread_count"`
+}
+
+type itemReplyPayload struct {
+	Message string `json:"message"`
+}
+
+type itemRestoreEntry struct {
+	UnitKey        string        `json:"unit_key"`
+	State          *string       `json:"state"`
+	PrevState      *string       `json:"prev_state"`
+	NeedsReply     *bool         `json:"needs_reply"`
+	WaitingSince   nullableInt64 `json:"waiting_since"`
+	SnoozeUntil    nullableInt64 `json:"snooze_until"`
+	WaitingOverdue *bool         `json:"waiting_overdue"`
+	UnreadCount    *int          `json:"unread_count"`
+	DueAt          nullableInt64 `json:"due_at"`
+}
+
+type bulkRestorePayload struct {
+	Items []itemRestoreEntry `json:"items"`
 }
 
 type connectionPatchPayload struct {
@@ -347,7 +412,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		})
 	})
 
-	// Items collection & bulk clear
+	// Items collection, bulk clear & bulk restore
 	r.GET("/api/items", func(c *gin.Context) {
 		cleanState := strings.TrimSpace(c.Query("state"))
 		if cleanState != "" && !store.IsValidState(cleanState) {
@@ -355,11 +420,16 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			return
 		}
 		cleanQuery := strings.TrimSpace(c.Query("q"))
+		cleanChannel := strings.TrimSpace(c.Query("channel"))
+		cleanTag := strings.TrimSpace(c.Query("tag"))
 
-		items, listErr := cfg.DB.ListItems(cleanState, cleanQuery)
+		items, listErr := cfg.DB.ListItemsFiltered(cleanState, cleanQuery, cleanChannel, cleanTag)
 		if listErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"detail": listErr.Error()})
 			return
+		}
+		if items == nil {
+			items = []store.Item{}
 		}
 		counts, countErr := cfg.DB.CountsByState()
 		if countErr != nil {
@@ -374,10 +444,18 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	})
 
 	r.POST("/api/items/bulk-clear-fyi", func(c *gin.Context) {
+		fyiItems, listErr := cfg.DB.ListItemsFiltered("fyi", "", "", "")
+		if listErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": listErr.Error()})
+			return
+		}
 		cleared, clearErr := cfg.DB.BulkClearFYI()
 		if clearErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"detail": clearErr.Error()})
 			return
+		}
+		if cleared == 0 || fyiItems == nil {
+			fyiItems = []store.Item{}
 		}
 		if cleared > 0 {
 			broadcaster.Publish(map[string]any{
@@ -391,8 +469,132 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{
-			"cleared": cleared,
-			"counts":  counts,
+			"cleared":       cleared,
+			"cleared_items": fyiItems,
+			"counts":        counts,
+		})
+	})
+
+	r.POST("/api/items/bulk-restore", func(c *gin.Context) {
+		var payload bulkRestorePayload
+		if decErr := decodeJSONBody(c.Request.Body, &payload); decErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+			return
+		}
+		if len(payload.Items) == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": "items is required"})
+			return
+		}
+		if len(payload.Items) > maxBulkRestoreItems {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": fmt.Sprintf("items exceeds maximum of %d", maxBulkRestoreItems)})
+			return
+		}
+
+		// Validate all entries before applying any updates.
+		prepared := make([]struct {
+			unitKey string
+			updates map[string]any
+		}, 0, len(payload.Items))
+
+		for i, entry := range payload.Items {
+			unitKey := strings.TrimSpace(entry.UnitKey)
+			if unitKey == "" {
+				c.JSON(http.StatusBadRequest, gin.H{"detail": fmt.Sprintf("items[%d].unit_key is required", i)})
+				return
+			}
+			upd := make(map[string]any)
+			if entry.State != nil {
+				if !store.IsValidState(*entry.State) {
+					c.JSON(http.StatusBadRequest, gin.H{"detail": fmt.Sprintf("Invalid state: %s", *entry.State)})
+					return
+				}
+				upd["state"] = *entry.State
+			}
+			if entry.PrevState != nil {
+				if *entry.PrevState != "" && !store.IsValidState(*entry.PrevState) {
+					c.JSON(http.StatusBadRequest, gin.H{"detail": fmt.Sprintf("Invalid prev_state: %s", *entry.PrevState)})
+					return
+				}
+				upd["prev_state"] = *entry.PrevState
+			}
+			if entry.NeedsReply != nil {
+				upd["needs_reply"] = *entry.NeedsReply
+			}
+			if entry.WaitingSince.Set {
+				if entry.WaitingSince.Value == nil {
+					upd["waiting_since"] = nil
+				} else if *entry.WaitingSince.Value < 0 {
+					c.JSON(http.StatusBadRequest, gin.H{"detail": "waiting_since must be non-negative or null"})
+					return
+				} else {
+					upd["waiting_since"] = *entry.WaitingSince.Value
+				}
+			}
+			if entry.SnoozeUntil.Set {
+				if entry.SnoozeUntil.Value == nil {
+					upd["snooze_until"] = nil
+				} else if *entry.SnoozeUntil.Value < 0 {
+					c.JSON(http.StatusBadRequest, gin.H{"detail": "snooze_until must be non-negative or null"})
+					return
+				} else {
+					upd["snooze_until"] = *entry.SnoozeUntil.Value
+				}
+			}
+			if entry.WaitingOverdue != nil {
+				upd["waiting_overdue"] = *entry.WaitingOverdue
+			}
+			if entry.UnreadCount != nil {
+				if *entry.UnreadCount < 0 {
+					c.JSON(http.StatusBadRequest, gin.H{"detail": "unread_count must be non-negative"})
+					return
+				}
+				upd["unread_count"] = *entry.UnreadCount
+			}
+			if entry.DueAt.Set {
+				if entry.DueAt.Value == nil {
+					upd["due_at"] = nil
+				} else if *entry.DueAt.Value <= 0 {
+					c.JSON(http.StatusBadRequest, gin.H{"detail": "due_at must be a positive timestamp or null"})
+					return
+				} else {
+					upd["due_at"] = *entry.DueAt.Value
+				}
+			}
+			prepared = append(prepared, struct {
+				unitKey string
+				updates map[string]any
+			}{unitKey: unitKey, updates: upd})
+		}
+
+		restored := 0
+		for _, p := range prepared {
+			if len(p.updates) == 0 {
+				continue
+			}
+			item, updErr := cfg.DB.UpdateItem(p.unitKey, p.updates)
+			if updErr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"detail": updErr.Error()})
+				return
+			}
+			if item != nil {
+				restored++
+			}
+		}
+
+		if restored > 0 {
+			broadcaster.Publish(map[string]any{
+				"type":   "refresh",
+				"reason": "bulk_restore",
+			})
+		}
+		counts, countErr := cfg.DB.CountsByState()
+		if countErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": countErr.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"restored": restored,
+			"counts":   counts,
 		})
 	})
 
@@ -502,8 +704,55 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			}
 		}
 
+		if payload.PrevState != nil {
+			if *payload.PrevState != "" && !store.IsValidState(*payload.PrevState) {
+				c.JSON(http.StatusBadRequest, gin.H{"detail": fmt.Sprintf("Invalid prev_state: %s", *payload.PrevState)})
+				return
+			}
+			updates["prev_state"] = *payload.PrevState
+		}
 		if payload.NeedsReply != nil {
 			updates["needs_reply"] = *payload.NeedsReply
+		}
+		if payload.WaitingSince.Set {
+			if payload.WaitingSince.Value == nil {
+				updates["waiting_since"] = nil
+			} else if *payload.WaitingSince.Value < 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"detail": "waiting_since must be non-negative or null"})
+				return
+			} else {
+				updates["waiting_since"] = *payload.WaitingSince.Value
+			}
+		}
+		if payload.SnoozeUntil.Set {
+			if payload.SnoozeUntil.Value == nil {
+				updates["snooze_until"] = nil
+			} else if *payload.SnoozeUntil.Value < 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"detail": "snooze_until must be non-negative or null"})
+				return
+			} else {
+				updates["snooze_until"] = *payload.SnoozeUntil.Value
+			}
+		}
+		if payload.WaitingOverdue != nil {
+			updates["waiting_overdue"] = *payload.WaitingOverdue
+		}
+		if payload.UnreadCount != nil {
+			if *payload.UnreadCount < 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"detail": "unread_count must be non-negative"})
+				return
+			}
+			updates["unread_count"] = *payload.UnreadCount
+		}
+		if payload.DueAt.Set {
+			if payload.DueAt.Value == nil {
+				updates["due_at"] = nil
+			} else if *payload.DueAt.Value <= 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"detail": "due_at must be a positive timestamp or null"})
+				return
+			} else {
+				updates["due_at"] = *payload.DueAt.Value
+			}
 		}
 		if payload.Title != nil {
 			updates["title"] = truncateRunes(strings.TrimSpace(*payload.Title), 300)
@@ -545,6 +794,73 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		c.JSON(http.StatusOK, gin.H{
 			"item":   updated,
 			"counts": counts,
+		})
+	})
+
+	r.POST("/api/items/:unit_key/reply", func(c *gin.Context) {
+		unitKey := unescapeParam(c.Param("unit_key"))
+		var payload itemReplyPayload
+		if decErr := decodeJSONBody(c.Request.Body, &payload); decErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+			return
+		}
+		msg := strings.TrimSpace(payload.Message)
+		if msg == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": "message is required"})
+			return
+		}
+		if utf8.RuneCountInString(msg) > maxReplyRunes {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": fmt.Sprintf("message exceeds maximum length of %d characters", maxReplyRunes)})
+			return
+		}
+		if cfg.Sync == nil {
+			c.JSON(http.StatusConflict, gin.H{"detail": ErrNotConnected.Error()})
+			return
+		}
+
+		res, replyErr := cfg.Sync.ReplyToItem(c.Request.Context(), unitKey, msg)
+		if replyErr != nil {
+			switch {
+			case errors.Is(replyErr, syncmgr.ErrNotFound):
+				c.JSON(http.StatusNotFound, gin.H{"detail": replyErr.Error()})
+			case errors.Is(replyErr, syncmgr.ErrNotConnected):
+				c.JSON(http.StatusConflict, gin.H{"detail": replyErr.Error()})
+			default:
+				c.JSON(http.StatusBadGateway, gin.H{"detail": replyErr.Error()})
+			}
+			return
+		}
+
+		counts, countErr := cfg.DB.CountsByState()
+		if countErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": countErr.Error()})
+			return
+		}
+
+		var (
+			item          *store.Item
+			postID        string
+			matchedAction string
+			matchedToken  string
+		)
+		if res != nil {
+			item = res.Item
+			postID = res.PostID
+			matchedAction = res.MatchedAction
+			matchedToken = res.MatchedToken
+		}
+
+		broadcaster.Publish(map[string]any{
+			"type":     "refresh",
+			"reason":   "item_replied",
+			"unit_key": unitKey,
+		})
+		c.JSON(http.StatusOK, gin.H{
+			"item":           item,
+			"post_id":        postID,
+			"matched_action": matchedAction,
+			"matched_token":  matchedToken,
+			"counts":         counts,
 		})
 	})
 

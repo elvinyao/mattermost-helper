@@ -12,6 +12,8 @@
     formatSnoozeRemaining,
     formatClock,
     formatExactTime,
+    formatExactDate,
+    formatDueDate,
   } = window.MMI18n;
 
   const STATES = ["reply", "task", "waiting", "fyi", "snoozed", "done"];
@@ -21,10 +23,36 @@
     overdue: "indicator.overdue",
     "needs-reply": "indicator.needsReply",
   };
+  const STATE_TOAST_KEYS = {
+    reply: "toast.movedReply",
+    task: "toast.movedTask",
+    waiting: "toast.movedWaiting",
+    snoozed: "toast.movedSnoozed",
+    done: "toast.movedDone",
+    fyi: "toast.movedFyi",
+  };
+  const EMOJI_UNICODE_MAP = {
+    pushpin: ["📌"],
+    white_check_mark: ["✅"],
+    hourglass_flowing_sand: ["⏳", "⌛"],
+    hourglass: ["⏳", "⌛"],
+    alarm_clock: ["⏰"],
+    rocket: ["🚀"],
+    eyes: ["👀"],
+    bookmark: ["🔖"],
+    fire: ["🔥"],
+    star: ["⭐"],
+    warning: ["⚠️", "⚠"],
+    memo: ["📝"],
+    bell: ["🔔"],
+  };
 
   const appState = {
     view: "reply",
     query: "",
+    channelFilter: "",
+    channelFilterLabel: "",
+    tagFilter: "",
     items: [],
     counts: {},
     sync: { state: "connecting", error: null },
@@ -33,6 +61,10 @@
     openKey: null,
     openItem: null,
     openMessages: [],
+    noteExpanded: false,
+    replySending: false,
+    replyDrafts: new Map(),
+    lastUndo: null,
     settings: null,
     connection: { mm_url: "", has_token: false, token_hint: "", verify_ssl: true, source: "none" },
     connClearToken: false,
@@ -51,6 +83,7 @@
     syncBtn: document.getElementById("sync-btn"),
     navButtons: Array.from(document.querySelectorAll(".nav-item")),
     langButtons: Array.from(document.querySelectorAll(".lang-btn[data-lang]")),
+    filterChips: document.getElementById("filter-chips"),
     searchInput: document.getElementById("search-input"),
     searchKbd: document.getElementById("search-kbd"),
     searchClear: document.getElementById("search-clear"),
@@ -67,10 +100,20 @@
     drawerActions: Array.from(document.querySelectorAll(".drawer-actions .state-btn")),
     snoozeBar: document.getElementById("snooze-bar"),
     snoozeButtons: Array.from(document.querySelectorAll("#snooze-bar .chip-btn")),
+    dueBar: document.getElementById("due-bar"),
+    dueButtons: Array.from(document.querySelectorAll("#due-bar .due-chip[data-due]")),
+    dueCustomBtn: document.getElementById("due-custom-btn"),
+    dueDateInput: document.getElementById("due-date-input"),
+    dueClearBtn: document.getElementById("due-clear-btn"),
     drawerMessages: document.getElementById("drawer-messages"),
     drawerTag: document.getElementById("drawer-tag"),
     drawerPriority: document.getElementById("drawer-priority"),
+    drawerNoteToggle: document.getElementById("drawer-note-toggle"),
     drawerNote: document.getElementById("drawer-note"),
+    drawerReply: document.getElementById("drawer-reply"),
+    replyRulePreview: document.getElementById("reply-rule-preview"),
+    drawerReplySend: document.getElementById("drawer-reply-send"),
+    replySendKbd: document.getElementById("reply-send-kbd"),
     settingsBtn: document.getElementById("settings-btn"),
     settingsModal: document.getElementById("settings-modal"),
     settingsClose: document.getElementById("settings-close"),
@@ -83,6 +126,7 @@
     tabSystem: document.getElementById("tab-system"),
     emojiRulesBody: document.getElementById("emoji-rules-body"),
     addRuleBtn: document.getElementById("add-rule-btn"),
+    setTrackOutgoingWaiting: document.getElementById("set-track-outgoing-waiting"),
     setIgnoreBots: document.getElementById("set-ignore-bots"),
     setWaitingHours: document.getElementById("set-waiting-hours"),
     setFyiDays: document.getElementById("set-fyi-days"),
@@ -343,6 +387,11 @@
     return "";
   }
 
+  function channelFilterValue(item) {
+    if (item.channel_type === "D") return "DM";
+    return item.channel_name || "";
+  }
+
   function hoursUntilTomorrowMorning() {
     const now = new Date();
     const target = new Date(now);
@@ -351,13 +400,129 @@
     return Math.max(1, Math.round((target.getTime() - now.getTime()) / 3600000));
   }
 
+  function endOfLocalDayMs(dateObj) {
+    const d = new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate(), 23, 59, 59, 999);
+    return d.getTime();
+  }
+
+  function computePresetDueDate(kind) {
+    const now = new Date();
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (kind === "today") return endOfLocalDayMs(d);
+    if (kind === "tomorrow") {
+      d.setDate(d.getDate() + 1);
+      return endOfLocalDayMs(d);
+    }
+    if (kind === "week") {
+      const day = d.getDay();
+      if (day >= 1 && day <= 4) d.setDate(d.getDate() + (5 - day));
+      else if (day === 5) d.setDate(d.getDate() + 2);
+      else if (day === 6) d.setDate(d.getDate() + 1);
+      else d.setDate(d.getDate() + 5);
+      return endOfLocalDayMs(d);
+    }
+    return null;
+  }
+
+  function parseLocalDateInputMs(ymd) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((ymd || "").trim());
+    if (!m) return null;
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999);
+    return Number.isNaN(d.getTime()) ? null : d.getTime();
+  }
+
   function showToast(message) {
+    appState.lastUndo = null;
     els.toast.textContent = message;
     els.toast.classList.remove("hidden");
     clearTimeout(appState.toastTimer);
     appState.toastTimer = setTimeout(() => {
       els.toast.classList.add("hidden");
     }, 2200);
+  }
+
+  function captureUndoSnapshot(item) {
+    if (!item || !item.unit_key) return null;
+    return {
+      unit_key: item.unit_key,
+      state: item.state,
+      prev_state: item.prev_state || item.state,
+      needs_reply: Boolean(item.needs_reply),
+      waiting_since: item.waiting_since ?? null,
+      snooze_until: item.snooze_until ?? null,
+      waiting_overdue: Boolean(item.waiting_overdue),
+      unread_count: Number(item.unread_count || 0),
+    };
+  }
+
+  function showUndoToast(message, undoPayload) {
+    appState.lastUndo = { ...undoPayload, expiresAt: Date.now() + 5000 };
+    els.toast.textContent = "";
+    const msgEl = document.createElement("span");
+    msgEl.textContent = message;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "toast-undo-btn";
+    const label = document.createElement("span");
+    label.textContent = t("toast.undoBtn");
+    const kbd = document.createElement("kbd");
+    kbd.className = "toast-kbd";
+    kbd.textContent = "z";
+    btn.appendChild(label);
+    btn.appendChild(kbd);
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      performUndo();
+    });
+
+    els.toast.appendChild(msgEl);
+    els.toast.appendChild(btn);
+    els.toast.classList.remove("hidden");
+    clearTimeout(appState.toastTimer);
+    appState.toastTimer = setTimeout(() => {
+      els.toast.classList.add("hidden");
+      appState.lastUndo = null;
+    }, 5000);
+  }
+
+  async function performUndo() {
+    const undo = appState.lastUndo;
+    if (!undo || Date.now() > undo.expiresAt) {
+      appState.lastUndo = null;
+      els.toast.classList.add("hidden");
+      return;
+    }
+    appState.lastUndo = null;
+    clearTimeout(appState.toastTimer);
+    els.toast.classList.add("hidden");
+
+    try {
+      if (undo.type === "single" && undo.snapshot) {
+        const s = undo.snapshot;
+        await api(`/api/items/${encodeURIComponent(s.unit_key)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            state: s.state,
+            prev_state: s.prev_state,
+            needs_reply: s.needs_reply,
+            waiting_since: s.waiting_since,
+            snooze_until: s.snooze_until,
+            waiting_overdue: s.waiting_overdue,
+            unread_count: s.unread_count,
+          }),
+        });
+      } else if (undo.type === "bulk" && Array.isArray(undo.snapshots) && undo.snapshots.length > 0) {
+        await api("/api/items/bulk-restore", {
+          method: "POST",
+          body: JSON.stringify({ items: undo.snapshots }),
+        });
+      }
+      await loadItems();
+      showToast(t("toast.undone"));
+    } catch (err) {
+      showToast(err.message);
+    }
   }
 
   async function api(path, options = {}) {
@@ -479,6 +644,96 @@
     els.clearFyiBtn.classList.toggle("hidden", !showClearFyi);
   }
 
+  /* Inline channel & tag filters */
+  function hasActiveFilters() {
+    return Boolean(appState.query || appState.channelFilter || appState.tagFilter);
+  }
+
+  function syncSearchControls() {
+    const active = hasActiveFilters();
+    els.searchClear.classList.toggle("hidden", !active);
+    els.searchKbd.classList.toggle("hidden", active);
+  }
+
+  function renderFilterChips() {
+    els.filterChips.textContent = "";
+    const hasAny = Boolean(appState.channelFilter || appState.tagFilter);
+    els.filterChips.classList.toggle("hidden", !hasAny);
+
+    if (appState.channelFilter) {
+      const chip = document.createElement("span");
+      chip.className = "filter-chip";
+      const label = document.createElement("span");
+      label.textContent = appState.channelFilterLabel || appState.channelFilter;
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "filter-chip-del";
+      del.textContent = "×";
+      del.setAttribute("data-tip", t("filter.removeTip"));
+      del.setAttribute("aria-label", t("filter.removeTip"));
+      del.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        tooltipCtrl.hide(true);
+        appState.channelFilter = "";
+        appState.channelFilterLabel = "";
+        renderFilterChips();
+        loadItems();
+      });
+      chip.appendChild(label);
+      chip.appendChild(del);
+      els.filterChips.appendChild(chip);
+    }
+
+    if (appState.tagFilter) {
+      const chip = document.createElement("span");
+      chip.className = "filter-chip tag-chip";
+      const label = document.createElement("span");
+      label.textContent = appState.tagFilter;
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "filter-chip-del";
+      del.textContent = "×";
+      del.setAttribute("data-tip", t("filter.removeTip"));
+      del.setAttribute("aria-label", t("filter.removeTip"));
+      del.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        tooltipCtrl.hide(true);
+        appState.tagFilter = "";
+        renderFilterChips();
+        loadItems();
+      });
+      chip.appendChild(label);
+      chip.appendChild(del);
+      els.filterChips.appendChild(chip);
+    }
+
+    syncSearchControls();
+  }
+
+  function toggleChannelFilter(value, label) {
+    if (!value) return;
+    if (appState.channelFilter.toLowerCase() === value.toLowerCase()) {
+      appState.channelFilter = "";
+      appState.channelFilterLabel = "";
+    } else {
+      appState.channelFilter = value;
+      appState.channelFilterLabel = label || value;
+    }
+    renderFilterChips();
+    loadItems();
+  }
+
+  function toggleTagFilter(tag) {
+    if (!tag) return;
+    if (appState.tagFilter.toLowerCase() === tag.toLowerCase()) {
+      appState.tagFilter = "";
+    } else {
+      appState.tagFilter = tag;
+    }
+    renderFilterChips();
+    loadItems();
+  }
+
   /* List rendering */
   function itemIndicatorKind(item) {
     if (item.priority === "high") return "high";
@@ -497,7 +752,7 @@
     tooltipCtrl.cleanupDetached();
     const items = appState.items;
     const empty = items.length === 0;
-    els.emptyState.textContent = appState.query ? t("list.emptySearch") : t("list.empty");
+    els.emptyState.textContent = hasActiveFilters() ? t("list.emptySearch") : t("list.empty");
     els.emptyState.classList.toggle("hidden", !empty);
     els.clearFyiBtn.classList.toggle("hidden", !(appState.view === "fyi" && !empty));
 
@@ -546,16 +801,39 @@
 
       const marker = channelMarker(item);
       if (marker) {
-        const ch = document.createElement("span");
+        const chVal = channelFilterValue(item);
+        const ch = document.createElement("button");
+        ch.type = "button";
         ch.className = "row-channel";
+        if (appState.channelFilter && chVal.toLowerCase() === appState.channelFilter.toLowerCase()) {
+          ch.classList.add("filter-active");
+        }
+        ch.dataset.filterChannel = chVal;
         ch.textContent = marker;
+        ch.setAttribute("data-tip", t("filter.channelTip"));
+        ch.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          tooltipCtrl.hide(true);
+          toggleChannelFilter(chVal, marker);
+        });
         top.appendChild(ch);
       }
 
       if (item.tag) {
-        const tag = document.createElement("span");
+        const tag = document.createElement("button");
+        tag.type = "button";
         tag.className = "row-tag";
+        if (appState.tagFilter && item.tag.toLowerCase() === appState.tagFilter.toLowerCase()) {
+          tag.classList.add("filter-active");
+        }
+        tag.dataset.filterTag = item.tag;
         tag.textContent = item.tag;
+        tag.setAttribute("data-tip", t("filter.tagTip"));
+        tag.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          tooltipCtrl.hide(true);
+          toggleTagFilter(item.tag);
+        });
         top.appendChild(tag);
       }
 
@@ -596,15 +874,30 @@
         actions.appendChild(btn);
       }
 
-      const ageEl = document.createElement("span");
-      ageEl.className = "row-age";
+      right.appendChild(actions);
+
       if (item.state === "snoozed" && item.snooze_until) {
+        const ageEl = document.createElement("span");
+        ageEl.className = "row-age";
         ageEl.textContent = formatSnoozeRemaining(item.snooze_until);
         ageEl.setAttribute(
           "data-tip",
           t("row.snoozeUntilTip", { time: formatExactTime(item.snooze_until) })
         );
+        right.appendChild(ageEl);
+      } else if (item.due_at && item.state !== "done") {
+        const due = formatDueDate(item.due_at);
+        const dueEl = document.createElement("span");
+        dueEl.className = "row-due" + (due.tone ? ` ${due.tone}` : "");
+        dueEl.textContent = due.text;
+        dueEl.setAttribute(
+          "data-tip",
+          t(due.overdue ? "row.dueOverdueTip" : "row.dueTip", { date: due.exactDate })
+        );
+        right.appendChild(dueEl);
       } else {
+        const ageEl = document.createElement("span");
+        ageEl.className = "row-age";
         const ts = item.state === "waiting" && item.waiting_since ? item.waiting_since : item.last_activity_at;
         const age = formatRelativeAge(ts);
         ageEl.textContent = age.text;
@@ -614,10 +907,8 @@
         if (age.tone && item.state !== "done" && item.state !== "fyi") {
           ageEl.classList.add(age.tone);
         }
+        right.appendChild(ageEl);
       }
-
-      right.appendChild(actions);
-      right.appendChild(ageEl);
 
       row.appendChild(indicatorWrap);
       row.appendChild(main);
@@ -667,6 +958,8 @@
     const params = new URLSearchParams();
     params.set("state", appState.view);
     if (appState.query) params.set("q", appState.query);
+    if (appState.channelFilter) params.set("channel", appState.channelFilter);
+    if (appState.tagFilter) params.set("tag", appState.tagFilter);
     try {
       const data = await api(`/api/items?${params.toString()}`);
       if (seq !== appState.loadSeq) return;
@@ -689,9 +982,212 @@
     }, 140);
   }
 
+  /* Direct Reply & Trigger Preview (exact mirror of backend engine.MatchReplyRule) */
+  const REPLY_ACTION_RANK = {
+    task: 0,
+    waiting: 1,
+    snooze: 2,
+    reply: 3,
+    fyi: 4,
+    done: 5,
+    ignore: 6,
+  };
+
+  function stripCodeAndQuotes(text) {
+    return String(text || "")
+      .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, " ")
+      .replace(/`[^`\n]+`/g, " ")
+      .replace(/^[ \t\r\f\v]*>.*$/gm, " ");
+  }
+
+  function escapeRegex(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function isASCIIWordChar(ch) {
+    return /[A-Za-z0-9_]/.test(ch);
+  }
+
+  function matchesReplyKeyword(cleaned, cleanedLower, kw) {
+    if (/^[A-Za-z0-9_.\-]+$/.test(kw)) {
+      const re = new RegExp(escapeRegex(kw), "gi");
+      let m;
+      while ((m = re.exec(cleaned)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        const leftOk = start === 0 || !isASCIIWordChar(cleaned[start - 1]);
+        const rightOk = end >= cleaned.length || !isASCIIWordChar(cleaned[end]);
+        if (leftOk && rightOk) return true;
+      }
+      return false;
+    }
+    return cleanedLower.includes(kw.toLowerCase());
+  }
+
+  function matchReplyRule(text) {
+    const cleaned = stripCodeAndQuotes(text);
+    if (!cleaned.trim()) return null;
+    const rawRules = (appState.settings && appState.settings.emoji_rules) || [];
+    if (rawRules.length === 0) return null;
+
+    const ordered = rawRules
+      .map((rule, idx) => ({ rule, idx }))
+      .sort((a, b) => {
+        const ra = REPLY_ACTION_RANK[String(a.rule.action || "").toLowerCase()] ?? 99;
+        const rb = REPLY_ACTION_RANK[String(b.rule.action || "").toLowerCase()] ?? 99;
+        return ra !== rb ? ra - rb : a.idx - b.idx;
+      })
+      .map((entry) => entry.rule);
+
+    const cleanedLower = cleaned.toLowerCase();
+    for (const rule of ordered) {
+      const keywords = Array.isArray(rule.reply_keywords) ? rule.reply_keywords : [];
+      for (const kw of keywords) {
+        const clean = String(kw || "").trim();
+        if (!clean) continue;
+        if (matchesReplyKeyword(cleaned, cleanedLower, clean)) {
+          return { rule, token: clean };
+        }
+      }
+      const emoji = String(rule.emoji || "").trim().replace(/^:+|:+$/g, "").toLowerCase();
+      if (emoji) {
+        const shortcode = `:${emoji}:`;
+        if (cleanedLower.includes(shortcode)) {
+          return { rule, token: shortcode };
+        }
+        const symbols = EMOJI_UNICODE_MAP[emoji] || [];
+        for (const sym of symbols) {
+          if (cleaned.includes(sym)) {
+            return { rule, token: sym };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function formatRuleActionLabel(rule) {
+    if (!rule) return "";
+    if (rule.action === "snooze") {
+      return t("guide.snoozeHours", { n: rule.snooze_hours || 4 });
+    }
+    return t(`emojiAction.${rule.action}`);
+  }
+
+  function updateReplyComposerUI() {
+    const val = els.drawerReply.value;
+    const hasText = val.trim().length > 0;
+    els.drawerReplySend.disabled = !hasText || appState.replySending || !appState.openKey;
+    const sendLabel = els.drawerReplySend.querySelector("span");
+    if (sendLabel) {
+      sendLabel.textContent = appState.replySending ? t("drawer.replySending") : t("drawer.replySend");
+    }
+    const matched = matchReplyRule(val);
+    if (!matched) {
+      els.replyRulePreview.classList.add("hidden");
+      els.replyRulePreview.textContent = "";
+      return;
+    }
+    const actionLabel = formatRuleActionLabel(matched.rule);
+    els.replyRulePreview.textContent = `⚡ ${t("drawer.rulePreview", { token: matched.token, action: actionLabel })}`;
+    els.replyRulePreview.classList.remove("hidden");
+  }
+
+  async function sendDirectReply() {
+    const unitKey = appState.openKey;
+    if (!unitKey || appState.replySending) return;
+    const message = els.drawerReply.value.trim();
+    if (!message) return;
+
+    appState.replySending = true;
+    els.drawerReply.disabled = true;
+    updateReplyComposerUI();
+    try {
+      const res = await api(`/api/items/${encodeURIComponent(unitKey)}/reply`, {
+        method: "POST",
+        body: JSON.stringify({ message }),
+      });
+      appState.replyDrafts.delete(unitKey);
+      els.drawerReply.value = "";
+      if (res.counts) renderCounts(res.counts);
+      if (res.matched_action && EMOJI_ACTIONS.includes(res.matched_action)) {
+        const actionLabel = t(`emojiAction.${res.matched_action}`);
+        showToast(t("toast.replySentRule", { action: actionLabel }));
+      } else {
+        showToast(t("toast.replySent"));
+      }
+      if (res.item) {
+        appState.openItem = res.item;
+        if (res.item.state !== appState.view) {
+          appState.items = appState.items.filter((it) => it.unit_key !== unitKey);
+          if (appState.selectedKey === unitKey) appState.selectedKey = null;
+        } else {
+          appState.items = appState.items.map((it) => (it.unit_key === unitKey ? res.item : it));
+        }
+        renderList();
+      }
+      await refreshOpenDetail(false);
+      els.drawerMessages.scrollTop = els.drawerMessages.scrollHeight;
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      appState.replySending = false;
+      els.drawerReply.disabled = false;
+      updateReplyComposerUI();
+      if (appState.openKey === unitKey) els.drawerReply.focus();
+    }
+  }
+
+  function renderDueBar(item) {
+    const todayYMD = formatExactDate(computePresetDueDate("today"));
+    const tomorrowYMD = formatExactDate(computePresetDueDate("tomorrow"));
+    const weekYMD = formatExactDate(computePresetDueDate("week"));
+    const presetMap = { today: todayYMD, tomorrow: tomorrowYMD, week: weekYMD };
+
+    const itemYMD = item && item.due_at ? formatExactDate(item.due_at) : "";
+    const dueInfo = item && item.due_at ? formatDueDate(item.due_at) : null;
+
+    let matchedPreset = false;
+    for (const btn of els.dueButtons) {
+      const kind = btn.dataset.due;
+      const isActive = Boolean(itemYMD && presetMap[kind] === itemYMD);
+      if (isActive) matchedPreset = true;
+      btn.classList.toggle("active", isActive);
+      btn.classList.toggle("today", isActive && kind === "today");
+      btn.classList.toggle("overdue", false);
+    }
+
+    if (itemYMD && !matchedPreset) {
+      els.dueCustomBtn.textContent = dueInfo ? dueInfo.text : itemYMD;
+      els.dueCustomBtn.classList.add("active");
+      els.dueCustomBtn.classList.toggle("overdue", Boolean(dueInfo && dueInfo.overdue));
+      els.dueCustomBtn.classList.remove("today");
+      els.dueCustomBtn.setAttribute("data-tip", itemYMD);
+    } else {
+      els.dueCustomBtn.textContent = t("due.custom");
+      els.dueCustomBtn.classList.remove("active", "overdue", "today");
+      els.dueCustomBtn.removeAttribute("data-tip");
+    }
+
+    els.dueDateInput.value = itemYMD;
+    els.dueDateInput.classList.remove("fallback-open");
+    els.dueClearBtn.classList.toggle("hidden", !itemYMD);
+  }
+
   /* Detail Drawer */
   async function openDetail(unitKey) {
+    const switching = appState.openKey !== unitKey;
+    if (switching && appState.openKey) {
+      const prevDraft = els.drawerReply.value;
+      if (prevDraft) appState.replyDrafts.set(appState.openKey, prevDraft);
+      else appState.replyDrafts.delete(appState.openKey);
+    }
     appState.openKey = unitKey;
+    if (switching) {
+      appState.noteExpanded = false;
+      els.drawerReply.value = appState.replyDrafts.get(unitKey) || "";
+      updateReplyComposerUI();
+    }
     els.snoozeBar.classList.add("hidden");
     els.drawer.classList.remove("hidden");
     await refreshOpenDetail(true);
@@ -715,12 +1211,19 @@
   }
 
   function closeDetail() {
+    if (appState.openKey) {
+      const draft = els.drawerReply.value;
+      if (draft) appState.replyDrafts.set(appState.openKey, draft);
+      else appState.replyDrafts.delete(appState.openKey);
+    }
     appState.detailSeq += 1;
     appState.openKey = null;
     appState.openItem = null;
     appState.openMessages = [];
+    appState.noteExpanded = false;
     els.snoozeBar.classList.add("hidden");
     els.drawer.classList.add("hidden");
+    updateReplyComposerUI();
     tooltipCtrl.hide(true);
   }
 
@@ -750,6 +1253,12 @@
     els.drawerPriority.classList.toggle("active", isHigh);
     els.drawerPriority.setAttribute("aria-pressed", String(isHigh));
 
+    const hasNote = Boolean(item.note && item.note.trim());
+    els.drawerNoteToggle.classList.toggle("has-note", hasNote);
+    els.drawerNoteToggle.classList.toggle("active", appState.noteExpanded);
+    els.drawerNoteToggle.setAttribute("aria-expanded", String(appState.noteExpanded));
+    els.drawerNote.classList.toggle("hidden", !appState.noteExpanded);
+
     const appHref = safeUrl(item.desktop_url);
     if (appHref) {
       els.linkApp.href = appHref;
@@ -773,6 +1282,9 @@
       const isActive = action === item.state || (action === "snooze-menu" && item.state === "snoozed");
       btn.classList.toggle("active", isActive);
     }
+
+    renderDueBar(item);
+    updateReplyComposerUI();
 
     els.drawerMessages.textContent = "";
     const msgs = appState.openMessages.length > 0
@@ -816,6 +1328,12 @@
   async function patchItemState(unitKey, payload, keepDrawerIfMoved = false) {
     try {
       const prevIdx = appState.items.findIndex((it) => it.unit_key === unitKey);
+      const prevItem =
+        (prevIdx >= 0 ? appState.items[prevIdx] : null) ||
+        (appState.openItem && appState.openItem.unit_key === unitKey ? appState.openItem : null);
+      const isStateTransition = Boolean(payload.state || payload.snooze_hours);
+      const undoSnapshot = isStateTransition ? captureUndoSnapshot(prevItem) : null;
+
       const data = await api(`/api/items/${encodeURIComponent(unitKey)}`, {
         method: "PATCH",
         body: JSON.stringify(payload),
@@ -861,6 +1379,14 @@
         if (data.item) {
           appState.items = appState.items.map((it) => (it.unit_key === unitKey ? data.item : it));
           renderList();
+        }
+      }
+
+      if (undoSnapshot) {
+        const nextState = payload.snooze_hours ? "snoozed" : payload.state;
+        const msgKey = STATE_TOAST_KEYS[nextState];
+        if (msgKey && (undoSnapshot.state !== nextState || payload.snooze_hours)) {
+          showUndoToast(t(msgKey), { type: "single", snapshot: undoSnapshot });
         }
       }
     } catch (err) {
@@ -1019,12 +1545,23 @@
     tdEmoji.className = "col-emoji";
     const inEmoji = document.createElement("input");
     inEmoji.type = "text";
+    inEmoji.dataset.role = "emoji";
     inEmoji.value = rule.emoji || "";
     inEmoji.placeholder = t("settings.emojiPlaceholder");
     tdEmoji.appendChild(inEmoji);
 
+    const tdKeywords = document.createElement("td");
+    tdKeywords.className = "col-keywords";
+    const inKeywords = document.createElement("input");
+    inKeywords.type = "text";
+    inKeywords.dataset.role = "keywords";
+    inKeywords.value = Array.isArray(rule.reply_keywords) ? rule.reply_keywords.join(", ") : "";
+    inKeywords.placeholder = t("settings.keywordsPlaceholder");
+    tdKeywords.appendChild(inKeywords);
+
     const tdAction = document.createElement("td");
     const selAction = document.createElement("select");
+    selAction.dataset.role = "action";
     for (const act of EMOJI_ACTIONS) {
       const opt = document.createElement("option");
       opt.value = act;
@@ -1037,6 +1574,7 @@
     const tdTag = document.createElement("td");
     const inTag = document.createElement("input");
     inTag.type = "text";
+    inTag.dataset.role = "tag";
     inTag.value = rule.tag || "";
     inTag.placeholder = t("settings.tagPlaceholder");
     inTag.maxLength = 64;
@@ -1044,6 +1582,7 @@
 
     const tdPriority = document.createElement("td");
     const selPriority = document.createElement("select");
+    selPriority.dataset.role = "priority";
     for (const pr of ["normal", "high"]) {
       const opt = document.createElement("option");
       opt.value = pr;
@@ -1057,6 +1596,7 @@
     tdHours.className = "col-hours";
     const inHours = document.createElement("input");
     inHours.type = "number";
+    inHours.dataset.role = "hours";
     inHours.min = "1";
     inHours.max = "720";
     let savedHours = String(rule.snooze_hours || 4);
@@ -1092,6 +1632,7 @@
     tdDel.appendChild(delBtn);
 
     tr.appendChild(tdEmoji);
+    tr.appendChild(tdKeywords);
     tr.appendChild(tdAction);
     tr.appendChild(tdTag);
     tr.appendChild(tdPriority);
@@ -1103,14 +1644,19 @@
 
   function refreshEmojiRuleRowsLocale() {
     for (const tr of els.emojiRulesBody.querySelectorAll("tr")) {
-      const fields = tr.querySelectorAll("input, select");
-      if (fields[0]) fields[0].placeholder = t("settings.emojiPlaceholder");
-      if (fields[1]) {
-        for (const opt of fields[1].options) opt.textContent = t(`emojiAction.${opt.value}`);
+      const inEmoji = tr.querySelector('[data-role="emoji"]');
+      const inKeywords = tr.querySelector('[data-role="keywords"]');
+      const selAction = tr.querySelector('[data-role="action"]');
+      const inTag = tr.querySelector('[data-role="tag"]');
+      const selPriority = tr.querySelector('[data-role="priority"]');
+      if (inEmoji) inEmoji.placeholder = t("settings.emojiPlaceholder");
+      if (inKeywords) inKeywords.placeholder = t("settings.keywordsPlaceholder");
+      if (selAction) {
+        for (const opt of selAction.options) opt.textContent = t(`emojiAction.${opt.value}`);
       }
-      if (fields[2]) fields[2].placeholder = t("settings.tagPlaceholder");
-      if (fields[3]) {
-        for (const opt of fields[3].options) opt.textContent = t(`priority.${opt.value}`);
+      if (inTag) inTag.placeholder = t("settings.tagPlaceholder");
+      if (selPriority) {
+        for (const opt of selPriority.options) opt.textContent = t(`priority.${opt.value}`);
       }
       const delBtn = tr.querySelector(".col-del button");
       if (delBtn) {
@@ -1136,19 +1682,43 @@
       const row = document.createElement("div");
       row.className = "emoji-guide-row";
 
-      const code = document.createElement("code");
-      code.className = "emoji-code";
-      code.textContent = `:${rule.emoji}:`;
+      const triggers = document.createElement("span");
+      triggers.className = "rule-triggers";
+
+      const hasEmoji = Boolean(rule.emoji && rule.emoji.trim());
+      const keywords = Array.isArray(rule.reply_keywords)
+        ? rule.reply_keywords.map((s) => String(s || "").trim()).filter(Boolean)
+        : [];
+
+      if (hasEmoji) {
+        const code = document.createElement("code");
+        code.className = "emoji-code";
+        const emojiToken = `:${rule.emoji}:`;
+        code.textContent = emojiToken;
+        code.setAttribute("data-tip", emojiToken);
+        triggers.appendChild(code);
+      }
+
+      if (keywords.length > 0) {
+        if (hasEmoji) {
+          const sep = document.createElement("span");
+          sep.className = "trigger-sep";
+          sep.textContent = "/";
+          triggers.appendChild(sep);
+        }
+        const kwSpan = document.createElement("span");
+        kwSpan.className = "rule-keywords-text";
+        const kwText = keywords.join(", ");
+        kwSpan.textContent = kwText;
+        kwSpan.setAttribute("data-tip", kwText);
+        triggers.appendChild(kwSpan);
+      }
 
       const effect = document.createElement("span");
       effect.className = "emoji-effect";
 
       const actionText = document.createElement("span");
-      if (rule.action === "snooze") {
-        actionText.textContent = t("guide.snoozeHours", { n: rule.snooze_hours || 4 });
-      } else {
-        actionText.textContent = t(`emojiAction.${rule.action}`);
-      }
+      actionText.textContent = formatRuleActionLabel(rule);
       effect.appendChild(actionText);
 
       if (rule.priority === "high") {
@@ -1165,7 +1735,7 @@
         effect.appendChild(tagBadge);
       }
 
-      row.appendChild(code);
+      row.appendChild(triggers);
       row.appendChild(effect);
       frag.appendChild(row);
     }
@@ -1182,6 +1752,7 @@
       }
     }
     renderGuideEmojiRules();
+    updateReplyComposerUI();
     return data;
   }
 
@@ -1215,6 +1786,7 @@
       for (const rule of s.emoji_rules || []) {
         appendEmojiRuleRow(rule);
       }
+      els.setTrackOutgoingWaiting.checked = s.track_outgoing_waiting !== false;
       chipBoxes.vip_users.set(s.vip_users);
       chipBoxes.vip_channels.set(s.vip_channels);
       chipBoxes.muted_channels.set(s.muted_channels);
@@ -1245,19 +1817,25 @@
   function collectSettingsForm() {
     const rules = [];
     for (const tr of els.emojiRulesBody.querySelectorAll("tr")) {
-      const inputs = tr.querySelectorAll("input, select");
-      const emoji = inputs[0].value.trim().replace(/^:+|:+$/g, "").toLowerCase();
-      if (!emoji) continue;
+      const emoji = tr.querySelector('[data-role="emoji"]').value.trim().replace(/^:+|:+$/g, "").toLowerCase();
+      const rawKeywords = tr.querySelector('[data-role="keywords"]').value;
+      const replyKeywords = rawKeywords
+        .split(/[,，、]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!emoji && replyKeywords.length === 0) continue;
       rules.push({
         emoji,
-        action: inputs[1].value,
-        tag: inputs[2].value.trim(),
-        priority: inputs[3].value,
-        snooze_hours: Number.parseInt(inputs[4].value, 10) || 4,
+        reply_keywords: replyKeywords,
+        action: tr.querySelector('[data-role="action"]').value,
+        tag: tr.querySelector('[data-role="tag"]').value.trim(),
+        priority: tr.querySelector('[data-role="priority"]').value,
+        snooze_hours: Number.parseInt(tr.querySelector('[data-role="hours"]').value, 10) || 4,
       });
     }
     return {
       emoji_rules: rules,
+      track_outgoing_waiting: Boolean(els.setTrackOutgoingWaiting.checked),
       vip_users: chipBoxes.vip_users.get(),
       vip_channels: chipBoxes.vip_channels.get(),
       muted_channels: chipBoxes.muted_channels.get(),
@@ -1291,6 +1869,7 @@
       });
       appState.settings = saved;
       renderGuideEmojiRules();
+      updateReplyComposerUI();
 
       let connUpdated = false;
       if (isConnectionModified()) {
@@ -1410,26 +1989,58 @@
     }
     const val = els.searchInput.value.trim();
     appState.query = val;
-    els.searchClear.classList.toggle("hidden", !val);
-    els.searchKbd.classList.toggle("hidden", Boolean(val));
+    syncSearchControls();
     clearTimeout(appState.searchTimer);
     appState.searchTimer = setTimeout(loadItems, 140);
+  });
+
+  els.searchInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Backspace" && els.searchInput.value === "") {
+      if (appState.tagFilter) {
+        ev.preventDefault();
+        appState.tagFilter = "";
+        renderFilterChips();
+        loadItems();
+      } else if (appState.channelFilter) {
+        ev.preventDefault();
+        appState.channelFilter = "";
+        appState.channelFilterLabel = "";
+        renderFilterChips();
+        loadItems();
+      }
+    }
   });
 
   els.searchClear.addEventListener("click", () => {
     els.searchInput.value = "";
     appState.query = "";
-    els.searchClear.classList.add("hidden");
-    els.searchKbd.classList.remove("hidden");
+    appState.channelFilter = "";
+    appState.channelFilterLabel = "";
+    appState.tagFilter = "";
+    renderFilterChips();
     loadItems();
   });
 
   els.clearFyiBtn.addEventListener("click", async () => {
+    const visibleFallback = appState.items
+      .filter((it) => it.state === "fyi")
+      .map(captureUndoSnapshot)
+      .filter(Boolean);
     try {
       const res = await api("/api/items/bulk-clear-fyi", { method: "POST" });
       renderCounts(res.counts);
       if (appState.openItem && appState.openItem.state === "fyi") closeDetail();
       await loadItems();
+      const snapshots =
+        Array.isArray(res.cleared_items) && res.cleared_items.length > 0
+          ? res.cleared_items.map(captureUndoSnapshot).filter(Boolean)
+          : visibleFallback;
+      if (res.cleared > 0 && snapshots.length > 0) {
+        showUndoToast(t("toast.clearedFyi", { n: res.cleared }), {
+          type: "bulk",
+          snapshots,
+        });
+      }
     } catch (err) {
       showToast(err.message);
     }
@@ -1475,6 +2086,74 @@
       patchItemState(appState.openKey, { snooze_hours: hours }, true);
     });
   }
+
+  for (const btn of els.dueButtons) {
+    btn.addEventListener("click", () => {
+      if (!appState.openKey || !appState.openItem) return;
+      const ts = computePresetDueDate(btn.dataset.due);
+      if (!ts) return;
+      const currentYMD = appState.openItem.due_at ? formatExactDate(appState.openItem.due_at) : "";
+      const nextYMD = formatExactDate(ts);
+      patchItemState(appState.openKey, { due_at: currentYMD === nextYMD ? null : ts }, true);
+    });
+  }
+
+  els.dueCustomBtn.addEventListener("click", () => {
+    if (!appState.openKey) return;
+    if (typeof els.dueDateInput.showPicker === "function") {
+      try {
+        els.dueDateInput.showPicker();
+        return;
+      } catch {
+        // fall back to inline date input
+      }
+    }
+    els.dueDateInput.classList.toggle("fallback-open");
+    if (els.dueDateInput.classList.contains("fallback-open")) {
+      els.dueDateInput.focus();
+    }
+  });
+
+  els.dueDateInput.addEventListener("change", () => {
+    if (!appState.openKey) return;
+    const ts = parseLocalDateInputMs(els.dueDateInput.value);
+    els.dueDateInput.classList.remove("fallback-open");
+    patchItemState(appState.openKey, { due_at: ts }, true);
+  });
+
+  els.dueClearBtn.addEventListener("click", () => {
+    if (!appState.openKey) return;
+    patchItemState(appState.openKey, { due_at: null }, true);
+  });
+
+  els.drawerNoteToggle.addEventListener("click", () => {
+    appState.noteExpanded = !appState.noteExpanded;
+    els.drawerNoteToggle.classList.toggle("active", appState.noteExpanded);
+    els.drawerNoteToggle.setAttribute("aria-expanded", String(appState.noteExpanded));
+    els.drawerNote.classList.toggle("hidden", !appState.noteExpanded);
+    if (appState.noteExpanded) {
+      els.drawerNote.focus();
+    }
+  });
+
+  els.drawerReply.addEventListener("input", () => {
+    if (appState.openKey) {
+      appState.replyDrafts.set(appState.openKey, els.drawerReply.value);
+    }
+    updateReplyComposerUI();
+  });
+
+  els.drawerReply.addEventListener("keydown", (ev) => {
+    if (ev.isComposing) return;
+    if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
+      ev.preventDefault();
+      sendDirectReply();
+    }
+  });
+
+  els.drawerReplySend.addEventListener("click", () => {
+    sendDirectReply();
+  });
 
   const commitTitle = () => {
     if (!appState.openItem) return;
@@ -1543,7 +2222,7 @@
   }
 
   els.addRuleBtn.addEventListener("click", () => {
-    appendEmojiRuleRow({ emoji: "", action: "task", tag: "", priority: "normal", snooze_hours: 4 });
+    appendEmojiRuleRow({ emoji: "", reply_keywords: [], action: "task", tag: "", priority: "normal", snooze_hours: 4 });
     const lastInput = els.emojiRulesBody.querySelector("tr:last-child input");
     if (lastInput) lastInput.focus();
   });
@@ -1629,6 +2308,12 @@
     }
 
     if (!els.shortcutsModal.classList.contains("hidden")) return;
+
+    if (ev.key === "z" && appState.lastUndo) {
+      ev.preventDefault();
+      performUndo();
+      return;
+    }
 
     if (ev.key === "/") {
       ev.preventDefault();
@@ -1720,12 +2405,14 @@
   onLocaleChange(() => {
     tooltipCtrl.hide(true);
     renderSyncStatus(appState.sync);
+    renderFilterChips();
     renderList();
     if (appState.openItem) renderDrawer(false);
     renderGuideEmojiRules();
     renderConnectionFields();
     for (const box of Object.values(chipBoxes)) box.refreshLocale();
     refreshEmojiRuleRowsLocale();
+    updateReplyComposerUI();
   });
 
   /* Periodic age refresh */
@@ -1734,7 +2421,10 @@
   }, 60000);
 
   /* Boot */
+  const isMacPlatform = /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || "");
+  els.replySendKbd.textContent = isMacPlatform ? "⌘↵" : "Ctrl↵";
   applyDOM();
+  renderFilterChips();
   renderSyncStatus(appState.sync);
   loadHealth();
   loadSettings().catch(() => {});
