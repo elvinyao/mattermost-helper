@@ -1,0 +1,1112 @@
+package engine
+
+import (
+	"net/url"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/mattermost/mattermost/server/public/model"
+
+	"mattermost-helper/internal/config"
+	"mattermost-helper/internal/store"
+)
+
+const (
+	defaultPreviewLimit = 240
+	politeEdgePunct     = " \t\r\n.,!?;:~'\"()[]{}<>。，！？；：～、（）【】《》「」『』-"
+	msPerHour           = 3_600_000
+	msPerDay            = 86_400_000
+)
+
+var (
+	fencedCodeRe       = regexp.MustCompile("(?s)```.*?```|~~~.*?~~~")
+	inlineCodeRe       = regexp.MustCompile("`[^`\\n]+`")
+	quoteLineRe        = regexp.MustCompile(`(?m)^[ \t\r\f\v]*>.*$`)
+	broadcastTokenRe   = regexp.MustCompile(`(?i)@(?:all|channel|here)`)
+	asciiKeywordRe     = regexp.MustCompile(`^[A-Za-z0-9_.\-]+$`)
+	politeInnerPunctRe = regexp.MustCompile(`[\s.,!?;:~'"()\[\]{}<>。，！？；：～、（）【】《》「」『』\-/]+`)
+)
+
+// Sender carries normalized metadata about a post author.
+type Sender struct {
+	ID          string
+	Username    string
+	DisplayName string
+	FirstName   string
+	LastName    string
+	Nickname    string
+	IsBot       bool
+}
+
+// SenderFromModelUser converts a Mattermost model.User into a Sender.
+func SenderFromModelUser(u *model.User) Sender {
+	if u == nil {
+		return Sender{}
+	}
+	return Sender{
+		ID:        u.Id,
+		Username:  u.Username,
+		FirstName: u.FirstName,
+		LastName:  u.LastName,
+		Nickname:  u.Nickname,
+		IsBot:     u.IsBot,
+	}
+}
+
+// SenderFromStoreUser converts a cached store.User plus tracked bot flag into a Sender.
+func SenderFromStoreUser(u *store.User, isBot bool) Sender {
+	if u == nil {
+		return Sender{IsBot: isBot}
+	}
+	return Sender{
+		ID:          u.ID,
+		Username:    u.Username,
+		DisplayName: u.DisplayName,
+		IsBot:       isBot,
+	}
+}
+
+func nowMs() int64 {
+	return time.Now().UnixMilli()
+}
+
+func isTruthy(val any) bool {
+	if val == nil {
+		return false
+	}
+	switch v := val.(type) {
+	case bool:
+		return v
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "1", "yes":
+			return true
+		default:
+			return false
+		}
+	case int:
+		return v != 0
+	case int64:
+		return v != 0
+	case float64:
+		return v != 0
+	default:
+		return false
+	}
+}
+
+func makePreview(text string, limit int) string {
+	collapsed := strings.Join(strings.Fields(text), " ")
+	runes := []rune(collapsed)
+	if len(runes) <= limit {
+		return collapsed
+	}
+	if limit <= 1 {
+		return "…"
+	}
+	trimmed := strings.TrimRight(string(runes[:limit-1]), " \t\r\n")
+	return trimmed + "…"
+}
+
+func senderDisplayName(sender *Sender, fallbackID string) string {
+	if sender == nil {
+		return fallbackID
+	}
+	if d := strings.TrimSpace(sender.DisplayName); d != "" {
+		return d
+	}
+	if full := strings.TrimSpace(strings.TrimSpace(sender.FirstName) + " " + strings.TrimSpace(sender.LastName)); full != "" {
+		return full
+	}
+	if nick := strings.TrimSpace(sender.Nickname); nick != "" {
+		return nick
+	}
+	if uname := strings.TrimSpace(sender.Username); uname != "" {
+		return uname
+	}
+	if sender.ID != "" {
+		return sender.ID
+	}
+	return fallbackID
+}
+
+// StripCodeAndQuotes removes fenced code blocks, inline code, and markdown quote lines
+// before mention/broadcast/keyword matching.
+func StripCodeAndQuotes(text string) string {
+	if text == "" {
+		return ""
+	}
+	cleaned := fencedCodeRe.ReplaceAllString(text, " ")
+	cleaned = inlineCodeRe.ReplaceAllString(cleaned, " ")
+	cleaned = quoteLineRe.ReplaceAllString(cleaned, " ")
+	return cleaned
+}
+
+// BuildDeepLinks builds (webURL, desktopURL) permalinks for a Mattermost post.
+func BuildDeepLinks(mmURL, postID, channelType, teamName string) (webURL string, desktopURL string) {
+	raw := strings.TrimRight(strings.TrimSpace(mmURL), "/")
+	parsed, err := url.Parse(raw)
+
+	var scheme, hostAndPath string
+	if err == nil && parsed.Host != "" {
+		scheme = parsed.Scheme
+		if scheme == "" {
+			scheme = "https"
+		}
+		hostAndPath = strings.TrimRight(parsed.Host+parsed.Path, "/")
+	} else {
+		scheme = "https"
+		hostAndPath = strings.TrimLeft(raw, "/")
+	}
+
+	var path string
+	if channelType == "D" || channelType == "G" || strings.TrimSpace(teamName) == "" {
+		path = "/_redirect/pl/" + postID
+	} else {
+		path = "/" + strings.Trim(teamName, "/") + "/pl/" + postID
+	}
+
+	webURL = scheme + "://" + hostAndPath + path
+	desktopURL = "mattermost://" + hostAndPath + path
+	return webURL, desktopURL
+}
+
+// UnitKeyForPost derives a deterministic conversation unit key so replies fold into one card.
+func UnitKeyForPost(post *model.Post, channelType, channelID string) string {
+	if post == nil {
+		return ""
+	}
+	if rootID := strings.TrimSpace(post.RootId); rootID != "" {
+		return "thread:" + rootID
+	}
+	cid := strings.TrimSpace(post.ChannelId)
+	if cid == "" {
+		cid = strings.TrimSpace(channelID)
+	}
+	if channelType == "D" || channelType == "G" {
+		return "dm:" + cid
+	}
+	return "thread:" + post.Id
+}
+
+func isMentionPrevChar(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '.' || b == '_' || b == '-'
+}
+
+func isMentionNextDisallowed(text string, end int) bool {
+	if end >= len(text) {
+		return false
+	}
+	b := text[end]
+	if (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '-' {
+		return true
+	}
+	if b == '.' && end+1 < len(text) {
+		b2 := text[end+1]
+		if (b2 >= 'A' && b2 <= 'Z') ||
+			(b2 >= 'a' && b2 <= 'z') ||
+			(b2 >= '0' && b2 <= '9') ||
+			b2 == '_' || b2 == '-' {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIWordChar(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_'
+}
+
+func findWithBoundary(text string, tokenRe *regexp.Regexp, check func(text string, start, end int) bool) bool {
+	offset := 0
+	for offset < len(text) {
+		loc := tokenRe.FindStringIndex(text[offset:])
+		if loc == nil {
+			return false
+		}
+		start := offset + loc[0]
+		end := offset + loc[1]
+		if check(text, start, end) {
+			return true
+		}
+		// Advance past start by at least 1 byte (or next UTF-8 rune) to catch overlapping occurrences.
+		_, size := utf8.DecodeRuneInString(text[start:])
+		if size <= 0 {
+			size = 1
+		}
+		offset = start + size
+	}
+	return false
+}
+
+func mentionBoundaryCheck(text string, start, end int) bool {
+	if start > 0 && isMentionPrevChar(text[start-1]) {
+		return false
+	}
+	if isMentionNextDisallowed(text, end) {
+		return false
+	}
+	return true
+}
+
+func asciiWordBoundaryCheck(text string, start, end int) bool {
+	if start > 0 && isASCIIWordChar(text[start-1]) {
+		return false
+	}
+	if end < len(text) && isASCIIWordChar(text[end]) {
+		return false
+	}
+	return true
+}
+
+func matchesBroadcast(text string) bool {
+	return findWithBoundary(text, broadcastTokenRe, mentionBoundaryCheck)
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesKeyword(cleanedText, keyword string) bool {
+	kw := strings.TrimSpace(keyword)
+	if kw == "" {
+		return false
+	}
+	if strings.HasPrefix(kw, "@") {
+		re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(kw))
+		return findWithBoundary(cleanedText, re, mentionBoundaryCheck)
+	}
+	if isASCII(kw) && asciiKeywordRe.MatchString(kw) {
+		re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(kw))
+		return findWithBoundary(cleanedText, re, asciiWordBoundaryCheck)
+	}
+	return strings.Contains(strings.ToLower(cleanedText), strings.ToLower(kw))
+}
+
+func isPoliteClosing(text string, politeClosings []string) bool {
+	if text == "" || strings.Contains(text, "?") || strings.Contains(text, "？") {
+		return false
+	}
+
+	politeSet := make(map[string]struct{}, len(politeClosings))
+	for _, p := range politeClosings {
+		cleaned := strings.ToLower(strings.Trim(p, politeEdgePunct))
+		if cleaned != "" {
+			politeSet[cleaned] = struct{}{}
+		}
+	}
+	if len(politeSet) == 0 {
+		return false
+	}
+
+	norm := strings.ToLower(strings.Trim(text, politeEdgePunct))
+	norm = strings.Join(strings.Fields(norm), " ")
+	if norm == "" {
+		return false
+	}
+	if _, ok := politeSet[norm]; ok {
+		return true
+	}
+
+	if utf8.RuneCountInString(norm) <= 12 {
+		phrases := make([]string, 0, len(politeSet))
+		for p := range politeSet {
+			phrases = append(phrases, p)
+		}
+		sort.Slice(phrases, func(i, j int) bool {
+			ri := utf8.RuneCountInString(phrases[i])
+			rj := utf8.RuneCountInString(phrases[j])
+			if ri != rj {
+				return ri > rj
+			}
+			return phrases[i] < phrases[j]
+		})
+		remaining := norm
+		for _, phrase := range phrases {
+			remaining = strings.ReplaceAll(remaining, phrase, " ")
+		}
+		remaining = politeInnerPunctRe.ReplaceAllString(remaining, "")
+		if remaining == "" {
+			return true
+		}
+	}
+
+	return false
+}
+
+// ActionEngine is a pure, deterministic Mattermost detection and action-inbox state machine.
+type ActionEngine struct {
+	db            *store.DB
+	settingsStore *config.SettingsStore
+	mmURL         string
+	meUserID      string
+	meUsername    string
+	meFirstName   string
+	mentionRe     *regexp.Regexp
+}
+
+// New creates a new ActionEngine bound to db, settingsStore, and the authenticated user's identity.
+func New(
+	db *store.DB,
+	settingsStore *config.SettingsStore,
+	mmURL string,
+	meUserID string,
+	meUsername string,
+	meFirstName string,
+) *ActionEngine {
+	cleanUser := strings.TrimSpace(meUsername)
+	var mentionRe *regexp.Regexp
+	if cleanUser != "" {
+		mentionRe = regexp.MustCompile("(?i)@" + regexp.QuoteMeta(cleanUser))
+	}
+	return &ActionEngine{
+		db:            db,
+		settingsStore: settingsStore,
+		mmURL:         strings.TrimRight(strings.TrimSpace(mmURL), "/"),
+		meUserID:      strings.TrimSpace(meUserID),
+		meUsername:    cleanUser,
+		meFirstName:   strings.TrimSpace(meFirstName),
+		mentionRe:     mentionRe,
+	}
+}
+
+func (e *ActionEngine) matchesDirectMention(cleanedText string, keywords []string) bool {
+	if e.mentionRe != nil && findWithBoundary(cleanedText, e.mentionRe, mentionBoundaryCheck) {
+		return true
+	}
+	if e.meFirstName != "" && matchesKeyword(cleanedText, e.meFirstName) {
+		return true
+	}
+	for _, kw := range keywords {
+		if matchesKeyword(cleanedText, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *ActionEngine) isSelfDM(channelType, channelName string) bool {
+	return channelType == "D" && e.meUserID != "" && channelName == e.meUserID+"__"+e.meUserID
+}
+
+func (e *ActionEngine) displayChannelName(ch *store.Channel, sender *Sender) string {
+	if ch == nil {
+		return ""
+	}
+	display := strings.TrimSpace(ch.DisplayName)
+	name := strings.TrimSpace(ch.Name)
+	if ch.Type == "D" {
+		if display != "" {
+			return display
+		}
+		if sender != nil {
+			if u := strings.TrimSpace(sender.Username); u != "" {
+				return u
+			}
+			return strings.TrimSpace(senderDisplayName(sender, ""))
+		}
+		return name
+	}
+	if display != "" {
+		return display
+	}
+	if name != "" {
+		return name
+	}
+	return ch.ID
+}
+
+// ProcessPost evaluates a Mattermost post against triage rules and updates the SQLite store.
+// Returns the created/updated item, or (nil, nil) if no inbox state change occurred.
+func (e *ActionEngine) ProcessPost(
+	post *model.Post,
+	channel *store.Channel,
+	sender Sender,
+	mentions []string,
+	isEdit bool,
+) (*store.Item, error) {
+	if post == nil {
+		return nil, nil
+	}
+	// Ignore system messages and deleted posts.
+	if post.Type != "" || post.DeleteAt > 0 || post.Id == "" {
+		return nil, nil
+	}
+
+	postID := post.Id
+	rootID := post.RootId
+	userID := post.UserId
+	createAt := post.CreateAt
+	if createAt == 0 {
+		createAt = nowMs()
+	}
+	text := post.Message
+
+	ch := store.Channel{}
+	if channel != nil {
+		ch = *channel
+	}
+	channelID := post.ChannelId
+	if channelID == "" {
+		channelID = ch.ID
+	}
+	channelType := ch.Type
+	channelNameRaw := ch.Name
+	channelDisplayRaw := ch.DisplayName
+	teamName := ch.TeamName
+
+	// Self-DM is never an incoming trigger.
+	if e.isSelfDM(channelType, channelNameRaw) {
+		return nil, nil
+	}
+
+	unitKey := UnitKeyForPost(post, channelType, channelID)
+	senderDisplay := senderDisplayName(&sender, userID)
+
+	// Branch A: My own message -> track thread + auto-resolve reply (never close a Task).
+	if userID == e.meUserID {
+		trackedRoot := rootID
+		if trackedRoot == "" {
+			trackedRoot = postID
+		}
+		if err := e.db.TouchTrackedThread(trackedRoot, channelID, createAt, 0); err != nil {
+			return nil, err
+		}
+
+		existing, err := e.db.GetItem(unitKey)
+		if err != nil || existing == nil {
+			return nil, err
+		}
+
+		meName := senderDisplay
+		if meName == "" {
+			meName = e.meUsername
+		}
+		if err := e.db.AddMessage(store.Message{
+			PostID:     postID,
+			UnitKey:    unitKey,
+			SenderID:   userID,
+			SenderName: meName,
+			Text:       text,
+			CreateAt:   createAt,
+			IsMe:       true,
+		}); err != nil {
+			return nil, err
+		}
+
+		if createAt < existing.LastActivityAt {
+			return nil, nil
+		}
+
+		lastActivity := existing.LastActivityAt
+		if createAt > lastActivity {
+			lastActivity = createAt
+		}
+
+		if existing.State == "reply" {
+			return e.db.UpdateItem(unitKey, map[string]any{
+				"state":            "done",
+				"needs_reply":      false,
+				"unread_count":     0,
+				"last_activity_at": lastActivity,
+			})
+		}
+		if existing.State == "task" {
+			if existing.NeedsReply {
+				return e.db.UpdateItem(unitKey, map[string]any{
+					"needs_reply":      false,
+					"unread_count":     0,
+					"last_activity_at": lastActivity,
+				})
+			}
+			return nil, nil
+		}
+		return nil, nil
+	}
+
+	// Branch B: Incoming message from someone else.
+	settings := e.settingsStore.Load()
+	senderUsername := sender.Username
+
+	vipUsers := make(map[string]struct{}, len(settings.VIPUsers))
+	for _, u := range settings.VIPUsers {
+		if t := strings.ToLower(strings.TrimLeft(strings.TrimSpace(u), "@")); t != "" {
+			vipUsers[t] = struct{}{}
+		}
+	}
+	vipChannels := make(map[string]struct{}, len(settings.VIPChannels))
+	for _, c := range settings.VIPChannels {
+		if t := strings.ToLower(strings.TrimLeft(strings.TrimSpace(c), "#")); t != "" {
+			vipChannels[t] = struct{}{}
+		}
+	}
+	mutedChannels := make(map[string]struct{}, len(settings.MutedChannels))
+	for _, c := range settings.MutedChannels {
+		if t := strings.ToLower(strings.TrimLeft(strings.TrimSpace(c), "#")); t != "" {
+			mutedChannels[t] = struct{}{}
+		}
+	}
+
+	_, vipByUser := vipUsers[strings.ToLower(senderUsername)]
+	_, vipByID := vipUsers[strings.ToLower(userID)]
+	isVIPSender := vipByUser || vipByID
+
+	isVIPChannel := false
+	isMutedChannel := false
+	for _, tok := range []string{channelID, channelNameRaw, channelDisplayRaw} {
+		low := strings.ToLower(tok)
+		if low == "" {
+			continue
+		}
+		if _, ok := vipChannels[low]; ok {
+			isVIPChannel = true
+		}
+		if _, ok := mutedChannels[low]; ok {
+			isMutedChannel = true
+		}
+	}
+
+	cleaned := StripCodeAndQuotes(text)
+	hasBroadcast := matchesBroadcast(cleaned)
+	rawHadBroadcast := matchesBroadcast(text)
+	hasDirectTextMention := e.matchesDirectMention(cleaned, settings.Keywords)
+	rawHadDirectMention := e.matchesDirectMention(text, settings.Keywords)
+	inServerMentions := slices.Contains(mentions, e.meUserID)
+
+	// Mattermost WS `mentions` includes all channel members on @all/@channel/@here and
+	// may also fire on tokens inside code/quotes. Only trust server `mentions` as a direct
+	// mention when neither a broadcast token nor a stripped code/quote mention caused it.
+	isDirectMention := hasDirectTextMention || (inServerMentions &&
+		!hasBroadcast &&
+		!rawHadBroadcast &&
+		!rawHadDirectMention)
+
+	var fromBot, fromWebhook bool
+	if post.Props != nil {
+		fromBot = isTruthy(post.Props["from_bot"])
+		fromWebhook = isTruthy(post.Props["from_webhook"])
+	}
+	isBot := fromBot || fromWebhook || sender.IsBot
+	if isBot && settings.IgnoreBots && !isDirectMention && !isVIPChannel {
+		return nil, nil
+	}
+
+	if isMutedChannel && !isDirectMention {
+		return nil, nil
+	}
+
+	existing, err := e.db.GetItem(unitKey)
+	if err != nil {
+		return nil, err
+	}
+
+	var triggerKind, desiredState string
+
+	// Priority 1: Direct Message / Group Message.
+	if channelType == "D" || channelType == "G" {
+		if channelType == "D" {
+			triggerKind = "dm"
+		} else {
+			triggerKind = "gm"
+		}
+		desiredState = "reply"
+	} else if isDirectMention {
+		// Priority 2: Direct @mention / keyword (also works on post_edited).
+		triggerKind = "mention"
+		desiredState = "reply"
+	} else if rootID != "" {
+		// Priority 3: Tracked thread reply after my last post.
+		tracked, err := e.db.GetTrackedThread(rootID)
+		if err != nil {
+			return nil, err
+		}
+		if tracked != nil && createAt > tracked.MyLastPostAt {
+			if err := e.db.TouchTrackedThread(rootID, channelID, 0, createAt); err != nil {
+				return nil, err
+			}
+			if isPoliteClosing(text, settings.PoliteClosings) && (existing == nil || existing.State != "reply") {
+				if existing != nil {
+					if err := e.db.AddMessage(store.Message{
+						PostID:     postID,
+						UnitKey:    unitKey,
+						SenderID:   userID,
+						SenderName: senderDisplay,
+						Text:       text,
+						CreateAt:   createAt,
+						IsMe:       false,
+					}); err != nil {
+						return nil, err
+					}
+				}
+				return nil, nil
+			}
+			triggerKind = "thread"
+			desiredState = "reply"
+		}
+	}
+
+	// Priority 4: Channel broadcast (@all / @channel / @here).
+	if triggerKind == "" && hasBroadcast {
+		triggerKind = "broadcast"
+		if isVIPSender || isVIPChannel {
+			desiredState = "reply"
+		} else {
+			desiredState = "fyi"
+		}
+	}
+
+	if triggerKind == "" || desiredState == "" {
+		return nil, nil
+	}
+
+	// Idempotent replay & out-of-order guard for non-edit posts on an existing item.
+	if existing != nil && !isEdit {
+		if existing.LatestPostID == postID || createAt < existing.LastActivityAt {
+			if err := e.db.AddMessage(store.Message{
+				PostID:     postID,
+				UnitKey:    unitKey,
+				SenderID:   userID,
+				SenderName: senderDisplay,
+				Text:       text,
+				CreateAt:   createAt,
+				IsMe:       false,
+			}); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+	}
+
+	priority := "normal"
+	if isVIPSender || isVIPChannel || (existing != nil && existing.Priority == "high") {
+		priority = "high"
+	}
+
+	webURL, desktopURL := BuildDeepLinks(e.mmURL, postID, channelType, teamName)
+	displayChannel := e.displayChannelName(&ch, &sender)
+	preview := makePreview(text, defaultPreviewLimit)
+
+	var (
+		newState         string
+		prevState        string
+		needsReply       bool
+		waitingOverdue   bool
+		unreadCount      int
+		triggerAt        int64
+		lastActivityAt   int64
+		snoozeUntil      *int64
+		waitingSince     *int64
+		finalTriggerKind string
+		title            string
+		note             string
+		tag              string
+	)
+
+	if existing == nil {
+		newState = desiredState
+		prevState = newState
+		needsReply = desiredState == "reply"
+		unreadCount = 1
+		triggerAt = createAt
+		lastActivityAt = createAt
+		finalTriggerKind = triggerKind
+	} else {
+		title = existing.Title
+		note = existing.Note
+		tag = existing.Tag
+		prevState = existing.PrevState
+		if prevState == "" {
+			prevState = "reply"
+		}
+		snoozeUntil = existing.SnoozeUntil
+		waitingSince = existing.WaitingSince
+		waitingOverdue = existing.WaitingOverdue
+		if existing.State == "task" {
+			finalTriggerKind = existing.TriggerKind
+		} else {
+			finalTriggerKind = triggerKind
+		}
+
+		if desiredState == "reply" {
+			if existing.State == "task" {
+				newState = "task"
+				needsReply = true
+			} else {
+				newState = "reply"
+				needsReply = true
+				waitingOverdue = false
+				snoozeUntil = nil
+				waitingSince = nil
+			}
+		} else {
+			// Never downgrade reply/task/waiting/snoozed to fyi.
+			switch existing.State {
+			case "reply", "task", "waiting", "snoozed":
+				newState = existing.State
+				needsReply = existing.NeedsReply
+			default:
+				newState = "fyi"
+				needsReply = false
+			}
+		}
+
+		if isEdit && existing.LatestPostID == postID {
+			if existing.UnreadCount < 1 {
+				unreadCount = 1
+			} else {
+				unreadCount = existing.UnreadCount
+			}
+		} else if existing.State == "done" {
+			unreadCount = 1
+		} else {
+			unreadCount = existing.UnreadCount + 1
+		}
+
+		// Refresh trigger_at when reopening or when needs_reply flips from false -> true.
+		if desiredState == "reply" && (existing.State == "done" ||
+			existing.State == "waiting" ||
+			existing.State == "snoozed" ||
+			existing.State == "fyi" ||
+			!existing.NeedsReply) {
+			triggerAt = createAt
+		} else {
+			triggerAt = existing.TriggerAt
+		}
+
+		lastActivityAt = existing.LastActivityAt
+		if createAt > lastActivityAt {
+			lastActivityAt = createAt
+		}
+	}
+
+	item := store.Item{
+		UnitKey:        unitKey,
+		State:          newState,
+		PrevState:      prevState,
+		NeedsReply:     needsReply,
+		WaitingOverdue: waitingOverdue,
+		Priority:       priority,
+		Tag:            tag,
+		Title:          title,
+		Note:           note,
+		TriggerKind:    finalTriggerKind,
+		ChannelID:      channelID,
+		ChannelName:    displayChannel,
+		ChannelType:    channelType,
+		TeamName:       teamName,
+		RootID:         rootID,
+		LatestPostID:   postID,
+		SenderID:       userID,
+		SenderName:     senderDisplay,
+		Preview:        preview,
+		UnreadCount:    unreadCount,
+		TriggerAt:      triggerAt,
+		LastActivityAt: lastActivityAt,
+		SnoozeUntil:    snoozeUntil,
+		WaitingSince:   waitingSince,
+		DesktopURL:     desktopURL,
+		WebURL:         webURL,
+	}
+
+	saved, err := e.db.UpsertItem(item)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.db.AddMessage(store.Message{
+		PostID:     postID,
+		UnitKey:    unitKey,
+		SenderID:   userID,
+		SenderName: senderDisplay,
+		Text:       text,
+		CreateAt:   createAt,
+		IsMe:       false,
+	}); err != nil {
+		return nil, err
+	}
+	return saved, nil
+}
+
+// ProcessReaction applies a user-configured emoji reaction rule to an existing or newly captured post.
+// Pass nowMs == 0 to use the current time.
+func (e *ActionEngine) ProcessReaction(
+	reaction *model.Reaction,
+	post *model.Post,
+	channel *store.Channel,
+	sender *Sender,
+	removed bool,
+	nowMsOverride int64,
+) (*store.Item, error) {
+	if removed || reaction == nil {
+		return nil, nil
+	}
+	if reaction.UserId != e.meUserID {
+		return nil, nil
+	}
+
+	emojiName := strings.ToLower(strings.Trim(strings.TrimSpace(reaction.EmojiName), ":"))
+	if emojiName == "" {
+		return nil, nil
+	}
+
+	settings := e.settingsStore.Load()
+	var matchedRule *config.EmojiRule
+	for i := range settings.EmojiRules {
+		cand := settings.EmojiRules[i]
+		if strings.ToLower(strings.Trim(strings.TrimSpace(cand.Emoji), ":")) == emojiName {
+			matchedRule = &cand
+			break
+		}
+	}
+	if matchedRule == nil {
+		return nil, nil
+	}
+
+	now := nowMsOverride
+	if now <= 0 {
+		now = nowMs()
+	}
+
+	var ch store.Channel
+	if channel != nil {
+		ch = *channel
+	}
+	channelType := ch.Type
+
+	var (
+		postID    string
+		channelID string
+		unitKey   string
+		existing  *store.Item
+		err       error
+	)
+
+	if post != nil {
+		postID = post.Id
+		if postID == "" {
+			postID = reaction.PostId
+		}
+		channelID = post.ChannelId
+		if channelID == "" {
+			channelID = ch.ID
+		}
+		unitKey = UnitKeyForPost(post, channelType, channelID)
+		existing, err = e.db.GetItem(unitKey)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		postID = reaction.PostId
+		if postID == "" {
+			return nil, nil
+		}
+		existing, err = e.db.GetItem("thread:" + postID)
+		if err != nil || existing == nil {
+			return nil, err
+		}
+		unitKey = existing.UnitKey
+		channelID = existing.ChannelID
+		channelType = existing.ChannelType
+	}
+
+	var base store.Item
+	if existing == nil {
+		createAt := post.CreateAt
+		if createAt == 0 {
+			createAt = now
+		}
+		postUserID := post.UserId
+		teamName := ch.TeamName
+		text := post.Message
+		senderDisplay := senderDisplayName(sender, postUserID)
+		webURL, desktopURL := BuildDeepLinks(e.mmURL, postID, channelType, teamName)
+
+		base = store.Item{
+			UnitKey:        unitKey,
+			State:          "reply",
+			PrevState:      "reply",
+			NeedsReply:     false,
+			WaitingOverdue: false,
+			Priority:       "normal",
+			TriggerKind:    "emoji",
+			ChannelID:      channelID,
+			ChannelName:    e.displayChannelName(&ch, sender),
+			ChannelType:    channelType,
+			TeamName:       teamName,
+			RootID:         post.RootId,
+			LatestPostID:   postID,
+			SenderID:       postUserID,
+			SenderName:     senderDisplay,
+			Preview:        makePreview(text, defaultPreviewLimit),
+			UnreadCount:    1,
+			TriggerAt:      createAt,
+			LastActivityAt: createAt,
+			DesktopURL:     desktopURL,
+			WebURL:         webURL,
+		}
+	} else {
+		base = *existing
+	}
+
+	if matchedRule.Tag != "" {
+		base.Tag = matchedRule.Tag
+	}
+	if matchedRule.Priority == "high" {
+		base.Priority = "high"
+	} else if existing == nil && matchedRule.Priority != "" {
+		base.Priority = matchedRule.Priority
+	}
+
+	switch matchedRule.Action {
+	case "task":
+		base.State = "task"
+		// Preserve needs_reply when upgrading an existing item to a task.
+		if existing != nil {
+			base.NeedsReply = existing.NeedsReply
+		} else {
+			base.NeedsReply = false
+		}
+		base.WaitingOverdue = false
+		base.SnoozeUntil = nil
+		base.WaitingSince = nil
+	case "done", "ignore":
+		base.State = "done"
+		base.NeedsReply = false
+		base.WaitingOverdue = false
+		base.UnreadCount = 0
+		base.SnoozeUntil = nil
+		base.WaitingSince = nil
+	case "waiting":
+		w := now
+		base.State = "waiting"
+		base.NeedsReply = false
+		base.WaitingSince = &w
+		base.WaitingOverdue = false
+		base.SnoozeUntil = nil
+	case "snooze":
+		var prevState string
+		if existing != nil && existing.State != "snoozed" {
+			prevState = existing.State
+		} else if existing != nil && existing.PrevState != "" {
+			prevState = existing.PrevState
+		} else {
+			prevState = "reply"
+		}
+		snoozeHours := matchedRule.SnoozeHours
+		if snoozeHours <= 0 {
+			snoozeHours = settings.DefaultSnoozeHours
+		}
+		until := now + int64(snoozeHours)*msPerHour
+		base.PrevState = prevState
+		base.State = "snoozed"
+		base.SnoozeUntil = &until
+		base.WaitingOverdue = false
+	case "reply":
+		base.State = "reply"
+		base.NeedsReply = true
+		base.WaitingOverdue = false
+		base.SnoozeUntil = nil
+		base.WaitingSince = nil
+	case "fyi":
+		base.State = "fyi"
+		base.NeedsReply = false
+		base.WaitingOverdue = false
+		base.SnoozeUntil = nil
+		base.WaitingSince = nil
+	default:
+		return nil, nil
+	}
+
+	base.UpdatedAt = now
+	saved, err := e.db.UpsertItem(base)
+	if err != nil {
+		return nil, err
+	}
+
+	if post != nil {
+		postUserID := post.UserId
+		msgPostID := post.Id
+		if msgPostID == "" {
+			msgPostID = postID
+		}
+		createAt := post.CreateAt
+		if createAt == 0 {
+			createAt = now
+		}
+		if err := e.db.AddMessage(store.Message{
+			PostID:     msgPostID,
+			UnitKey:    unitKey,
+			SenderID:   postUserID,
+			SenderName: senderDisplayName(sender, postUserID),
+			Text:       post.Message,
+			CreateAt:   createAt,
+			IsMe:       postUserID == e.meUserID,
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	return saved, nil
+}
+
+// RunMaintenanceTick wakes due snoozes, marks overdue waiting items, and auto-archives old FYI items.
+func (e *ActionEngine) RunMaintenanceTick(now int64) (int, error) {
+	settings := e.settingsStore.Load()
+	changed := 0
+
+	dueSnoozes, err := e.db.ListDueSnoozes(now)
+	if err != nil {
+		return changed, err
+	}
+	for _, item := range dueSnoozes {
+		target := item.PrevState
+		if target == "" || target == "snoozed" || !store.IsValidState(target) {
+			target = "reply"
+		}
+		patch := map[string]any{
+			"state":        target,
+			"snooze_until": nil,
+			"updated_at":   now,
+		}
+		if target == "reply" {
+			patch["needs_reply"] = true
+		}
+		if _, err := e.db.UpdateItem(item.UnitKey, patch); err != nil {
+			return changed, err
+		}
+		changed++
+	}
+
+	waitingCutoff := now - int64(settings.WaitingTimeoutHours)*msPerHour
+	n, err := e.db.MarkOverdueWaiting(waitingCutoff)
+	if err != nil {
+		return changed, err
+	}
+	changed += n
+
+	fyiCutoff := now - int64(settings.FYIAutoArchiveDays)*msPerDay
+	n, err = e.db.AutoArchiveOldFYI(fyiCutoff)
+	if err != nil {
+		return changed, err
+	}
+	changed += n
+
+	return changed, nil
+}

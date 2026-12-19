@@ -1,0 +1,720 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gin-gonic/gin"
+
+	"mattermost-helper/internal/config"
+	"mattermost-helper/internal/store"
+)
+
+const (
+	CSPHeader = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+	defaultSSEKeepalive = 25 * time.Second
+	maxRequestBodyBytes = 1 << 20 // 1 MiB
+)
+
+// SyncController abstracts internal/sync.Manager for HTTP handlers and tests.
+type SyncController interface {
+	SyncNow(ctx context.Context) (any, error)
+	Reload(conn config.ResolvedConnection)
+	Status() any
+}
+
+// Broadcaster fans out SSE JSON events to connected clients without blocking publishers.
+type Broadcaster struct {
+	mu          sync.Mutex
+	subscribers map[chan []byte]struct{}
+	closed      bool
+}
+
+// NewBroadcaster creates an active SSE event broadcaster.
+func NewBroadcaster() *Broadcaster {
+	return &Broadcaster{
+		subscribers: make(map[chan []byte]struct{}),
+	}
+}
+
+// Subscribe registers a new SSE listener and returns its channel and an idempotent unsubscribe func.
+func (b *Broadcaster) Subscribe() (<-chan []byte, func()) {
+	ch := make(chan []byte, 64)
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
+	b.subscribers[ch] = struct{}{}
+	b.mu.Unlock()
+
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			b.mu.Lock()
+			if _, ok := b.subscribers[ch]; ok {
+				delete(b.subscribers, ch)
+				close(ch)
+			}
+			b.mu.Unlock()
+		})
+	}
+	return ch, unsub
+}
+
+// Publish marshals event to JSON and delivers it non-blockingly to all active subscribers.
+func (b *Broadcaster) Publish(event map[string]any) {
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	for ch := range b.subscribers {
+		select {
+		case ch <- payload:
+		default:
+			// Drop oldest buffered event for slow client and retry once.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- payload:
+			default:
+			}
+		}
+	}
+}
+
+// Close closes all active subscriber channels so streaming SSE handlers terminate cleanly.
+func (b *Broadcaster) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.closed = true
+	for ch := range b.subscribers {
+		delete(b.subscribers, ch)
+		close(ch)
+	}
+}
+
+// ValidateExternalURL enforces an allowlist of safe schemes (https, http, mattermost),
+// a non-empty host, and rejects control characters, whitespace, and shell metacharacters.
+func ValidateExternalURL(raw string) (string, error) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "", errors.New("url is required")
+	}
+	for _, r := range cleaned {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("url contains control characters")
+		}
+	}
+	if strings.ContainsAny(cleaned, " \t\r\n&|<>^\"'`;$()!%\\") {
+		return "", errors.New("url contains disallowed characters")
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("invalid url: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https", "http", "mattermost":
+	default:
+		return "", fmt.Errorf("disallowed url scheme: %q", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", errors.New("url host is required")
+	}
+	if u.User != nil {
+		return "", errors.New("url userinfo is not allowed")
+	}
+	u.Scheme = scheme
+	return u.String(), nil
+}
+
+// OpenExternalURL validates rawURL and launches it using the OS default handler.
+func OpenExternalURL(rawURL string) error {
+	clean, err := ValidateExternalURL(rawURL)
+	if err != nil {
+		return err
+	}
+	cmd := buildOpenURLCmd(clean)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}
+
+// RouterConfig configures the Gin HTTP/SSE server.
+type RouterConfig struct {
+	Env          config.EnvConfig
+	DB           *store.DB
+	Settings     *config.SettingsStore
+	Connections  *config.ConnectionStore
+	Sync         SyncController
+	Broadcaster  *Broadcaster
+	DesktopMode  bool
+	SSEKeepalive time.Duration
+	OpenURL      func(string) error
+}
+
+type itemPatchPayload struct {
+	State       *string  `json:"state"`
+	Title       *string  `json:"title"`
+	Note        *string  `json:"note"`
+	Priority    *string  `json:"priority"`
+	Tag         *string  `json:"tag"`
+	SnoozeHours *float64 `json:"snooze_hours"`
+	NeedsReply  *bool    `json:"needs_reply"`
+}
+
+type connectionPatchPayload struct {
+	MMURL      string `json:"mm_url"`
+	MMToken    string `json:"mm_token"`
+	ClearToken bool   `json:"clear_token"`
+	VerifySSL  *bool  `json:"verify_ssl"`
+}
+
+type openURLPayload struct {
+	URL string `json:"url"`
+}
+
+func securityHeadersMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		h := c.Writer.Header()
+		h.Set("Content-Security-Policy", CSPHeader)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("X-Frame-Options", "DENY")
+		c.Next()
+	}
+}
+
+func truncateRunes(s string, maxLen int) string {
+	if maxLen <= 0 || utf8.RuneCountInString(s) <= maxLen {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:maxLen])
+}
+
+func contentTypeForPath(name string, data []byte) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".html":
+		return "text/html; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".js":
+		return "text/javascript; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".png":
+		return "image/png"
+	case ".ico":
+		return "image/x-icon"
+	default:
+		return http.DetectContentType(data)
+	}
+}
+
+func decodeJSONBody(r io.Reader, dst any) error {
+	limited := io.LimitReader(r, maxRequestBodyBytes)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		return err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return errors.New("request body is empty")
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+// NewRouter constructs the Gin engine serving the embedded UI, REST API, and SSE stream.
+func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
+	if cfg.DB == nil {
+		return nil, nil, errors.New("router requires non-nil DB")
+	}
+	if cfg.Settings == nil {
+		cfg.Settings = config.NewSettingsStore(cfg.Env.DataDir)
+	}
+	if cfg.Connections == nil {
+		cfg.Connections = config.NewConnectionStore(cfg.Env.DataDir)
+	}
+	broadcaster := cfg.Broadcaster
+	if broadcaster == nil {
+		broadcaster = NewBroadcaster()
+	}
+	keepalive := cfg.SSEKeepalive
+	if keepalive <= 0 {
+		keepalive = defaultSSEKeepalive
+	}
+	openURLFn := cfg.OpenURL
+	if openURLFn == nil {
+		openURLFn = OpenExternalURL
+	}
+
+	staticSub, err := fs.Sub(StaticFS, "static")
+	if err != nil {
+		return nil, nil, fmt.Errorf("load embedded static fs: %w", err)
+	}
+	indexHTML, err := fs.ReadFile(staticSub, "index.html")
+	if err != nil {
+		return nil, nil, fmt.Errorf("read embedded index.html: %w", err)
+	}
+
+	syncStatus := func() any {
+		if cfg.Sync == nil {
+			return map[string]any{"state": "unconfigured"}
+		}
+		return cfg.Sync.Status()
+	}
+
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Recovery(), securityHeadersMiddleware())
+
+	// Embedded Web UI
+	serveIndex := func(c *gin.Context) {
+		c.Header("Cache-Control", "no-cache")
+		if c.Request.Method == http.MethodHead {
+			c.Header("Content-Type", "text/html; charset=utf-8")
+			c.Status(http.StatusOK)
+			return
+		}
+		c.Data(http.StatusOK, "text/html; charset=utf-8", indexHTML)
+	}
+	r.GET("/", serveIndex)
+	r.HEAD("/", serveIndex)
+
+	serveStatic := func(c *gin.Context) {
+		rawPath := strings.TrimPrefix(c.Param("filepath"), "/")
+		clean := path.Clean("/" + rawPath)
+		clean = strings.TrimPrefix(clean, "/")
+		if clean == "" || clean == "." || strings.Contains(clean, "..") {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		data, readErr := fs.ReadFile(staticSub, clean)
+		if readErr != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", "no-cache")
+		ct := contentTypeForPath(clean, data)
+		if c.Request.Method == http.MethodHead {
+			c.Header("Content-Type", ct)
+			c.Status(http.StatusOK)
+			return
+		}
+		c.Data(http.StatusOK, ct, data)
+	}
+	r.GET("/static/*filepath", serveStatic)
+	r.HEAD("/static/*filepath", serveStatic)
+
+	// Health
+	r.GET("/api/health", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{
+			"ok":      true,
+			"desktop": cfg.DesktopMode,
+			"sync":    syncStatus(),
+		})
+	})
+
+	// Items collection & bulk clear
+	r.GET("/api/items", func(c *gin.Context) {
+		cleanState := strings.TrimSpace(c.Query("state"))
+		if cleanState != "" && !store.IsValidState(cleanState) {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": fmt.Sprintf("Invalid state: %s", cleanState)})
+			return
+		}
+		cleanQuery := strings.TrimSpace(c.Query("q"))
+
+		items, listErr := cfg.DB.ListItems(cleanState, cleanQuery)
+		if listErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": listErr.Error()})
+			return
+		}
+		counts, countErr := cfg.DB.CountsByState()
+		if countErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": countErr.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"items":  items,
+			"counts": counts,
+			"sync":   syncStatus(),
+		})
+	})
+
+	r.POST("/api/items/bulk-clear-fyi", func(c *gin.Context) {
+		cleared, clearErr := cfg.DB.BulkClearFYI()
+		if clearErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": clearErr.Error()})
+			return
+		}
+		if cleared > 0 {
+			broadcaster.Publish(map[string]any{
+				"type":   "refresh",
+				"reason": "bulk_clear_fyi",
+			})
+		}
+		counts, countErr := cfg.DB.CountsByState()
+		if countErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": countErr.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"cleared": cleared,
+			"counts":  counts,
+		})
+	})
+
+	// Single item detail & patch (uses :unit_key so POST /api/items/bulk-clear-fyi coexists cleanly)
+	r.GET("/api/items/:unit_key", func(c *gin.Context) {
+		unitKey := unescapeParam(c.Param("unit_key"))
+		item, getErr := cfg.DB.GetItem(unitKey)
+		if getErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": getErr.Error()})
+			return
+		}
+		if item == nil {
+			c.JSON(http.StatusNotFound, gin.H{"detail": "Item not found"})
+			return
+		}
+		msgs, msgErr := cfg.DB.ListMessages(unitKey, 0)
+		if msgErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": msgErr.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"item":     item,
+			"messages": msgs,
+		})
+	})
+
+	r.PATCH("/api/items/:unit_key", func(c *gin.Context) {
+		unitKey := unescapeParam(c.Param("unit_key"))
+		existing, getErr := cfg.DB.GetItem(unitKey)
+		if getErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": getErr.Error()})
+			return
+		}
+		if existing == nil {
+			c.JSON(http.StatusNotFound, gin.H{"detail": "Item not found"})
+			return
+		}
+
+		var payload itemPatchPayload
+		if decErr := decodeJSONBody(c.Request.Body, &payload); decErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+			return
+		}
+
+		nowMs := time.Now().UnixMilli()
+		updates := make(map[string]any)
+
+		if payload.SnoozeHours != nil {
+			hrs := *payload.SnoozeHours
+			if math.IsNaN(hrs) || math.IsInf(hrs, 0) || hrs <= 0 || hrs > 8760 {
+				c.JSON(http.StatusBadRequest, gin.H{"detail": "snooze_hours must be between 0 and 8760"})
+				return
+			}
+			prev := existing.State
+			if existing.State == "snoozed" {
+				prev = existing.PrevState
+				if prev == "" {
+					prev = "reply"
+				}
+			}
+			updates["prev_state"] = prev
+			updates["state"] = "snoozed"
+			updates["snooze_until"] = nowMs + int64(hrs*3_600_000)
+			updates["waiting_since"] = nil
+			updates["waiting_overdue"] = false
+		} else if payload.State != nil {
+			nextState := *payload.State
+			if !store.IsValidState(nextState) {
+				c.JSON(http.StatusBadRequest, gin.H{"detail": fmt.Sprintf("Invalid state: %s", nextState)})
+				return
+			}
+			updates["state"] = nextState
+			if nextState == "snoozed" {
+				defaultHours := cfg.Settings.Load().DefaultSnoozeHours
+				if defaultHours < 1 {
+					defaultHours = 1
+				}
+				prev := existing.State
+				if existing.State == "snoozed" {
+					prev = existing.PrevState
+					if prev == "" {
+						prev = "reply"
+					}
+				}
+				updates["prev_state"] = prev
+				updates["snooze_until"] = nowMs + int64(defaultHours)*3_600_000
+				updates["waiting_since"] = nil
+				updates["waiting_overdue"] = false
+			} else {
+				updates["snooze_until"] = nil
+				updates["waiting_overdue"] = false
+				if nextState == "waiting" {
+					updates["waiting_since"] = nowMs
+					updates["needs_reply"] = false
+				} else {
+					updates["waiting_since"] = nil
+					switch nextState {
+					case "done":
+						updates["needs_reply"] = false
+						updates["unread_count"] = 0
+					case "reply":
+						updates["needs_reply"] = true
+					case "fyi":
+						updates["needs_reply"] = false
+					}
+				}
+			}
+		}
+
+		if payload.NeedsReply != nil {
+			updates["needs_reply"] = *payload.NeedsReply
+		}
+		if payload.Title != nil {
+			updates["title"] = truncateRunes(strings.TrimSpace(*payload.Title), 300)
+		}
+		if payload.Note != nil {
+			updates["note"] = truncateRunes(*payload.Note, 10000)
+		}
+		if payload.Priority != nil {
+			if !store.IsValidPriority(*payload.Priority) {
+				c.JSON(http.StatusBadRequest, gin.H{"detail": fmt.Sprintf("Invalid priority: %s", *payload.Priority)})
+				return
+			}
+			updates["priority"] = *payload.Priority
+		}
+		if payload.Tag != nil {
+			updates["tag"] = truncateRunes(strings.TrimSpace(*payload.Tag), 64)
+		}
+
+		updated := existing
+		if len(updates) > 0 {
+			var updErr error
+			updated, updErr = cfg.DB.UpdateItem(unitKey, updates)
+			if updErr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"detail": updErr.Error()})
+				return
+			}
+		}
+
+		broadcaster.Publish(map[string]any{
+			"type":     "refresh",
+			"reason":   "item_updated",
+			"unit_key": unitKey,
+		})
+		counts, countErr := cfg.DB.CountsByState()
+		if countErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": countErr.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"item":   updated,
+			"counts": counts,
+		})
+	})
+
+	// Manual sync trigger
+	r.POST("/api/sync", func(c *gin.Context) {
+		var (
+			result  any
+			syncErr error
+		)
+		if cfg.Sync != nil {
+			result, syncErr = cfg.Sync.SyncNow(c.Request.Context())
+			if syncErr != nil {
+				c.JSON(http.StatusBadGateway, gin.H{"detail": syncErr.Error()})
+				return
+			}
+		}
+		status := syncStatus()
+		broadcaster.Publish(map[string]any{
+			"type":   "refresh",
+			"reason": "manual_sync",
+			"sync":   status,
+		})
+		c.JSON(http.StatusOK, gin.H{
+			"ok":     true,
+			"result": result,
+			"sync":   status,
+		})
+	})
+
+	// User Settings
+	r.GET("/api/settings", func(c *gin.Context) {
+		c.JSON(http.StatusOK, cfg.Settings.Load())
+	})
+
+	r.PUT("/api/settings", func(c *gin.Context) {
+		var parsed config.UserSettings
+		if decErr := decodeJSONBody(c.Request.Body, &parsed); decErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+			return
+		}
+		saved, saveErr := cfg.Settings.Save(parsed)
+		if saveErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": saveErr.Error()})
+			return
+		}
+		broadcaster.Publish(map[string]any{
+			"type":   "refresh",
+			"reason": "settings_updated",
+		})
+		c.JSON(http.StatusOK, saved)
+	})
+
+	// Mattermost Connection (NEVER leaks raw PAT!)
+	r.GET("/api/connection", func(c *gin.Context) {
+		c.JSON(http.StatusOK, cfg.Connections.PublicView(cfg.Env))
+	})
+
+	r.PUT("/api/connection", func(c *gin.Context) {
+		var payload connectionPatchPayload
+		if decErr := decodeJSONBody(c.Request.Body, &payload); decErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+			return
+		}
+
+		currentResolved := cfg.Connections.Resolve(cfg.Env)
+		verifySSL := currentResolved.VerifySSL
+		if payload.VerifySSL != nil {
+			verifySSL = *payload.VerifySSL
+		}
+
+		// Preserve active env token if connection.json doesn't exist yet and user didn't replace or clear it.
+		effectiveToken := strings.TrimSpace(payload.MMToken)
+		if !payload.ClearToken && effectiveToken == "" {
+			if _, exists, loadErr := cfg.Connections.Load(); loadErr == nil && !exists {
+				effectiveToken = strings.TrimSpace(cfg.Env.MMToken)
+			}
+		}
+
+		if _, saveErr := cfg.Connections.Save(payload.MMURL, effectiveToken, payload.ClearToken, verifySSL); saveErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": saveErr.Error()})
+			return
+		}
+
+		resolved := cfg.Connections.Resolve(cfg.Env)
+		if !cfg.Env.DemoMode && cfg.Sync != nil {
+			cfg.Sync.Reload(resolved)
+		}
+
+		status := syncStatus()
+		broadcaster.Publish(map[string]any{
+			"type":   "refresh",
+			"reason": "connection_updated",
+			"sync":   status,
+		})
+		c.JSON(http.StatusOK, gin.H{
+			"connection": cfg.Connections.PublicView(cfg.Env),
+			"sync":       status,
+		})
+	})
+
+	// External URL launcher for desktop mode
+	r.POST("/api/open-url", func(c *gin.Context) {
+		var payload openURLPayload
+		if decErr := decodeJSONBody(c.Request.Body, &payload); decErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+			return
+		}
+		clean, valErr := ValidateExternalURL(payload.URL)
+		if valErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": valErr.Error()})
+			return
+		}
+		if openErr := openURLFn(clean); openErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": openErr.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	// SSE live events stream
+	r.GET("/api/events", func(c *gin.Context) {
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("Connection", "keep-alive")
+		c.Header("X-Accel-Buffering", "no")
+		c.Status(http.StatusOK)
+
+		ch, unsub := broadcaster.Subscribe()
+		defer unsub()
+
+		initial, _ := json.Marshal(map[string]any{
+			"type": "connected",
+			"sync": syncStatus(),
+		})
+		if _, wErr := fmt.Fprintf(c.Writer, "data: %s\n\n", initial); wErr != nil {
+			return
+		}
+		c.Writer.Flush()
+
+		ticker := time.NewTicker(keepalive)
+		defer ticker.Stop()
+
+		ctx := c.Request.Context()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg, ok := <-ch:
+				if !ok {
+					return
+				}
+				if _, wErr := fmt.Fprintf(c.Writer, "data: %s\n\n", msg); wErr != nil {
+					return
+				}
+				c.Writer.Flush()
+			case <-ticker.C:
+				if _, wErr := io.WriteString(c.Writer, ": keepalive\n\n"); wErr != nil {
+					return
+				}
+				c.Writer.Flush()
+			}
+		}
+	})
+
+	return r, broadcaster, nil
+}
+
+func unescapeParam(raw string) string {
+	if unescaped, err := url.PathUnescape(raw); err == nil {
+		return unescaped
+	}
+	return raw
+}

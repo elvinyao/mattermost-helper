@@ -1,0 +1,1734 @@
+package sync
+
+import (
+	"container/list"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mattermost/mattermost/server/public/model"
+
+	"mattermost-helper/internal/config"
+	"mattermost-helper/internal/engine"
+	"mattermost-helper/internal/mm"
+	"mattermost-helper/internal/store"
+)
+
+const (
+	recentPostCacheLimit        = 256
+	defaultMaintenanceInterval  = 30 * time.Second
+	defaultInitialLookbackHours = 72
+	maxWSBackoff                = 30 * time.Second
+	initialWSBackoff            = 1 * time.Second
+	backfillConcurrency         = 3
+	msPerHour                   = 3_600_000
+)
+
+// MeInfo summarizes the currently authenticated Mattermost user for UI status.
+type MeInfo struct {
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+}
+
+// Status represents the sync manager's public runtime state serialized to /api/health, /api/items, and SSE.
+type Status struct {
+	State      string  `json:"state"`
+	LastSyncAt *int64  `json:"last_sync_at"`
+	Error      *string `json:"error"`
+	Me         *MeInfo `json:"me"`
+}
+
+// SyncResult is returned by SyncNow and POST /api/sync.
+type SyncResult struct {
+	OK             bool   `json:"ok"`
+	Mode           string `json:"mode,omitempty"`
+	SyncedChannels int    `json:"synced_channels"`
+	UpdatedItems   int    `json:"updated_items"`
+	Error          string `json:"error,omitempty"`
+}
+
+// ClientFactory builds a Mattermost API client for a resolved connection.
+type ClientFactory func(conn config.ResolvedConnection) (mm.API, error)
+
+// SleepFunc sleeps for d or returns early if ctx is cancelled.
+type SleepFunc func(ctx context.Context, d time.Duration) error
+
+func defaultSleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func defaultClientFactory(conn config.ResolvedConnection) (mm.API, error) {
+	return mm.NewClient(conn.MMURL, conn.MMToken, conn.VerifySSL)
+}
+
+func nowMs() int64 {
+	return time.Now().UnixMilli()
+}
+
+func formatUserDisplay(u *model.User) string {
+	if u == nil {
+		return ""
+	}
+	full := strings.TrimSpace(strings.TrimSpace(u.FirstName) + " " + strings.TrimSpace(u.LastName))
+	if full != "" {
+		return full
+	}
+	if nick := strings.TrimSpace(u.Nickname); nick != "" {
+		return nick
+	}
+	if uname := strings.TrimSpace(u.Username); uname != "" {
+		return uname
+	}
+	return u.Id
+}
+
+// postLRU keeps up to recentPostCacheLimit recently observed posts for reaction capture without extra REST calls.
+type postLRU struct {
+	limit int
+	order *list.List
+	items map[string]*list.Element
+}
+
+type postLRUEntry struct {
+	id   string
+	post *model.Post
+}
+
+func newPostLRU(limit int) *postLRU {
+	return &postLRU{
+		limit: limit,
+		order: list.New(),
+		items: make(map[string]*list.Element, limit),
+	}
+}
+
+func (l *postLRU) Put(p *model.Post) {
+	if p == nil || p.Id == "" {
+		return
+	}
+	if elem, ok := l.items[p.Id]; ok {
+		elem.Value.(*postLRUEntry).post = p
+		l.order.MoveToBack(elem)
+		return
+	}
+	elem := l.order.PushBack(&postLRUEntry{id: p.Id, post: p})
+	l.items[p.Id] = elem
+	for l.order.Len() > l.limit {
+		front := l.order.Front()
+		if front == nil {
+			break
+		}
+		l.order.Remove(front)
+		delete(l.items, front.Value.(*postLRUEntry).id)
+	}
+}
+
+func (l *postLRU) Get(postID string) *model.Post {
+	if elem, ok := l.items[postID]; ok {
+		return elem.Value.(*postLRUEntry).post
+	}
+	return nil
+}
+
+func (l *postLRU) Clear() {
+	l.order.Init()
+	clear(l.items)
+}
+
+// Option customizes a Manager.
+type Option func(*Manager)
+
+// WithClientFactory sets a custom Mattermost API client constructor (used on Start and Reload).
+func WithClientFactory(fn ClientFactory) Option {
+	return func(m *Manager) {
+		if fn != nil {
+			m.clientFactory = fn
+		}
+	}
+}
+
+// WithClient injects a fixed mm.API implementation (convenient for unit tests).
+func WithClient(api mm.API) Option {
+	return func(m *Manager) {
+		if api != nil {
+			m.injectedClient = api
+			m.clientFactory = func(_ config.ResolvedConnection) (mm.API, error) {
+				return api, nil
+			}
+		}
+	}
+}
+
+// WithMaintenanceInterval sets the periodic maintenance ticker interval.
+func WithMaintenanceInterval(d time.Duration) Option {
+	return func(m *Manager) {
+		if d > 0 {
+			m.maintenanceInterval = d
+		}
+	}
+}
+
+// WithInitialLookbackHours configures how far back initial channel backfill fetches posts.
+func WithInitialLookbackHours(hours int) Option {
+	return func(m *Manager) {
+		if hours > 0 {
+			m.initialLookbackHours = hours
+		}
+	}
+}
+
+// WithSleepFunc overrides sleeping for backoff and maintenance loops (for deterministic tests).
+func WithSleepFunc(fn SleepFunc) Option {
+	return func(m *Manager) {
+		if fn != nil {
+			m.sleep = fn
+		}
+	}
+}
+
+// Manager coordinates Mattermost Reliable WebSocket streaming, REST watermark catch-up,
+// hot connection reloads, demo mode, and periodic maintenance ticks.
+type Manager struct {
+	demoMode             bool
+	db                   *store.DB
+	settingsStore        *config.SettingsStore
+	onChange             func(map[string]any)
+	clientFactory        ClientFactory
+	injectedClient       mm.API
+	maintenanceInterval  time.Duration
+	initialLookbackHours int
+	sleep                SleepFunc
+
+	lifeMu       sync.Mutex
+	running      bool
+	rootCtx      context.Context
+	rootCancel   context.CancelFunc
+	workerCancel context.CancelFunc
+	workerWG     sync.WaitGroup
+	maintCancel  context.CancelFunc
+	maintWG      sync.WaitGroup
+
+	syncMu sync.Mutex
+
+	stateMu          sync.RWMutex
+	generation       uint64
+	conn             config.ResolvedConnection
+	client           mm.API
+	ownsClient       bool
+	engine           *engine.ActionEngine
+	state            string
+	lastSyncAt       *int64
+	errMsg           *string
+	me               *MeInfo
+	teamNames        map[string]string
+	wsConnID         string
+	wsExpectedSeq    int64
+	hasExpectedSeq   bool
+	needsInitialSync bool
+	botUserIDs       map[string]bool
+	recentPosts      *postLRU
+}
+
+// NewManager creates a new sync Manager.
+func NewManager(
+	demoMode bool,
+	conn config.ResolvedConnection,
+	db *store.DB,
+	settingsStore *config.SettingsStore,
+	onChange func(map[string]any),
+	opts ...Option,
+) *Manager {
+	m := &Manager{
+		demoMode:             demoMode,
+		db:                   db,
+		settingsStore:        settingsStore,
+		onChange:             onChange,
+		clientFactory:        defaultClientFactory,
+		maintenanceInterval:  defaultMaintenanceInterval,
+		initialLookbackHours: defaultInitialLookbackHours,
+		sleep:                defaultSleep,
+		conn:                 conn,
+		state:                "idle",
+		teamNames:            make(map[string]string),
+		botUserIDs:           make(map[string]bool),
+		recentPosts:          newPostLRU(recentPostCacheLimit),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	if m.injectedClient != nil {
+		m.client = m.injectedClient
+		m.ownsClient = false
+	}
+	return m
+}
+
+// Status returns a thread-safe snapshot of the current sync status.
+func (m *Manager) Status() Status {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+
+	var lastSyncCopy *int64
+	if m.lastSyncAt != nil {
+		v := *m.lastSyncAt
+		lastSyncCopy = &v
+	}
+	var errCopy *string
+	if m.errMsg != nil {
+		v := *m.errMsg
+		errCopy = &v
+	}
+	var meCopy *MeInfo
+	if m.me != nil {
+		cp := *m.me
+		meCopy = &cp
+	}
+	return Status{
+		State:      m.state,
+		LastSyncAt: lastSyncCopy,
+		Error:      errCopy,
+		Me:         meCopy,
+	}
+}
+
+// Engine returns the active ActionEngine (may be nil before bootstrap).
+func (m *Manager) Engine() *engine.ActionEngine {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return m.engine
+}
+
+func (m *Manager) emitChange(event map[string]any) {
+	if m.onChange == nil {
+		return
+	}
+	m.onChange(event)
+}
+
+func (m *Manager) setStatus(state string, errMsg *string) {
+	m.stateMu.Lock()
+	m.state = state
+	if errMsg == nil {
+		m.errMsg = nil
+	} else {
+		v := *errMsg
+		m.errMsg = &v
+	}
+	m.stateMu.Unlock()
+}
+
+func (m *Manager) setStatusForGen(gen uint64, state string, errMsg *string) bool {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	if m.generation != gen {
+		return false
+	}
+	m.state = state
+	if errMsg == nil {
+		m.errMsg = nil
+	} else {
+		v := *errMsg
+		m.errMsg = &v
+	}
+	return true
+}
+
+func strPtr(s string) *string {
+	return &s
+}
+
+// Start begins sync and maintenance background goroutines.
+func (m *Manager) Start(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	m.lifeMu.Lock()
+	if m.running {
+		m.lifeMu.Unlock()
+		return
+	}
+	m.running = true
+	m.rootCtx, m.rootCancel = context.WithCancel(ctx)
+
+	maintCtx, maintCancel := context.WithCancel(m.rootCtx)
+	m.maintCancel = maintCancel
+	m.maintWG.Add(1)
+	go func() {
+		defer m.maintWG.Done()
+		m.maintenanceLoop(maintCtx)
+	}()
+
+	if m.demoMode {
+		if err := m.db.SeedDemoData(); err != nil {
+			log.Printf("sync: seed demo data failed: %v", err)
+		}
+		m.stateMu.Lock()
+		mmURL := m.conn.MMURL
+		if mmURL == "" {
+			mmURL = "https://demo.mattermost.local"
+		}
+		m.engine = engine.New(m.db, m.settingsStore, mmURL, "u-me", "me", "")
+		m.me = &MeInfo{ID: "u-me", Username: "me", DisplayName: "Demo User"}
+		m.state = "demo"
+		m.errMsg = nil
+		ts := nowMs()
+		m.lastSyncAt = &ts
+		m.stateMu.Unlock()
+
+		m.lifeMu.Unlock()
+		m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+		return
+	}
+
+	m.stateMu.RLock()
+	conn := m.conn
+	m.stateMu.RUnlock()
+
+	shouldEmit := m.startWorkerLocked(conn)
+	m.lifeMu.Unlock()
+	if shouldEmit {
+		m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+	}
+}
+
+// Stop cleanly terminates all background sync and maintenance goroutines and closes the client.
+func (m *Manager) Stop() {
+	m.lifeMu.Lock()
+	if !m.running {
+		m.lifeMu.Unlock()
+		return
+	}
+	m.running = false
+	workerCancel := m.workerCancel
+	m.workerCancel = nil
+	maintCancel := m.maintCancel
+	m.maintCancel = nil
+	rootCancel := m.rootCancel
+	m.rootCancel = nil
+	m.lifeMu.Unlock()
+
+	if workerCancel != nil {
+		workerCancel()
+	}
+	if maintCancel != nil {
+		maintCancel()
+	}
+	if rootCancel != nil {
+		rootCancel()
+	}
+
+	m.workerWG.Wait()
+	m.maintWG.Wait()
+
+	m.closeOwnedClient()
+}
+
+// Reload hot-reloads the Mattermost connection without restarting the process.
+// In demo mode, Reload keeps the manager in "demo" state with zero network calls.
+func (m *Manager) Reload(conn config.ResolvedConnection) {
+	m.lifeMu.Lock()
+
+	if m.demoMode {
+		m.lifeMu.Unlock()
+		return
+	}
+
+	// Cancel and wait for any previous live sync worker before swapping connection state.
+	prevCancel := m.workerCancel
+	m.workerCancel = nil
+	if prevCancel != nil {
+		prevCancel()
+	}
+	m.lifeMu.Unlock()
+
+	m.workerWG.Wait()
+	m.closeOwnedClient()
+
+	m.lifeMu.Lock()
+	m.stateMu.Lock()
+	m.conn = conn
+	m.stateMu.Unlock()
+
+	if !m.running {
+		if !conn.IsConfigured() {
+			m.setStatus("unconfigured", nil)
+		}
+		m.lifeMu.Unlock()
+		return
+	}
+
+	shouldEmit := m.startWorkerLocked(conn)
+	m.lifeMu.Unlock()
+	if shouldEmit {
+		m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+	}
+}
+
+func (m *Manager) closeOwnedClient() {
+	m.stateMu.Lock()
+	client := m.client
+	owns := m.ownsClient
+	if owns {
+		m.client = nil
+		m.ownsClient = false
+	}
+	m.stateMu.Unlock()
+
+	if owns && client != nil {
+		_ = client.Close()
+	}
+}
+
+// startWorkerLocked starts a new live worker (or enters unconfigured/error state).
+// Caller must hold lifeMu. Returns true if caller should emit a status change event after releasing lifeMu.
+func (m *Manager) startWorkerLocked(conn config.ResolvedConnection) bool {
+	m.stateMu.Lock()
+	m.generation++
+	gen := m.generation
+	m.conn = conn
+	m.engine = nil
+	m.me = nil
+	m.teamNames = make(map[string]string)
+	m.wsConnID = ""
+	m.wsExpectedSeq = 0
+	m.hasExpectedSeq = false
+	m.needsInitialSync = false
+	m.botUserIDs = make(map[string]bool)
+	m.recentPosts.Clear()
+	if m.ownsClient && m.client != nil {
+		old := m.client
+		m.client = nil
+		m.ownsClient = false
+		_ = old.Close()
+	}
+
+	if !conn.IsConfigured() {
+		m.state = "unconfigured"
+		m.errMsg = nil
+		m.stateMu.Unlock()
+		return true
+	}
+
+	var (
+		client mm.API
+		owns   bool
+		err    error
+	)
+	if m.injectedClient != nil {
+		client = m.injectedClient
+		owns = false
+	} else {
+		client, err = m.clientFactory(conn)
+		owns = true
+	}
+	if err != nil {
+		m.state = "error"
+		msg := err.Error()
+		m.errMsg = &msg
+		m.stateMu.Unlock()
+		return true
+	}
+
+	m.client = client
+	m.ownsClient = owns
+	m.state = "connecting"
+	m.errMsg = nil
+	m.stateMu.Unlock()
+
+	workerCtx, workerCancel := context.WithCancel(m.rootCtx)
+	m.workerCancel = workerCancel
+	m.workerWG.Add(1)
+	go func() {
+		defer m.workerWG.Done()
+		m.runLiveLoop(workerCtx, client, gen)
+	}()
+	return true
+}
+
+func (m *Manager) ensureClientLocked() (mm.API, error) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	if m.client != nil {
+		return m.client, nil
+	}
+	if !m.conn.IsConfigured() {
+		return nil, errors.New("Mattermost connection is not configured")
+	}
+	client, err := m.clientFactory(m.conn)
+	if err != nil {
+		return nil, err
+	}
+	m.client = client
+	m.ownsClient = m.injectedClient == nil
+	return client, nil
+}
+
+func (m *Manager) runMaintenanceOnce() int {
+	m.stateMu.RLock()
+	eng := m.engine
+	mmURL := m.conn.MMURL
+	var meID, meUser string
+	if m.me != nil {
+		meID = m.me.ID
+		meUser = m.me.Username
+	}
+	m.stateMu.RUnlock()
+
+	if eng == nil {
+		if mmURL == "" {
+			mmURL = "https://mattermost.local"
+		}
+		eng = engine.New(m.db, m.settingsStore, mmURL, meID, meUser, "")
+	}
+
+	changed, err := eng.RunMaintenanceTick(nowMs())
+	if err != nil {
+		log.Printf("sync: maintenance tick failed: %v", err)
+		return 0
+	}
+	if changed > 0 {
+		m.emitChange(map[string]any{
+			"type":    "refresh",
+			"reason":  "maintenance",
+			"changed": changed,
+			"sync":    m.Status(),
+		})
+	}
+	return changed
+}
+
+func (m *Manager) maintenanceLoop(ctx context.Context) {
+	for {
+		if err := m.sleep(ctx, m.maintenanceInterval); err != nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		m.runMaintenanceOnce()
+	}
+}
+
+func (m *Manager) ensureBootstrapped(ctx context.Context, client mm.API) (*engine.ActionEngine, error) {
+	m.stateMu.RLock()
+	if m.engine != nil && m.me != nil {
+		eng := m.engine
+		m.stateMu.RUnlock()
+		return eng, nil
+	}
+	mmURL := m.conn.MMURL
+	m.stateMu.RUnlock()
+
+	me, err := client.GetMe(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if me == nil {
+		return nil, &mm.MattermostError{Message: "empty user response from /users/me"}
+	}
+
+	meID := me.Id
+	meUsername := me.Username
+	meDisplay := formatUserDisplay(me)
+	firstName := ""
+	if me.NotifyProps != nil && strings.EqualFold(me.NotifyProps["first_name"], "true") {
+		firstName = me.FirstName
+	}
+
+	if meID != "" {
+		if err := m.db.UpsertUser(meID, meUsername, meDisplay); err != nil {
+			log.Printf("sync: upsert me user failed: %v", err)
+		}
+	}
+
+	eng := engine.New(m.db, m.settingsStore, mmURL, meID, meUsername, firstName)
+
+	m.stateMu.Lock()
+	m.me = &MeInfo{ID: meID, Username: meUsername, DisplayName: meDisplay}
+	m.engine = eng
+	m.stateMu.Unlock()
+
+	return eng, nil
+}
+
+func (m *Manager) getSender(ctx context.Context, client mm.API, userID, fallbackUsername string) (engine.Sender, error) {
+	if userID == "" {
+		fb := strings.TrimLeft(strings.TrimSpace(fallbackUsername), "@")
+		return engine.Sender{Username: fb, DisplayName: fb}, nil
+	}
+
+	cached, err := m.db.GetUser(userID)
+	if err == nil && cached != nil {
+		m.stateMu.RLock()
+		isBot := m.botUserIDs[userID]
+		m.stateMu.RUnlock()
+		return engine.SenderFromStoreUser(cached, isBot), nil
+	}
+
+	user, err := client.GetUser(ctx, userID)
+	if err != nil {
+		var authErr *mm.AuthError
+		if errors.As(err, &authErr) {
+			return engine.Sender{}, err
+		}
+		if ctx.Err() != nil {
+			return engine.Sender{}, ctx.Err()
+		}
+		uname := strings.TrimLeft(strings.TrimSpace(fallbackUsername), "@")
+		display := uname
+		if display == "" {
+			display = userID
+		}
+		return engine.Sender{ID: userID, Username: uname, DisplayName: display}, nil
+	}
+	if user == nil {
+		return engine.Sender{ID: userID, DisplayName: userID}, nil
+	}
+
+	username := user.Username
+	if username == "" {
+		username = strings.TrimLeft(strings.TrimSpace(fallbackUsername), "@")
+	}
+	display := formatUserDisplay(user)
+	if user.IsBot {
+		m.stateMu.Lock()
+		m.botUserIDs[userID] = true
+		m.stateMu.Unlock()
+	}
+	_ = m.db.UpsertUser(userID, username, display)
+
+	return engine.Sender{
+		ID:          userID,
+		Username:    username,
+		DisplayName: display,
+		FirstName:   user.FirstName,
+		LastName:    user.LastName,
+		Nickname:    user.Nickname,
+		IsBot:       user.IsBot,
+	}, nil
+}
+
+func (m *Manager) getChannel(ctx context.Context, client mm.API, channelID string, fallbackData map[string]any) (*store.Channel, error) {
+	if channelID != "" {
+		cached, err := m.db.GetChannel(channelID)
+		if err == nil && cached != nil && cached.Type != "" {
+			return cached, nil
+		}
+	}
+
+	ch, err := client.GetChannel(ctx, channelID)
+	if err != nil {
+		var authErr *mm.AuthError
+		if errors.As(err, &authErr) {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return &store.Channel{
+			ID:          channelID,
+			Type:        stringField(fallbackData, "channel_type"),
+			Name:        stringField(fallbackData, "channel_name"),
+			DisplayName: stringField(fallbackData, "channel_display_name"),
+			TeamName:    stringField(fallbackData, "team_name"),
+		}, nil
+	}
+	if ch == nil {
+		return &store.Channel{ID: channelID}, nil
+	}
+
+	teamName, err := m.lookupTeamName(ctx, client, ch.TeamId)
+	if err != nil {
+		return nil, err
+	}
+	stCh := store.Channel{
+		ID:          ch.Id,
+		TeamID:      ch.TeamId,
+		TeamName:    teamName,
+		Type:        string(ch.Type),
+		Name:        ch.Name,
+		DisplayName: ch.DisplayName,
+		LastPostAt:  ch.LastPostAt,
+	}
+	_ = m.db.UpsertChannel(stCh)
+	if refreshed, err := m.db.GetChannel(channelID); err == nil && refreshed != nil {
+		return refreshed, nil
+	}
+	return &stCh, nil
+}
+
+func (m *Manager) lookupTeamName(ctx context.Context, client mm.API, teamID string) (string, error) {
+	if teamID == "" {
+		return "", nil
+	}
+	m.stateMu.RLock()
+	name := m.teamNames[teamID]
+	m.stateMu.RUnlock()
+	if name != "" {
+		return name, nil
+	}
+
+	teams, err := client.GetTeams(ctx)
+	if err != nil {
+		var authErr *mm.AuthError
+		if errors.As(err, &authErr) {
+			return "", err
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", nil
+	}
+	m.stateMu.Lock()
+	for _, t := range teams {
+		if t != nil && t.Id != "" {
+			m.teamNames[t.Id] = t.Name
+		}
+	}
+	name = m.teamNames[teamID]
+	m.stateMu.Unlock()
+	return name, nil
+}
+
+func (m *Manager) seedTrackedThreads(ctx context.Context, client mm.API, teams []*model.Team) error {
+	val, ok, err := m.db.GetKV("threads_seeded")
+	if err == nil && ok && val == "1" {
+		return nil
+	}
+
+	m.stateMu.RLock()
+	var meID, meUsername string
+	if m.me != nil {
+		meID = m.me.ID
+		meUsername = m.me.Username
+	}
+	m.stateMu.RUnlock()
+
+	for _, team := range teams {
+		if team == nil || team.Id == "" {
+			continue
+		}
+
+		// 1. Seed exact timestamps from recent posts authored by me.
+		if meUsername != "" {
+			searchRes, err := client.SearchPosts(ctx, team.Id, "from:"+meUsername)
+			if err != nil {
+				var authErr *mm.AuthError
+				if errors.As(err, &authErr) {
+					return err
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+			} else {
+				for _, post := range mm.ExtractSortedPosts(searchRes) {
+					if post.UserId == meID {
+						rootID := post.RootId
+						if rootID == "" {
+							rootID = post.Id
+						}
+						if rootID != "" {
+							_ = m.db.TouchTrackedThread(rootID, post.ChannelId, post.CreateAt, 0)
+						}
+					}
+				}
+			}
+		}
+
+		// 2. Supplement with CRT user threads (returns nil, nil if CRT is disabled).
+		// Never use thread.LastViewedAt as my_last_post_at!
+		threads, err := client.GetUserThreads(ctx, team.Id, 0)
+		if err != nil {
+			var authErr *mm.AuthError
+			if errors.As(err, &authErr) {
+				return err
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			continue
+		}
+		for _, thread := range threads {
+			if thread == nil {
+				continue
+			}
+			rootID := thread.PostId
+			channelID := ""
+			var rootCreateAt int64
+			if thread.Post != nil {
+				if rootID == "" {
+					rootID = thread.Post.Id
+				}
+				channelID = thread.Post.ChannelId
+				rootCreateAt = thread.Post.CreateAt
+			}
+			if rootID == "" {
+				continue
+			}
+
+			existing, _ := m.db.GetTrackedThread(rootID)
+			if existing != nil && existing.MyLastPostAt > 0 {
+				// Preserve exact post timestamp seeded by SearchPosts.
+				_ = m.db.TouchTrackedThread(rootID, channelID, 0, 0)
+			} else {
+				_ = m.db.TouchTrackedThread(rootID, channelID, rootCreateAt, 0)
+			}
+		}
+	}
+
+	return m.db.SetKV("threads_seeded", "1")
+}
+
+func (m *Manager) fetchAllChannels(ctx context.Context, client mm.API, teams []*model.Team) ([]*model.Channel, error) {
+	channels, err := client.GetChannels(ctx)
+	if err == nil {
+		return channels, nil
+	}
+	var authErr *mm.AuthError
+	if errors.As(err, &authErr) {
+		return nil, err
+	}
+	var mmErr *mm.MattermostError
+	if !errors.As(err, &mmErr) || mmErr.StatusCode != http.StatusNotFound {
+		return nil, err
+	}
+
+	// Fallback for older Mattermost servers (<6.1) lacking /users/me/channels.
+	seen := make(map[string]*model.Channel)
+	order := make([]string, 0)
+	for _, team := range teams {
+		if team == nil || team.Id == "" {
+			continue
+		}
+		teamChs, tErr := client.GetTeamChannels(ctx, team.Id)
+		if tErr != nil {
+			return nil, tErr
+		}
+		for _, ch := range teamChs {
+			if ch == nil || ch.Id == "" {
+				continue
+			}
+			if _, exists := seen[ch.Id]; !exists {
+				order = append(order, ch.Id)
+			}
+			seen[ch.Id] = ch
+		}
+	}
+	out := make([]*model.Channel, 0, len(order))
+	for _, cid := range order {
+		out = append(out, seen[cid])
+	}
+	return out, nil
+}
+
+// SyncNow performs a REST watermark catch-up sync (or runs maintenance in demo mode).
+func (m *Manager) SyncNow(ctx context.Context) SyncResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	if m.demoMode {
+		changed := m.runMaintenanceOnce()
+		ts := nowMs()
+		m.stateMu.Lock()
+		m.lastSyncAt = &ts
+		m.stateMu.Unlock()
+		return SyncResult{
+			OK:             true,
+			Mode:           "demo",
+			SyncedChannels: 0,
+			UpdatedItems:   changed,
+		}
+	}
+
+	m.stateMu.RLock()
+	configured := m.conn.IsConfigured()
+	gen := m.generation
+	m.stateMu.RUnlock()
+
+	if !configured {
+		return SyncResult{
+			OK:    false,
+			Error: "Mattermost connection is not configured",
+		}
+	}
+
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+
+	client, err := m.ensureClientLocked()
+	if err != nil {
+		return m.handleSyncError(ctx, gen, err)
+	}
+
+	eng, err := m.ensureBootstrapped(ctx, client)
+	if err != nil {
+		return m.handleSyncError(ctx, gen, err)
+	}
+
+	teams, err := client.GetTeams(ctx)
+	if err != nil {
+		return m.handleSyncError(ctx, gen, err)
+	}
+
+	teamMap := make(map[string]string, len(teams))
+	for _, t := range teams {
+		if t != nil && t.Id != "" {
+			teamMap[t.Id] = t.Name
+		}
+	}
+	m.stateMu.Lock()
+	m.teamNames = teamMap
+	m.stateMu.Unlock()
+
+	if err := m.seedTrackedThreads(ctx, client, teams); err != nil {
+		return m.handleSyncError(ctx, gen, err)
+	}
+
+	remoteChannels, err := m.fetchAllChannels(ctx, client, teams)
+	if err != nil {
+		return m.handleSyncError(ctx, gen, err)
+	}
+
+	localList, err := m.db.ListChannels()
+	if err != nil {
+		return m.handleSyncError(ctx, gen, err)
+	}
+	localMap := make(map[string]store.Channel, len(localList))
+	for _, ch := range localList {
+		localMap[ch.ID] = ch
+	}
+
+	now := nowMs()
+	defaultSince := now - int64(m.initialLookbackHours)*msPerHour
+	if defaultSince < 0 {
+		defaultSince = 0
+	}
+
+	type syncJob struct {
+		channel    store.Channel
+		sinceMs    int64
+		remoteLast int64
+	}
+	jobs := make([]syncJob, 0)
+	for _, rch := range remoteChannels {
+		if rch == nil || rch.Id == "" {
+			continue
+		}
+		stCh := store.Channel{
+			ID:          rch.Id,
+			TeamID:      rch.TeamId,
+			TeamName:    teamMap[rch.TeamId],
+			Type:        string(rch.Type),
+			Name:        rch.Name,
+			DisplayName: rch.DisplayName,
+			LastPostAt:  rch.LastPostAt,
+		}
+		_ = m.db.UpsertChannel(stCh)
+
+		localWM := localMap[rch.Id].WatermarkTS
+		if rch.LastPostAt == 0 || rch.LastPostAt <= localWM {
+			continue
+		}
+		since := defaultSince
+		if localWM > 0 {
+			since = localWM
+		}
+		jobs = append(jobs, syncJob{
+			channel:    stCh,
+			sinceMs:    since,
+			remoteLast: rch.LastPostAt,
+		})
+	}
+
+	type fetchBatch struct {
+		channel    store.Channel
+		posts      []*model.Post
+		remoteLast int64
+	}
+	batches := make([]fetchBatch, len(jobs))
+
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+
+	sem := make(chan struct{}, backfillConcurrency)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+
+	for i, job := range jobs {
+		wg.Add(1)
+		go func(idx int, j syncJob) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-fetchCtx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			postList, fetchErr := client.GetChannelPostsSince(fetchCtx, j.channel.ID, j.sinceMs)
+			if fetchErr != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = fetchErr
+					cancelFetch()
+				}
+				errMu.Unlock()
+				return
+			}
+			batches[idx] = fetchBatch{
+				channel:    j.channel,
+				posts:      mm.ExtractSortedPosts(postList),
+				remoteLast: j.remoteLast,
+			}
+		}(i, job)
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return m.handleSyncError(ctx, gen, firstErr)
+	}
+
+	updatedItems := 0
+	for _, batch := range batches {
+		ch := batch.channel
+		maxTS := batch.remoteLast
+		for _, post := range batch.posts {
+			m.cachePost(post)
+			sender, sErr := m.getSender(ctx, client, post.UserId, "")
+			if sErr != nil {
+				return m.handleSyncError(ctx, gen, sErr)
+			}
+			res, pErr := eng.ProcessPost(post, &ch, sender, nil, false)
+			if pErr != nil {
+				log.Printf("sync: process_post %s failed: %v", post.Id, pErr)
+				continue
+			}
+			if res != nil {
+				updatedItems++
+			}
+			postTS := post.CreateAt
+			if post.UpdateAt > postTS {
+				postTS = post.UpdateAt
+			}
+			if postTS > maxTS {
+				maxTS = postTS
+			}
+		}
+		_ = m.db.UpdateChannelWatermark(ch.ID, maxTS)
+	}
+
+	maintChanged, mErr := eng.RunMaintenanceTick(nowMs())
+	if mErr == nil {
+		updatedItems += maintChanged
+	}
+
+	syncTS := nowMs()
+	m.stateMu.Lock()
+	if m.generation == gen {
+		m.lastSyncAt = &syncTS
+		m.needsInitialSync = false
+		if m.state == "error" {
+			m.errMsg = nil
+		}
+	}
+	m.stateMu.Unlock()
+
+	result := SyncResult{
+		OK:             true,
+		SyncedChannels: len(jobs),
+		UpdatedItems:   updatedItems,
+	}
+	if updatedItems > 0 {
+		m.emitChange(map[string]any{
+			"type":          "refresh",
+			"reason":        "sync",
+			"updated_items": updatedItems,
+			"sync":          m.Status(),
+		})
+	}
+	return result
+}
+
+func (m *Manager) handleSyncError(ctx context.Context, gen uint64, err error) SyncResult {
+	if ctx.Err() != nil {
+		return SyncResult{OK: false, Error: ctx.Err().Error()}
+	}
+	var authErr *mm.AuthError
+	if errors.As(err, &authErr) {
+		msg := authErr.Error()
+		if m.setStatusForGen(gen, "auth_error", &msg) {
+			m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+		}
+		return SyncResult{OK: false, Error: msg}
+	}
+	msg := err.Error()
+	m.stateMu.Lock()
+	changed := m.generation == gen
+	if changed {
+		m.errMsg = &msg
+	}
+	m.stateMu.Unlock()
+	if changed {
+		m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+	}
+	return SyncResult{OK: false, Error: msg}
+}
+
+func (m *Manager) cachePost(p *model.Post) {
+	if p == nil || p.Id == "" {
+		return
+	}
+	m.stateMu.Lock()
+	m.recentPosts.Put(p)
+	m.stateMu.Unlock()
+}
+
+func (m *Manager) getCachedPost(postID string) *model.Post {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return m.recentPosts.Get(postID)
+}
+
+// HandleWSResponse inspects a Mattermost WebSocket response frame for auth failures.
+func (m *Manager) HandleWSResponse(resp *model.WebSocketResponse) error {
+	if resp == nil || !strings.EqualFold(resp.Status, model.StatusFail) {
+		return nil
+	}
+	if resp.Error == nil {
+		return nil
+	}
+	errID := strings.ToLower(resp.Error.Id)
+	status := resp.Error.StatusCode
+	if status == http.StatusUnauthorized ||
+		status == http.StatusForbidden ||
+		strings.Contains(errID, "session") ||
+		strings.Contains(errID, "auth") {
+		if status == 0 {
+			status = http.StatusUnauthorized
+		}
+		msg := strings.TrimSpace(resp.Error.Message)
+		if msg == "" {
+			msg = "WebSocket authentication failed"
+		}
+		return &mm.AuthError{
+			StatusCode: status,
+			Message:    fmt.Sprintf("WebSocket auth failed: %s", msg),
+			Err:        resp.Error,
+		}
+	}
+	return nil
+}
+
+// HandleWSEvent processes a single decoded Mattermost WebSocket event.
+func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent) (*store.Item, error) {
+	if event == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	eventType := event.EventType()
+	data := event.GetData()
+	seq := event.GetSequence()
+
+	if eventType == model.WebsocketEventHello {
+		newConnID := stringField(data, "connection_id")
+
+		m.stateMu.Lock()
+		connChanged := m.wsConnID != "" && newConnID != "" && newConnID != m.wsConnID
+		if connChanged || m.wsConnID == "" {
+			m.wsConnID = newConnID
+			m.wsExpectedSeq = seq + 1
+			m.hasExpectedSeq = true
+		} else if !m.hasExpectedSeq {
+			m.wsExpectedSeq = seq + 1
+			m.hasExpectedSeq = true
+		}
+		needsSync := connChanged || m.needsInitialSync
+		m.state = "connected"
+		m.errMsg = nil
+		m.stateMu.Unlock()
+
+		m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+
+		if needsSync {
+			res := m.SyncNow(ctx)
+			if st := m.Status(); st.State == "auth_error" {
+				errText := res.Error
+				if errText == "" && st.Error != nil {
+					errText = *st.Error
+				}
+				return nil, &mm.AuthError{StatusCode: http.StatusUnauthorized, Message: errText}
+			}
+		}
+		return nil, nil
+	}
+
+	// Detect dropped events (sequence number jump) and catch up via REST.
+	m.stateMu.Lock()
+	seqJumped := m.hasExpectedSeq && seq > m.wsExpectedSeq
+	if !m.hasExpectedSeq || seq >= m.wsExpectedSeq {
+		m.wsExpectedSeq = seq + 1
+		m.hasExpectedSeq = true
+	}
+	m.stateMu.Unlock()
+
+	if seqJumped {
+		res := m.SyncNow(ctx)
+		if st := m.Status(); st.State == "auth_error" {
+			errText := res.Error
+			if errText == "" && st.Error != nil {
+				errText = *st.Error
+			}
+			return nil, &mm.AuthError{StatusCode: http.StatusUnauthorized, Message: errText}
+		}
+	}
+
+	switch eventType {
+	case model.WebsocketEventPosted, model.WebsocketEventPostEdited:
+		client, err := m.ensureClientLocked()
+		if err != nil {
+			return nil, err
+		}
+		eng, err := m.ensureBootstrapped(ctx, client)
+		if err != nil {
+			return nil, err
+		}
+
+		post := parsePostField(data["post"])
+		if post == nil || post.Id == "" {
+			return nil, nil
+		}
+		m.cachePost(post)
+
+		mentions := parseMentionsField(data["mentions"])
+		channelID := post.ChannelId
+		ch, err := m.getChannel(ctx, client, channelID, data)
+		if err != nil {
+			return nil, err
+		}
+		sender, err := m.getSender(ctx, client, post.UserId, stringField(data, "sender_name"))
+		if err != nil {
+			return nil, err
+		}
+
+		updated, err := eng.ProcessPost(post, ch, sender, mentions, eventType == model.WebsocketEventPostEdited)
+		if err != nil {
+			return nil, err
+		}
+
+		postTS := post.CreateAt
+		if post.UpdateAt > postTS {
+			postTS = post.UpdateAt
+		}
+		if channelID != "" && postTS > 0 {
+			_ = m.db.UpdateChannelWatermark(channelID, postTS)
+		}
+
+		if updated != nil {
+			m.emitChange(map[string]any{
+				"type":     "refresh",
+				"reason":   string(eventType),
+				"unit_key": updated.UnitKey,
+				"sync":     m.Status(),
+			})
+		}
+		return updated, nil
+
+	case model.WebsocketEventReactionAdded, model.WebsocketEventReactionRemoved:
+		client, err := m.ensureClientLocked()
+		if err != nil {
+			return nil, err
+		}
+		eng, err := m.ensureBootstrapped(ctx, client)
+		if err != nil {
+			return nil, err
+		}
+
+		reaction := parseReactionField(data["reaction"])
+		if reaction == nil {
+			return nil, nil
+		}
+
+		m.stateMu.RLock()
+		meID := ""
+		if m.me != nil {
+			meID = m.me.ID
+		}
+		m.stateMu.RUnlock()
+
+		if reaction.UserId != meID || reaction.PostId == "" {
+			return nil, nil
+		}
+
+		removed := eventType == model.WebsocketEventReactionRemoved
+		emojiName := strings.ToLower(strings.Trim(strings.TrimSpace(reaction.EmojiName), ":"))
+		if emojiName == "" {
+			return nil, nil
+		}
+
+		// Filter unconfigured emojis BEFORE making any REST calls (GetPost/GetChannel/GetUser).
+		if !removed {
+			rules := m.settingsStore.Load().EmojiRules
+			matched := false
+			for _, r := range rules {
+				if strings.ToLower(strings.Trim(strings.TrimSpace(r.Emoji), ":")) == emojiName {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil, nil
+			}
+		}
+
+		var (
+			post   = m.getCachedPost(reaction.PostId)
+			ch     *store.Channel
+			sender *engine.Sender
+		)
+
+		if !removed {
+			if post == nil {
+				fetched, err := client.GetPost(ctx, reaction.PostId)
+				if err != nil {
+					var authErr *mm.AuthError
+					if errors.As(err, &authErr) {
+						return nil, err
+					}
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return nil, nil
+				}
+				post = fetched
+				if post != nil {
+					m.cachePost(post)
+				}
+			}
+			if post != nil {
+				ch, err = m.getChannel(ctx, client, post.ChannelId, nil)
+				if err != nil {
+					return nil, err
+				}
+				s, err := m.getSender(ctx, client, post.UserId, "")
+				if err != nil {
+					return nil, err
+				}
+				sender = &s
+			}
+		}
+
+		updated, err := eng.ProcessReaction(reaction, post, ch, sender, removed, 0)
+		if err != nil {
+			return nil, err
+		}
+		if updated != nil {
+			m.emitChange(map[string]any{
+				"type":     "refresh",
+				"reason":   string(eventType),
+				"unit_key": updated.UnitKey,
+				"sync":     m.Status(),
+			})
+		}
+		return updated, nil
+	}
+
+	return nil, nil
+}
+
+func (m *Manager) runLiveLoop(ctx context.Context, client mm.API, gen uint64) {
+	backoff := initialWSBackoff
+
+	// Initial bootstrap + REST catch-up before opening WebSocket stream.
+	initial := m.SyncNow(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	if m.Status().State == "auth_error" {
+		return
+	}
+	if !initial.OK {
+		m.stateMu.Lock()
+		if m.generation == gen {
+			m.needsInitialSync = true
+			m.state = "reconnecting"
+		}
+		m.stateMu.Unlock()
+		m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+	}
+
+	for ctx.Err() == nil {
+		m.stateMu.RLock()
+		connID := m.wsConnID
+		seq := m.wsExpectedSeq
+		m.stateMu.RUnlock()
+
+		ws, err := client.DialWebSocket(ctx, connID, seq)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			var authErr *mm.AuthError
+			if errors.As(err, &authErr) {
+				msg := authErr.Error()
+				if m.setStatusForGen(gen, "auth_error", &msg) {
+					m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+				}
+				return
+			}
+
+			msg := err.Error()
+			if m.setStatusForGen(gen, "reconnecting", &msg) {
+				m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+			}
+			if sleepErr := m.sleep(ctx, backoff); sleepErr != nil {
+				return
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		backoff = initialWSBackoff
+		authStop, disconnectErr := m.consumeWS(ctx, ws, gen)
+		_ = ws.Close()
+		if authStop || ctx.Err() != nil {
+			return
+		}
+
+		var errPtr *string
+		if disconnectErr != nil {
+			s := disconnectErr.Error()
+			errPtr = &s
+		}
+		if m.setStatusForGen(gen, "reconnecting", errPtr) {
+			m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+		}
+		if sleepErr := m.sleep(ctx, backoff); sleepErr != nil {
+			return
+		}
+		backoff = nextBackoff(backoff)
+	}
+}
+
+func (m *Manager) consumeWS(ctx context.Context, ws mm.WSConn, gen uint64) (authStop bool, disconnectErr error) {
+	eventsCh := ws.Events()
+	responsesCh := ws.Responses()
+	pingCh := ws.PingTimeouts()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+
+		case resp, ok := <-responsesCh:
+			if !ok {
+				responsesCh = nil
+				if eventsCh == nil {
+					return false, ws.ListenError()
+				}
+				continue
+			}
+			if authErr := m.HandleWSResponse(resp); authErr != nil {
+				msg := authErr.Error()
+				if m.setStatusForGen(gen, "auth_error", &msg) {
+					m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+				}
+				return true, authErr
+			}
+
+		case ev, ok := <-eventsCh:
+			if !ok {
+				// Drain any buffered response frames so an auth FAIL sent right before close is never missed.
+				if responsesCh != nil {
+					for {
+						select {
+						case resp, rok := <-responsesCh:
+							if !rok {
+								goto doneDrain
+							}
+							if authErr := m.HandleWSResponse(resp); authErr != nil {
+								msg := authErr.Error()
+								if m.setStatusForGen(gen, "auth_error", &msg) {
+									m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+								}
+								return true, authErr
+							}
+						default:
+							goto doneDrain
+						}
+					}
+				}
+			doneDrain:
+				lErr := ws.ListenError()
+				var authErr *mm.AuthError
+				if errors.As(lErr, &authErr) {
+					msg := authErr.Error()
+					if m.setStatusForGen(gen, "auth_error", &msg) {
+						m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+					}
+					return true, authErr
+				}
+				return false, lErr
+			}
+
+			if _, err := m.HandleWSEvent(ctx, ev); err != nil {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				var authErr *mm.AuthError
+				if errors.As(err, &authErr) {
+					msg := authErr.Error()
+					if m.setStatusForGen(gen, "auth_error", &msg) {
+						m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+					}
+					return true, authErr
+				}
+				log.Printf("sync: handle ws event %q failed: %v", ev.EventType(), err)
+			}
+
+		case <-pingCh:
+			return false, errors.New("WebSocket ping timeout")
+		}
+	}
+}
+
+func nextBackoff(current time.Duration) time.Duration {
+	next := current * 2
+	if next > maxWSBackoff {
+		return maxWSBackoff
+	}
+	return next
+}
+
+func stringField(data map[string]any, key string) string {
+	if data == nil {
+		return ""
+	}
+	v, ok := data[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
+}
+
+func parsePostField(raw any) *model.Post {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *model.Post:
+		return v
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil
+		}
+		var p model.Post
+		if err := json.Unmarshal([]byte(trimmed), &p); err != nil {
+			return nil
+		}
+		return &p
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil
+		}
+		var p model.Post
+		if err := json.Unmarshal(b, &p); err != nil {
+			return nil
+		}
+		return &p
+	}
+}
+
+func parseMentionsField(raw any) []string {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil
+		}
+		var out []string
+		if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+			return nil
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func parseReactionField(raw any) *model.Reaction {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *model.Reaction:
+		return v
+	case model.Reaction:
+		cp := v
+		return &cp
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil
+		}
+		var r model.Reaction
+		if err := json.Unmarshal([]byte(trimmed), &r); err != nil {
+			return nil
+		}
+		return &r
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil
+		}
+		var r model.Reaction
+		if err := json.Unmarshal(b, &r); err != nil {
+			return nil
+		}
+		return &r
+	}
+}

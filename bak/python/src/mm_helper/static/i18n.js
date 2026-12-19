@@ -1,0 +1,704 @@
+(() => {
+  "use strict";
+
+  const STORAGE_KEY = "mm_helper_lang";
+  const SUPPORTED = ["ja", "en", "zh"];
+  const HTML_LANG = { ja: "ja", en: "en", zh: "zh-CN" };
+  const MONTHS_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+  /* JSON-formatted message table for 100% key-parity verification in tests */
+  const MESSAGES = {
+    "ja": {
+      "page.title": "受信箱 — Mattermost Helper",
+      "aria.sidebar": "サイドバー",
+      "aria.views": "メッセージビュー",
+      "aria.langSwitcher": "表示言語を切り替え",
+      "aria.itemList": "メッセージ一覧",
+      "aria.drawer": "メッセージ詳細",
+      "brand.inbox": "受信箱",
+      "sync.connecting": "接続中",
+      "sync.connectingTip": "Mattermost に接続中…",
+      "sync.connected": "接続済み",
+      "sync.connectedTip": "接続済み{who}{synced}",
+      "sync.lastSyncSegment": " · 最終同期 {time}",
+      "sync.demo": "デモ",
+      "sync.demoTip": "デモモード · .env を設定して Mattermost に接続",
+      "sync.reconnectingTip": "Mattermost に再接続中…",
+      "sync.reconnectingErrorTip": "再接続中: {error}",
+      "sync.streamDisconnected": "リアルタイム接続が切断されました。再接続中",
+      "sync.authError": "認証エラー",
+      "sync.authErrorTip": "トークンが無効または期限切れです。.env の MM_TOKEN を確認してください",
+      "sync.authErrorDetailTip": "認証エラー: {error}",
+      "sync.offline": "未接続",
+      "sync.offlineTip": "Mattermost に未接続",
+      "sync.offlineConfigTip": "MM_URL / MM_TOKEN が未設定 · .env を設定するか --demo で起動してください",
+      "sync.offlineErrorTip": "未接続: {error}",
+      "sync.nowTip": "今すぐ Mattermost を同期",
+      "nav.reply": "要返信",
+      "nav.replyTip": "DM・@メンション・参加中スレッドの新着返信",
+      "nav.task": "タスク",
+      "nav.taskTip": "対応が必要なタスク（返信しても自動で完了になりません）",
+      "nav.waiting": "返信待ち",
+      "nav.waitingTip": "相手の返答待ち（期限超過でオレンジ表示）",
+      "nav.fyi": "共有",
+      "nav.fyiTip": "@all / @channel / @here などの全体通知",
+      "nav.snoozed": "スヌーズ",
+      "nav.snoozedTip": "一時非表示にし、指定時刻に元のリストへ戻す",
+      "nav.done": "完了",
+      "nav.doneTip": "返信済みまたはアーカイブ済みのメッセージ",
+      "footer.settings": "設定",
+      "footer.settingsTip": "Emoji ルールと通知フィルターを設定",
+      "footer.guide": "使い方",
+      "footer.guideTip": "ショートカットと有効な Emoji ルールを表示",
+      "search.placeholder": "送信者・チャンネル・本文・タグを検索…",
+      "search.aria": "メッセージを検索",
+      "search.focusTip": "/ キーで検索にフォーカス",
+      "search.clearTip": "検索をクリア",
+      "list.clearFyi": "すべてクリア",
+      "list.clearFyiTip": "共有タブの通知をすべてアーカイブ",
+      "list.empty": "すべて完了 · 未処理のメッセージはありません",
+      "list.emptySearch": "一致するメッセージはありません",
+      "channel.groupFallback": "グループ",
+      "item.unknownSender": "不明なユーザー",
+      "indicator.high": "高優先度",
+      "indicator.overdue": "返信待ち期限超過 · フォローアップ推奨",
+      "indicator.needsReply": "タスクに相手から新着返信あり",
+      "action.openMm": "Mattermost で開く",
+      "action.toTask": "タスクにする",
+      "action.toWaiting": "返信待ちにする",
+      "action.snooze": "スヌーズ",
+      "action.toDone": "完了にする",
+      "row.snoozeUntilTip": "{time} にリストへ復帰 · クリックで詳細、右ホバーでクイック操作",
+      "row.ageTip": "{time} · クリックで詳細、右ホバーでクイック操作",
+      "drawer.closeTip": "詳細を閉じる",
+      "drawer.titlePlaceholder": "クリックしてタイトルを編集…",
+      "drawer.titleAria": "タイトル",
+      "drawer.openApp": "アプリで開く",
+      "drawer.openAppTip": "mattermost:// でデスクトップアプリの元メッセージを開く",
+      "drawer.openWeb": "Web で開く",
+      "drawer.openWebTip": "ブラウザで元メッセージを開く",
+      "drawer.actionReply": "要返信",
+      "drawer.actionTask": "タスク",
+      "drawer.actionWaiting": "返信待ち",
+      "drawer.actionSnooze": "スヌーズ",
+      "drawer.actionDone": "完了",
+      "drawer.replyTip": "要返信リストに戻す",
+      "drawer.taskTip": "タスクにする（返信しても自動で完了になりません）",
+      "drawer.waitingTip": "相手の返信待ちにする",
+      "drawer.snoozeTip": "スヌーズ時間を選択",
+      "drawer.doneTip": "完了にしてアーカイブ",
+      "snooze.plus2h": "+2時間",
+      "snooze.plus2hTip": "2時間後にリストへ戻す",
+      "snooze.plus4h": "+4時間",
+      "snooze.plus4hTip": "4時間後にリストへ戻す",
+      "snooze.tomorrow": "明朝 9:00",
+      "snooze.tomorrowTip": "翌朝 9:00 にリストへ戻す",
+      "snooze.soon": "まもなく復帰",
+      "snooze.inMinutes": "{n}分後",
+      "snooze.inHours": "{n}時間後",
+      "snooze.inDays": "{n}日後",
+      "drawer.tagPlaceholder": "タグ…",
+      "drawer.tagAria": "タグ",
+      "drawer.highPriority": "高優先度",
+      "drawer.highPriorityTip": "高優先度ピン留めの切り替え",
+      "drawer.notePlaceholder": "プライベートメモを追加（⌘/Ctrl + Enter で保存）…",
+      "drawer.noteAria": "プライベートメモ",
+      "settings.title": "設定",
+      "settings.tabEmoji": "Emoji ルール",
+      "settings.tabFilters": "フィルターと期限",
+      "settings.closeAria": "設定を閉じる",
+      "settings.colEmoji": "Emoji 名",
+      "settings.colEmojiTip": "コロンなしの Mattermost 絵文字名（例: pushpin やカスタム絵文字）",
+      "settings.colAction": "アクション",
+      "settings.colActionTip": "メッセージにこの Emoji を付けたときの動作",
+      "settings.colTag": "タグ",
+      "settings.colTagTip": "任意。カードに自動で付けるタグ",
+      "settings.colPriority": "優先度",
+      "settings.colPriorityTip": "任意。高優先度として上部固定",
+      "settings.colHours": "スヌーズ(時間)",
+      "settings.colHoursTip": "アクションが「スヌーズ」のときのみ有効",
+      "settings.emojiPlaceholder": "例: pushpin / rocket",
+      "settings.tagPlaceholder": "任意",
+      "settings.deleteRuleTip": "このルールを削除",
+      "settings.addRule": "+ ルールを追加",
+      "settings.addRuleTip": "新しい Emoji トリガールールを追加",
+      "settings.vipUsers": "VIP ユーザー",
+      "settings.vipUsersTip": "これらのユーザーからのメッセージを自動で高優先度にする",
+      "settings.vipChannels": "VIP チャンネル",
+      "settings.vipChannelsTip": "これらのチャンネルでのメンションを自動で高優先度にする",
+      "settings.mutedChannels": "ミュートチャンネル",
+      "settings.mutedChannelsTip": "全体通知ノイズを無視（直接の @メンションは通知）",
+      "settings.keywords": "追加キーワード",
+      "settings.keywordsTip": "これらのキーワードを含むメッセージを自動で要返信に入れる",
+      "settings.politeClosings": "定型あいさつ除外",
+      "settings.politeClosingsTip": "「承知しました」「ありがとうございます」等の短い返答で再通知しない",
+      "settings.chipPlaceholder": "入力して Enter で追加",
+      "settings.chipRemove": "削除",
+      "settings.chipRemoveAria": "{value} を削除",
+      "settings.ignoreBots": "Bot を無視",
+      "settings.ignoreBotsTip": "Bot アカウントからの自動通知を除外",
+      "settings.waitingTimeout": "返信待ち期限 (時間)",
+      "settings.waitingTimeoutTip": "「返信待ち」がこの時間を超えるとオレンジで強調表示",
+      "settings.fyiArchiveDays": "共有アーカイブ (日)",
+      "settings.fyiArchiveDaysTip": "「共有」の全体通知をこの日数後に自動アーカイブ",
+      "settings.defaultSnooze": "既定スヌーズ (時間)",
+      "settings.defaultSnoozeTip": "s キーやクイックスヌーズ時の標準時間",
+      "emojiAction.task": "タスクにする",
+      "emojiAction.done": "完了にする",
+      "emojiAction.waiting": "返信待ちにする",
+      "emojiAction.snooze": "スヌーズ",
+      "emojiAction.reply": "要返信に戻す",
+      "emojiAction.fyi": "共有にする",
+      "emojiAction.ignore": "無視してアーカイブ",
+      "priority.normal": "通常",
+      "priority.high": "高",
+      "guide.title": "使い方とショートカット",
+      "guide.closeAria": "使い方を閉じる",
+      "guide.shortcutsHeading": "キーボードショートカット",
+      "guide.emojiHeading": "有効な Emoji ルール",
+      "guide.editRules": "ルールを編集 →",
+      "guide.editRulesTip": "設定を開いて Emoji ルールを編集",
+      "guide.emojiEmpty": "Emoji ルールが設定されていません",
+      "guide.snoozeHours": "スヌーズ {n}時間",
+      "guide.highBadge": "高優先",
+      "shortcut.move": "上下に移動",
+      "shortcut.openDetail": "詳細を開く",
+      "shortcut.openMm": "Mattermost で開く",
+      "shortcut.toTask": "タスクにする",
+      "shortcut.toWaiting": "返信待ちにする",
+      "shortcut.snooze": "スヌーズ",
+      "shortcut.toDone": "完了にする",
+      "shortcut.search": "検索にフォーカス",
+      "shortcut.switchView": "ビューを切り替え",
+      "shortcut.close": "パネルを閉じる",
+      "common.close": "閉じる",
+      "common.cancel": "キャンセル",
+      "common.save": "保存",
+      "toast.settingsSaved": "設定を保存しました",
+      "error.requestFailed": "リクエストに失敗しました ({status})",
+      "time.justNow": "たった今",
+      "time.minutes": "{n}分",
+      "time.hours": "{n}時間",
+      "time.days": "{n}日",
+      "time.dateClock": "{month}月{day}日 {hm}"
+    },
+    "en": {
+      "page.title": "Inbox — Mattermost Helper",
+      "aria.sidebar": "Sidebar",
+      "aria.views": "Message views",
+      "aria.langSwitcher": "Switch language",
+      "aria.itemList": "Message list",
+      "aria.drawer": "Message details",
+      "brand.inbox": "Inbox",
+      "sync.connecting": "Connecting",
+      "sync.connectingTip": "Connecting to Mattermost…",
+      "sync.connected": "Connected",
+      "sync.connectedTip": "Connected{who}{synced}",
+      "sync.lastSyncSegment": " · Synced {time}",
+      "sync.demo": "Demo",
+      "sync.demoTip": "Demo mode · Configure .env to connect Mattermost",
+      "sync.reconnectingTip": "Reconnecting to Mattermost…",
+      "sync.reconnectingErrorTip": "Reconnecting: {error}",
+      "sync.streamDisconnected": "Live stream disconnected, reconnecting",
+      "sync.authError": "Auth error",
+      "sync.authErrorTip": "Invalid or expired token. Check MM_TOKEN in .env",
+      "sync.authErrorDetailTip": "Auth error: {error}",
+      "sync.offline": "Offline",
+      "sync.offlineTip": "Disconnected from Mattermost",
+      "sync.offlineConfigTip": "MM_URL / MM_TOKEN not set · Configure .env or run with --demo",
+      "sync.offlineErrorTip": "Offline: {error}",
+      "sync.nowTip": "Sync Mattermost now",
+      "nav.reply": "Reply",
+      "nav.replyTip": "DMs, @mentions, and new replies in active threads",
+      "nav.task": "Tasks",
+      "nav.taskTip": "Action items that stay open even after you reply",
+      "nav.waiting": "Waiting",
+      "nav.waitingTip": "Waiting on a reply — turns amber when overdue",
+      "nav.fyi": "FYI",
+      "nav.fyiTip": "@all / @channel / @here broadcast announcements",
+      "nav.snoozed": "Snoozed",
+      "nav.snoozedTip": "Hidden until the reminder time, then returned",
+      "nav.done": "Done",
+      "nav.doneTip": "Replied or archived messages",
+      "footer.settings": "Settings",
+      "footer.settingsTip": "Customize Emoji triggers and noise filters",
+      "footer.guide": "Guide",
+      "footer.guideTip": "View keyboard shortcuts and active Emoji triggers",
+      "search.placeholder": "Search sender, channel, message, or tag…",
+      "search.aria": "Search messages",
+      "search.focusTip": "Press / to focus search",
+      "search.clearTip": "Clear search",
+      "list.clearFyi": "Clear all",
+      "list.clearFyiTip": "Archive all FYI notifications at once",
+      "list.empty": "All clear · No pending messages",
+      "list.emptySearch": "No matching messages",
+      "channel.groupFallback": "Group",
+      "item.unknownSender": "Unknown user",
+      "indicator.high": "High priority",
+      "indicator.overdue": "Waiting overdue — follow up",
+      "indicator.needsReply": "New reply on this task",
+      "action.openMm": "Open in Mattermost",
+      "action.toTask": "Move to Tasks",
+      "action.toWaiting": "Mark as Waiting",
+      "action.snooze": "Snooze",
+      "action.toDone": "Mark as Done",
+      "row.snoozeUntilTip": "Returns at {time} · Click for thread or hover right for actions",
+      "row.ageTip": "{time} · Click for thread or hover right for actions",
+      "drawer.closeTip": "Close details",
+      "drawer.titlePlaceholder": "Click to edit title…",
+      "drawer.titleAria": "Item title",
+      "drawer.openApp": "Mattermost App",
+      "drawer.openAppTip": "Open message in Mattermost desktop app",
+      "drawer.openWeb": "Web",
+      "drawer.openWebTip": "Open message in browser",
+      "drawer.actionReply": "Reply",
+      "drawer.actionTask": "Task",
+      "drawer.actionWaiting": "Waiting",
+      "drawer.actionSnooze": "Snooze",
+      "drawer.actionDone": "Done",
+      "drawer.replyTip": "Move back to Reply",
+      "drawer.taskTip": "Move to Tasks (stays open after replying)",
+      "drawer.waitingTip": "Mark as waiting on a reply",
+      "drawer.snoozeTip": "Choose snooze duration",
+      "drawer.doneTip": "Mark as done and archive",
+      "snooze.plus2h": "+2h",
+      "snooze.plus2hTip": "Return in 2 hours",
+      "snooze.plus4h": "+4h",
+      "snooze.plus4hTip": "Return in 4 hours",
+      "snooze.tomorrow": "Tomorrow 9:00",
+      "snooze.tomorrowTip": "Return tomorrow at 9:00",
+      "snooze.soon": "Soon",
+      "snooze.inMinutes": "in {n}m",
+      "snooze.inHours": "in {n}h",
+      "snooze.inDays": "in {n}d",
+      "drawer.tagPlaceholder": "Tag…",
+      "drawer.tagAria": "Tag",
+      "drawer.highPriority": "High priority",
+      "drawer.highPriorityTip": "Toggle high-priority pinning",
+      "drawer.notePlaceholder": "Add a private note (⌘/Ctrl + Enter to save)…",
+      "drawer.noteAria": "Private note",
+      "settings.title": "Settings",
+      "settings.tabEmoji": "Emoji Rules",
+      "settings.tabFilters": "Filters",
+      "settings.closeAria": "Close settings",
+      "settings.colEmoji": "Emoji",
+      "settings.colEmojiTip": "Mattermost emoji name without colons, e.g. pushpin or custom emoji",
+      "settings.colAction": "Action",
+      "settings.colActionTip": "Action triggered when you react with this emoji",
+      "settings.colTag": "Tag",
+      "settings.colTagTip": "Optional tag automatically applied to the item",
+      "settings.colPriority": "Priority",
+      "settings.colPriorityTip": "Optional — pin item as high priority",
+      "settings.colHours": "Snooze (h)",
+      "settings.colHoursTip": "Only applies when Action is set to Snooze",
+      "settings.emojiPlaceholder": "e.g. pushpin / rocket",
+      "settings.tagPlaceholder": "Optional",
+      "settings.deleteRuleTip": "Delete rule",
+      "settings.addRule": "+ Add rule",
+      "settings.addRuleTip": "Add a new Emoji trigger rule",
+      "settings.vipUsers": "VIP Users",
+      "settings.vipUsersTip": "Messages from these usernames are automatically high priority",
+      "settings.vipChannels": "VIP Channels",
+      "settings.vipChannelsTip": "Mentions in these channels are automatically high priority",
+      "settings.mutedChannels": "Muted Channels",
+      "settings.mutedChannelsTip": "Ignore broadcast noise here (direct @mentions still alert)",
+      "settings.keywords": "Extra Keywords",
+      "settings.keywordsTip": "Messages containing these keywords go straight to Reply",
+      "settings.politeClosings": "Polite Closings",
+      "settings.politeClosingsTip": "Short acknowledgments like \"thanks\" or \"got it\" won't reopen Reply",
+      "settings.chipPlaceholder": "Type and press Enter",
+      "settings.chipRemove": "Remove",
+      "settings.chipRemoveAria": "Remove {value}",
+      "settings.ignoreBots": "Ignore bots",
+      "settings.ignoreBotsTip": "Filter out automated messages from bot accounts",
+      "settings.waitingTimeout": "Waiting timeout (h)",
+      "settings.waitingTimeoutTip": "Highlight Waiting items in amber after this many hours",
+      "settings.fyiArchiveDays": "FYI archive (days)",
+      "settings.fyiArchiveDaysTip": "Auto-archive FYI broadcasts after this many days",
+      "settings.defaultSnooze": "Default snooze (h)",
+      "settings.defaultSnoozeTip": "Default duration when pressing s or quick snooze",
+      "emojiAction.task": "Move to Tasks",
+      "emojiAction.done": "Mark as Done",
+      "emojiAction.waiting": "Mark as Waiting",
+      "emojiAction.snooze": "Snooze",
+      "emojiAction.reply": "Move to Reply",
+      "emojiAction.fyi": "Move to FYI",
+      "emojiAction.ignore": "Ignore & Archive",
+      "priority.normal": "Normal",
+      "priority.high": "High",
+      "guide.title": "Guide & Shortcuts",
+      "guide.closeAria": "Close guide",
+      "guide.shortcutsHeading": "Keyboard Shortcuts",
+      "guide.emojiHeading": "Active Emoji Triggers",
+      "guide.editRules": "Edit rules →",
+      "guide.editRulesTip": "Open settings to customize Emoji rules",
+      "guide.emojiEmpty": "No Emoji rules configured",
+      "guide.snoozeHours": "Snooze {n}h",
+      "guide.highBadge": "High",
+      "shortcut.move": "Navigate up / down",
+      "shortcut.openDetail": "Open details",
+      "shortcut.openMm": "Open in Mattermost",
+      "shortcut.toTask": "Move to Tasks",
+      "shortcut.toWaiting": "Mark as Waiting",
+      "shortcut.snooze": "Snooze",
+      "shortcut.toDone": "Mark as Done",
+      "shortcut.search": "Focus search",
+      "shortcut.switchView": "Switch views",
+      "shortcut.close": "Close panel",
+      "common.close": "Close",
+      "common.cancel": "Cancel",
+      "common.save": "Save",
+      "toast.settingsSaved": "Settings saved",
+      "error.requestFailed": "Request failed ({status})",
+      "time.justNow": "now",
+      "time.minutes": "{n}m",
+      "time.hours": "{n}h",
+      "time.days": "{n}d",
+      "time.dateClock": "{monthShort} {day}, {hm}"
+    },
+    "zh": {
+      "page.title": "收件箱 — Mattermost Helper",
+      "aria.sidebar": "侧边栏",
+      "aria.views": "消息视图",
+      "aria.langSwitcher": "切换语言",
+      "aria.itemList": "消息列表",
+      "aria.drawer": "消息详情",
+      "brand.inbox": "收件箱",
+      "sync.connecting": "连接中",
+      "sync.connectingTip": "正在连接 Mattermost…",
+      "sync.connected": "已连接",
+      "sync.connectedTip": "已连接{who}{synced}",
+      "sync.lastSyncSegment": " · 上次同步 {time}",
+      "sync.demo": "演示",
+      "sync.demoTip": "演示模式 · 配置 .env 后连接 Mattermost",
+      "sync.reconnectingTip": "正在重连 Mattermost…",
+      "sync.reconnectingErrorTip": "正在重连：{error}",
+      "sync.streamDisconnected": "实时连接已断开，正在重连",
+      "sync.authError": "认证失败",
+      "sync.authErrorTip": "Token 无效或已过期，请检查 .env 中的 MM_TOKEN",
+      "sync.authErrorDetailTip": "认证失败：{error}",
+      "sync.offline": "未连接",
+      "sync.offlineTip": "未连接到 Mattermost",
+      "sync.offlineConfigTip": "未配置 MM_URL / MM_TOKEN · 请配置 .env 或使用 --demo 启动",
+      "sync.offlineErrorTip": "未连接：{error}",
+      "sync.nowTip": "立即同步 Mattermost 消息",
+      "nav.reply": "待回复",
+      "nav.replyTip": "DM、@我、已参与 Thread 的新回复",
+      "nav.task": "任务",
+      "nav.taskTip": "需要花时间处理的事项（回复消息不会误关）",
+      "nav.waiting": "等待对方",
+      "nav.waitingTip": "等待对方答复，超时会标橙提醒",
+      "nav.fyi": "仅知悉",
+      "nav.fyiTip": "@all / @channel / @here 广播通知",
+      "nav.snoozed": "已延后",
+      "nav.snoozedTip": "暂时隐藏，到点自动回到原列表",
+      "nav.done": "已完成",
+      "nav.doneTip": "已回复闭环或归档的消息",
+      "footer.settings": "设置",
+      "footer.settingsTip": "自定义 Emoji 触发规则与降噪过滤",
+      "footer.guide": "用法",
+      "footer.guideTip": "查看快捷键与当前 Emoji 遥控规则",
+      "search.placeholder": "搜索发件人、频道、内容或标签…",
+      "search.aria": "搜索消息",
+      "search.focusTip": "按 / 快速聚焦搜索",
+      "search.clearTip": "清除搜索",
+      "list.clearFyi": "清空全部",
+      "list.clearFyiTip": "将当前所有仅知悉通知一键归档",
+      "list.empty": "暂无待处理消息",
+      "list.emptySearch": "没有匹配的消息",
+      "channel.groupFallback": "群聊",
+      "item.unknownSender": "未知用户",
+      "indicator.high": "高优先级",
+      "indicator.overdue": "等待已超时，建议跟进",
+      "indicator.needsReply": "任务下有对方新回复",
+      "action.openMm": "在 Mattermost 中打开",
+      "action.toTask": "转为任务",
+      "action.toWaiting": "标为等待对方",
+      "action.snooze": "延后提醒",
+      "action.toDone": "标为已完成",
+      "row.snoozeUntilTip": "将于 {time} 回到列表 · 点击查看上下文，或悬停右侧快速处理",
+      "row.ageTip": "{time} · 点击查看上下文，或悬停右侧快速处理",
+      "drawer.closeTip": "关闭详情",
+      "drawer.titlePlaceholder": "点击编辑事项标题…",
+      "drawer.titleAria": "事项标题",
+      "drawer.openApp": "客户端打开",
+      "drawer.openAppTip": "用 mattermost:// 唤起桌面端定位到原消息",
+      "drawer.openWeb": "网页打开",
+      "drawer.openWebTip": "在浏览器打开原消息",
+      "drawer.actionReply": "待回复",
+      "drawer.actionTask": "任务",
+      "drawer.actionWaiting": "等待对方",
+      "drawer.actionSnooze": "延后",
+      "drawer.actionDone": "已完成",
+      "drawer.replyTip": "移回待回复列表",
+      "drawer.taskTip": "转为任务（回复消息不会误关）",
+      "drawer.waitingTip": "标为等待对方答复",
+      "drawer.snoozeTip": "选择延后提醒时间",
+      "drawer.doneTip": "标为已完成并归档",
+      "snooze.plus2h": "+2 小时",
+      "snooze.plus2hTip": "2 小时后回到列表",
+      "snooze.plus4h": "+4 小时",
+      "snooze.plus4hTip": "4 小时后回到列表",
+      "snooze.tomorrow": "明早 9:00",
+      "snooze.tomorrowTip": "明早 9:00 回到列表",
+      "snooze.soon": "即将恢复",
+      "snooze.inMinutes": "{n}分钟后",
+      "snooze.inHours": "{n}小时后",
+      "snooze.inDays": "{n}天后",
+      "drawer.tagPlaceholder": "标签…",
+      "drawer.tagAria": "标签",
+      "drawer.highPriority": "高优先级",
+      "drawer.highPriorityTip": "切换高优先级置顶",
+      "drawer.notePlaceholder": "添加私密备注（⌘/Ctrl + Enter 保存）…",
+      "drawer.noteAria": "私密备注",
+      "settings.title": "设置",
+      "settings.tabEmoji": "Emoji 规则",
+      "settings.tabFilters": "过滤与超时",
+      "settings.closeAria": "关闭设置",
+      "settings.colEmoji": "Emoji 名称",
+      "settings.colEmojiTip": "Mattermost 表情名，不含冒号，如 pushpin 或公司自定义表情",
+      "settings.colAction": "触发动作",
+      "settings.colActionTip": "给任意消息贴该 Emoji 后执行的动作",
+      "settings.colTag": "标签",
+      "settings.colTagTip": "可选，自动给卡片打上的标签",
+      "settings.colPriority": "优先级",
+      "settings.colPriorityTip": "可选，设为高优先级置顶",
+      "settings.colHours": "延后(小时)",
+      "settings.colHoursTip": "仅动作选「延后」时生效",
+      "settings.emojiPlaceholder": "如 pushpin / rocket",
+      "settings.tagPlaceholder": "可选",
+      "settings.deleteRuleTip": "删除此规则",
+      "settings.addRule": "+ 添加规则",
+      "settings.addRuleTip": "新增一条 Emoji 触发规则",
+      "settings.vipUsers": "VIP 用户",
+      "settings.vipUsersTip": "来自这些用户名的消息会自动标为高优先级置顶",
+      "settings.vipChannels": "VIP 频道",
+      "settings.vipChannelsTip": "这些频道中提及你的消息会自动标为高优先级",
+      "settings.mutedChannels": "静音频道",
+      "settings.mutedChannelsTip": "忽略这些频道的广播噪音（直接 @你仍会提醒）",
+      "settings.keywords": "额外关键词",
+      "settings.keywordsTip": "消息包含这些关键词时自动进入待回复列表",
+      "settings.politeClosings": "礼貌结束语",
+      "settings.politeClosingsTip": "如「好的」「收到」等简短礼貌回复不会重新触发待回复",
+      "settings.chipPlaceholder": "输入后按 Enter 添加",
+      "settings.chipRemove": "移除",
+      "settings.chipRemoveAria": "移除 {value}",
+      "settings.ignoreBots": "忽略机器人",
+      "settings.ignoreBotsTip": "过滤 Bot 账号发送的自动通知消息",
+      "settings.waitingTimeout": "等待超时 (小时)",
+      "settings.waitingTimeoutTip": "处于「等待对方」超过该小时数后标橙提醒跟进",
+      "settings.fyiArchiveDays": "仅知悉归档 (天)",
+      "settings.fyiArchiveDaysTip": "「仅知悉」中的广播消息超过该天数自动归档",
+      "settings.defaultSnooze": "默认延后 (小时)",
+      "settings.defaultSnoozeTip": "按 s 或点击快捷延后按钮时的默认延后小时数",
+      "emojiAction.task": "转为任务",
+      "emojiAction.done": "标为已完成",
+      "emojiAction.waiting": "等待对方",
+      "emojiAction.snooze": "延后提醒",
+      "emojiAction.reply": "拉回待回复",
+      "emojiAction.fyi": "降为仅知悉",
+      "emojiAction.ignore": "忽略归档",
+      "priority.normal": "普通",
+      "priority.high": "高",
+      "guide.title": "用法与快捷键",
+      "guide.closeAria": "关闭用法说明",
+      "guide.shortcutsHeading": "键盘快捷键",
+      "guide.emojiHeading": "当前 Emoji 遥控",
+      "guide.editRules": "自定义规则 →",
+      "guide.editRulesTip": "打开设置自定义 Emoji 规则",
+      "guide.emojiEmpty": "暂未配置 Emoji 规则",
+      "guide.snoozeHours": "延后 {n} 小时",
+      "guide.highBadge": "高优",
+      "shortcut.move": "上下选择",
+      "shortcut.openDetail": "查看详情",
+      "shortcut.openMm": "在 Mattermost 打开",
+      "shortcut.toTask": "转为任务",
+      "shortcut.toWaiting": "标为等待对方",
+      "shortcut.snooze": "延后提醒",
+      "shortcut.toDone": "标为已完成",
+      "shortcut.search": "聚焦搜索",
+      "shortcut.switchView": "切换视图",
+      "shortcut.close": "关闭面板",
+      "common.close": "关闭",
+      "common.cancel": "取消",
+      "common.save": "保存",
+      "toast.settingsSaved": "已保存设置",
+      "error.requestFailed": "请求失败 ({status})",
+      "time.justNow": "刚刚",
+      "time.minutes": "{n}分钟",
+      "time.hours": "{n}小时",
+      "time.days": "{n}天",
+      "time.dateClock": "{month}月{day}日 {hm}"
+    }
+  };
+
+  function normalizeLocale(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    const lower = raw.trim().toLowerCase();
+    if (lower === "ja" || lower.startsWith("ja-")) return "ja";
+    if (lower === "zh" || lower.startsWith("zh-")) return "zh";
+    if (lower === "en" || lower.startsWith("en-")) return "en";
+    return null;
+  }
+
+  function detectInitialLocale() {
+    try {
+      const param = new URLSearchParams(window.location.search).get("lang");
+      const fromUrl = normalizeLocale(param);
+      if (fromUrl) return fromUrl;
+    } catch {
+      // ignore URL parsing errors
+    }
+    try {
+      const fromStorage = normalizeLocale(window.localStorage.getItem(STORAGE_KEY));
+      if (fromStorage) return fromStorage;
+    } catch {
+      // ignore storage errors
+    }
+    const nav =
+      (Array.isArray(navigator.languages) && navigator.languages[0]) ||
+      navigator.language ||
+      "";
+    const lower = String(nav).toLowerCase();
+    if (lower.startsWith("ja")) return "ja";
+    if (lower.startsWith("zh")) return "zh";
+    return "en";
+  }
+
+  let currentLocale = detectInitialLocale();
+  const listeners = [];
+
+  function t(key, vars) {
+    const table = MESSAGES[currentLocale] || MESSAGES.en;
+    const raw = table[key] ?? MESSAGES.en[key] ?? key;
+    if (!vars) return raw;
+    return raw.replace(/\{(\w+)\}/g, (_, name) => (vars[name] === undefined || vars[name] === null ? "" : String(vars[name])));
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function formatRelativeAge(tsMs) {
+    if (!tsMs) return { text: "", tone: "" };
+    const diffMs = Math.max(0, Date.now() - tsMs);
+    const mins = Math.floor(diffMs / 60000);
+    const hours = diffMs / 3600000;
+    let text;
+    if (mins < 1) text = t("time.justNow");
+    else if (mins < 60) text = t("time.minutes", { n: mins });
+    else if (hours < 24) text = t("time.hours", { n: Math.floor(hours) });
+    else text = t("time.days", { n: Math.floor(hours / 24) });
+
+    let tone = "";
+    if (hours >= 48) tone = "age-red";
+    else if (hours >= 24) tone = "age-orange";
+    else if (hours >= 4) tone = "age-amber";
+    return { text, tone };
+  }
+
+  function formatSnoozeRemaining(untilMs) {
+    if (!untilMs) return "";
+    const diffMs = untilMs - Date.now();
+    if (diffMs <= 0) return t("snooze.soon");
+    const mins = Math.ceil(diffMs / 60000);
+    if (mins < 60) return t("snooze.inMinutes", { n: mins });
+    const hours = Math.round(mins / 60);
+    if (hours < 24) return t("snooze.inHours", { n: hours });
+    return t("snooze.inDays", { n: Math.round(hours / 24) });
+  }
+
+  function formatClock(tsMs) {
+    if (!tsMs) return "";
+    const d = new Date(tsMs);
+    const now = new Date();
+    const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (sameDay) return hm;
+    return t("time.dateClock", {
+      month: d.getMonth() + 1,
+      monthShort: MONTHS_EN[d.getMonth()],
+      day: d.getDate(),
+      hm,
+    });
+  }
+
+  function formatExactTime(tsMs) {
+    if (!tsMs) return "";
+    const d = new Date(tsMs);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  function applyDOM(root = document) {
+    document.documentElement.lang = HTML_LANG[currentLocale] || "en";
+    document.title = t("page.title");
+
+    for (const el of root.querySelectorAll("[data-i18n]")) {
+      el.textContent = t(el.getAttribute("data-i18n"));
+    }
+    for (const el of root.querySelectorAll("[data-i18n-placeholder]")) {
+      el.placeholder = t(el.getAttribute("data-i18n-placeholder"));
+    }
+    for (const el of root.querySelectorAll("[data-i18n-tip]")) {
+      el.setAttribute("data-tip", t(el.getAttribute("data-i18n-tip")));
+    }
+    for (const el of root.querySelectorAll("[data-i18n-aria]")) {
+      el.setAttribute("aria-label", t(el.getAttribute("data-i18n-aria")));
+    }
+    for (const btn of root.querySelectorAll(".lang-btn[data-lang]")) {
+      const active = btn.dataset.lang === currentLocale;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+  }
+
+  function setLocale(next, options = {}) {
+    const normalized = normalizeLocale(next);
+    if (!normalized) return currentLocale;
+    const changed = normalized !== currentLocale;
+    currentLocale = normalized;
+
+    if (options.persist !== false) {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, normalized);
+      } catch {
+        // ignore storage errors
+      }
+      try {
+        const url = new URL(window.location.href);
+        if (url.searchParams.has("lang")) {
+          url.searchParams.set("lang", normalized);
+          window.history.replaceState(null, "", url.toString());
+        }
+      } catch {
+        // ignore history errors
+      }
+    }
+
+    applyDOM();
+    if (changed) {
+      for (const fn of listeners) fn(currentLocale);
+    }
+    return currentLocale;
+  }
+
+  function onChange(fn) {
+    if (typeof fn === "function") listeners.push(fn);
+  }
+
+  window.MMI18n = {
+    SUPPORTED,
+    getLocale: () => currentLocale,
+    setLocale,
+    onChange,
+    t,
+    applyDOM,
+    formatRelativeAge,
+    formatSnoozeRemaining,
+    formatClock,
+    formatExactTime,
+  };
+})();

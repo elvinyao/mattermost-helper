@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mattermost Helper</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234f5bd5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='4'/%3E%3Cpath d='M3 13h5l2 3h4l2-3h5'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/i18n.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="rail" data-i18n-aria="aria.sidebar" aria-label="侧边栏">
+      <div class="rail-header">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="2.5" width="15" height="15" rx="3.5"/>
+            <path d="M2.5 11.5h4.2l1.6 2.2h3.4l1.6-2.2h4.2"/>
+          </svg>
+          <span class="brand-name" data-i18n="brand.inbox">收件箱</span>
+        </div>
+        <div class="rail-status">
+          <span id="sync-pill" class="status-pill" data-status="connecting" data-tip="正在连接 Mattermost…" data-tip-pos="bottom" tabindex="0" aria-label="连接中">
+            <span id="sync-dot" class="status-dot" aria-hidden="true"></span>
+            <span id="sync-text" class="status-text">连接中</span>
+          </span>
+          <button id="sync-btn" class="icon-btn" type="button" data-i18n-tip="sync.nowTip" data-i18n-aria="sync.nowTip" data-tip="立即同步 Mattermost 消息" data-tip-pos="bottom" aria-label="立即同步 Mattermost 消息">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 0 1-9.4 3.9M2.5 8a5.5 5.5 0 0 1 9.4-3.9"/>
+              <path d="M12.5 1.8v2.5H10M3.5 14.2v-2.5H6"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <nav class="nav-list" data-i18n-aria="aria.views" aria-label="消息视图">
+        <button class="nav-item active" type="button" data-state="reply" data-i18n-tip="nav.replyTip" data-tip="DM、@我、已参与 Thread 的新回复" data-tip-kbd="1" data-tip-pos="right">
+          <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6.5 4.5 2.5 8l4 3.5"/>
+            <path d="M3 8h7a3.5 3.5 0 0 1 3.5 3.5V13"/>
+          </svg>
+          <span class="nav-label" data-i18n="nav.reply">待回复</span>
+          <span class="nav-count" data-count="reply"></span>
+        </button>
+        <button class="nav-item" type="button" data-state="task" data-i18n-tip="nav.taskTip" data-tip="需要花时间处理的事项（回复消息不会误关）" data-tip-kbd="2" data-tip-pos="right">
+          <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="2.5" width="11" height="11" rx="2.5"/>
+            <path d="m5.5 8 1.8 1.8 3.2-3.6"/>
+          </svg>
+          <span class="nav-label" data-i18n="nav.task">任务</span>
+          <span class="nav-count" data-count="task"></span>
+        </button>
+        <button class="nav-item" type="button" data-state="waiting" data-i18n-tip="nav.waitingTip" data-tip="等待对方答复，超时会标橙提醒" data-tip-kbd="3" data-tip-pos="right">
+          <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="5.5"/>
+            <path d="M8 5v3.2l2.2 1.3"/>
+          </svg>
+          <span class="nav-label" data-i18n="nav.waiting">等待对方</span>
+          <span class="nav-count" data-count="waiting"></span>
+        </button>
+        <button class="nav-item" type="button" data-state="fyi" data-i18n-tip="nav.fyiTip" data-tip="@all / @channel / @here 广播通知" data-tip-kbd="4" data-tip-pos="right">
+          <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 4.5h10M3 8h10M3 11.5h6"/>
+          </svg>
+          <span class="nav-label" data-i18n="nav.fyi">仅知悉</span>
+          <span class="nav-count" data-count="fyi"></span>
+        </button>
+        <button class="nav-item" type="button" data-state="snoozed" data-i18n-tip="nav.snoozedTip" data-tip="暂时隐藏，到点自动回到原列表" data-tip-kbd="5" data-tip-pos="right">
+          <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12.8 9.8A5.3 5.3 0 0 1 6.2 3.2a5.5 5.5 0 1 0 6.6 6.6Z"/>
+          </svg>
+          <span class="nav-label" data-i18n="nav.snoozed">已延后</span>
+          <span class="nav-count" data-count="snoozed"></span>
+        </button>
+        <button class="nav-item" type="button" data-state="done" data-i18n-tip="nav.doneTip" data-tip="已回复闭环或归档的消息" data-tip-kbd="6" data-tip-pos="right">
+          <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="5.5"/>
+            <path d="m5.6 8.1 1.6 1.6 3.2-3.4"/>
+          </svg>
+          <span class="nav-label" data-i18n="nav.done">已完成</span>
+          <span class="nav-count" data-count="done"></span>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <div class="lang-switcher" role="group" data-i18n-aria="aria.langSwitcher" aria-label="切换语言">
+          <button class="lang-btn" type="button" data-lang="ja" aria-pressed="false">日本語</button>
+          <button class="lang-btn" type="button" data-lang="en" aria-pressed="false">EN</button>
+          <button class="lang-btn" type="button" data-lang="zh" aria-pressed="false">中文</button>
+        </div>
+        <div class="rail-footer-actions">
+          <button id="settings-btn" class="rail-footer-btn" type="button" data-i18n-tip="footer.settingsTip" data-i18n-aria="footer.settings" data-tip="自定义 Emoji 触发规则与降噪过滤" data-tip-pos="top" aria-label="设置">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.2"/>
+              <path d="M13.2 8a5.2 5.2 0 0 0-.1-.9l1.3-1-.9-1.6-1.5.5a5 5 0 0 0-1.5-.9L10.2 2.5H8.3l-.3 1.6a5 5 0 0 0-1.5.9L5 4.5l-.9 1.6 1.3 1a5 5 0 0 0 0 1.8l-1.3 1 .9 1.6 1.5-.5a5 5 0 0 0 1.5.9l.3 1.6h1.9l.3-1.6a5 5 0 0 0 1.5-.9l1.5.5.9-1.6-1.3-1c.1-.3.1-.6.1-.9Z"/>
+            </svg>
+            <span data-i18n="footer.settings">设置</span>
+          </button>
+          <button id="shortcuts-btn" class="rail-footer-btn" type="button" data-i18n-tip="footer.guideTip" data-i18n-aria="guide.title" data-tip="查看快捷键与当前 Emoji 遥控规则" data-tip-kbd="?" data-tip-pos="top" aria-label="用法与快捷键">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="5.5"/>
+              <path d="M6.4 6.3a1.7 1.7 0 0 1 3.1.9c0 1.1-1.5 1.3-1.5 2.2"/>
+              <path d="M8 11.4h.01"/>
+            </svg>
+            <span data-i18n="footer.guide">用法</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <main class="list-pane">
+        <header class="topbar">
+          <div class="search-wrap">
+            <svg class="search-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.5"/>
+              <path d="m10.5 10.5 3 3"/>
+            </svg>
+            <input id="search-input" class="search-input" type="search" data-i18n-placeholder="search.placeholder" data-i18n-aria="search.aria" placeholder="搜索发件人、频道、内容或标签…" autocomplete="off" spellcheck="false" aria-label="搜索消息">
+            <kbd id="search-kbd" class="kbd-hint" data-i18n-tip="search.focusTip" data-tip="按 / 快速聚焦搜索" data-tip-pos="bottom">/</kbd>
+            <button id="search-clear" class="icon-btn hidden" type="button" data-i18n-tip="search.clearTip" data-i18n-aria="search.clearTip" data-tip="清除搜索" data-tip-pos="bottom" aria-label="清除搜索">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                <path d="m4.5 4.5 7 7m0-7-7 7"/>
+              </svg>
+            </button>
+          </div>
+          <button id="clear-fyi-btn" class="quiet-btn hidden" type="button" data-i18n="list.clearFyi" data-i18n-tip="list.clearFyiTip" data-tip="将当前所有仅知悉通知一键归档" data-tip-pos="bottom">清空全部</button>
+        </header>
+
+        <div id="item-list" class="item-list" role="listbox" data-i18n-aria="aria.itemList" aria-label="消息列表"></div>
+        <div id="empty-state" class="empty-state hidden" data-i18n="list.empty">暂无待处理消息</div>
+      </main>
+
+      <aside id="drawer" class="drawer hidden" data-i18n-aria="aria.drawer" aria-label="消息详情">
+        <div class="drawer-header">
+          <div class="drawer-top-row">
+            <div class="drawer-meta">
+              <span id="drawer-channel" class="meta-text"></span>
+              <span id="drawer-time" class="meta-text"></span>
+            </div>
+            <button id="drawer-close" class="icon-btn" type="button" data-i18n-tip="drawer.closeTip" data-i18n-aria="drawer.closeTip" data-tip="关闭详情" data-tip-kbd="Esc" data-tip-pos="bottom" aria-label="关闭详情">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                <path d="m4.5 4.5 7 7m0-7-7 7"/>
+              </svg>
+            </button>
+          </div>
+
+          <input id="drawer-title" class="drawer-title-input" type="text" maxlength="300" data-i18n-placeholder="drawer.titlePlaceholder" data-i18n-aria="drawer.titleAria" placeholder="点击编辑事项标题…" aria-label="事项标题">
+
+          <div class="drawer-links">
+            <a id="link-app" class="link-btn hidden" rel="noopener noreferrer" data-i18n-tip="drawer.openAppTip" data-tip="用 mattermost:// 唤起桌面端定位到原消息" data-tip-pos="bottom">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5"/>
+                <path d="M9 2.5h4.5V7M13.2 2.8 7.5 8.5"/>
+              </svg>
+              <span data-i18n="drawer.openApp">客户端打开</span>
+            </a>
+            <a id="link-web" class="link-btn hidden" target="_blank" rel="noopener noreferrer" data-i18n-tip="drawer.openWebTip" data-tip="在浏览器打开原消息" data-tip-pos="bottom">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.5"/>
+                <path d="M2.8 8h10.4M8 2.5c1.6 1.5 2.4 3.4 2.4 5.5S9.6 12 8 13.5M8 2.5C6.4 4 5.6 5.9 5.6 8S6.4 12 8 13.5"/>
+              </svg>
+              <span data-i18n="drawer.openWeb">网页打开</span>
+            </a>
+          </div>
+
+          <div class="drawer-actions">
+            <button class="state-btn" type="button" data-action="reply" data-i18n="drawer.actionReply" data-i18n-tip="drawer.replyTip" data-tip="移回待回复列表">待回复</button>
+            <button class="state-btn" type="button" data-action="task" data-i18n="drawer.actionTask" data-i18n-tip="drawer.taskTip" data-tip="转为任务（回复消息不会误关）" data-tip-kbd="t">任务</button>
+            <button class="state-btn" type="button" data-action="waiting" data-i18n="drawer.actionWaiting" data-i18n-tip="drawer.waitingTip" data-tip="标为等待对方答复" data-tip-kbd="w">等待对方</button>
+            <button id="drawer-snooze-toggle" class="state-btn" type="button" data-action="snooze-menu" data-i18n="drawer.actionSnooze" data-i18n-tip="drawer.snoozeTip" data-tip="选择延后提醒时间" data-tip-kbd="s">延后</button>
+            <button class="state-btn" type="button" data-action="done" data-i18n="drawer.actionDone" data-i18n-tip="drawer.doneTip" data-tip="标为已完成并归档" data-tip-kbd="e">已完成</button>
+          </div>
+
+          <div id="snooze-bar" class="snooze-bar hidden">
+            <button class="chip-btn" type="button" data-snooze="2" data-i18n="snooze.plus2h" data-i18n-tip="snooze.plus2hTip" data-tip="2 小时后回到列表">+2 小时</button>
+            <button class="chip-btn" type="button" data-snooze="4" data-i18n="snooze.plus4h" data-i18n-tip="snooze.plus4hTip" data-tip="4 小时后回到列表">+4 小时</button>
+            <button class="chip-btn" type="button" data-snooze="tomorrow" data-i18n="snooze.tomorrow" data-i18n-tip="snooze.tomorrowTip" data-tip="明早 9:00 回到列表">明早 9:00</button>
+          </div>
+        </div>
+
+        <div id="drawer-messages" class="drawer-messages"></div>
+
+        <div class="drawer-footer">
+          <div class="drawer-props">
+            <input id="drawer-tag" class="prop-input" type="text" maxlength="64" data-i18n-placeholder="drawer.tagPlaceholder" data-i18n-aria="drawer.tagAria" placeholder="标签…" aria-label="标签">
+            <button id="drawer-priority" class="prop-toggle" type="button" aria-pressed="false" data-i18n-tip="drawer.highPriorityTip" data-tip="切换高优先级置顶">
+              <span class="priority-dot" aria-hidden="true"></span>
+              <span data-i18n="drawer.highPriority">高优先级</span>
+            </button>
+          </div>
+          <textarea id="drawer-note" class="note-input" rows="2" maxlength="10000" data-i18n-placeholder="drawer.notePlaceholder" data-i18n-aria="drawer.noteAria" placeholder="添加私密备注（⌘/Ctrl + Enter 保存）…" aria-label="私密备注"></textarea>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" data-i18n-aria="settings.title" aria-label="设置">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-tabs" role="tablist">
+          <button class="tab-btn active" type="button" role="tab" data-tab="emoji" aria-selected="true" data-i18n="settings.tabEmoji">Emoji 规则</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="filters" aria-selected="false" data-i18n="settings.tabFilters">过滤与超时</button>
+        </div>
+        <button id="settings-close" class="icon-btn" type="button" data-i18n-tip="common.close" data-i18n-aria="settings.closeAria" data-tip="关闭" data-tip-kbd="Esc" data-tip-pos="bottom" aria-label="关闭设置">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="m4.5 4.5 7 7m0-7-7 7"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <section id="tab-emoji" class="tab-panel">
+          <table class="rules-table">
+            <thead>
+              <tr>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colEmoji" data-i18n-tip="settings.colEmojiTip" data-tip="Mattermost 表情名，不含冒号，如 pushpin 或公司自定义表情">Emoji 名称</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colAction" data-i18n-tip="settings.colActionTip" data-tip="给任意消息贴该 Emoji 后执行的动作">触发动作</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colTag" data-i18n-tip="settings.colTagTip" data-tip="可选，自动给卡片打上的标签">标签</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colPriority" data-i18n-tip="settings.colPriorityTip" data-tip="可选，设为高优先级置顶">优先级</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colHours" data-i18n-tip="settings.colHoursTip" data-tip="仅动作选「延后」时生效">延后(小时)</span></th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="emoji-rules-body"></tbody>
+          </table>
+          <button id="add-rule-btn" class="quiet-btn add-rule-btn" type="button" data-i18n="settings.addRule" data-i18n-tip="settings.addRuleTip" data-tip="新增一条 Emoji 触发规则">+ 添加规则</button>
+        </section>
+
+        <section id="tab-filters" class="tab-panel hidden">
+          <div class="field-stack">
+            <div class="field-row">
+              <label class="field-label" for="input-vip-users"><span class="tip-cue" data-i18n="settings.vipUsers" data-i18n-tip="settings.vipUsersTip" data-tip="来自这些用户名的消息会自动标为高优先级置顶">VIP 用户</span></label>
+              <div id="chip-vip-users" class="chip-box" data-field="vip_users"></div>
+            </div>
+            <div class="field-row">
+              <label class="field-label" for="input-vip-channels"><span class="tip-cue" data-i18n="settings.vipChannels" data-i18n-tip="settings.vipChannelsTip" data-tip="这些频道中提及你的消息会自动标为高优先级">VIP 频道</span></label>
+              <div id="chip-vip-channels" class="chip-box" data-field="vip_channels"></div>
+            </div>
+            <div class="field-row">
+              <label class="field-label" for="input-muted-channels"><span class="tip-cue" data-i18n="settings.mutedChannels" data-i18n-tip="settings.mutedChannelsTip" data-tip="忽略这些频道的广播噪音（直接 @你仍会提醒）">静音频道</span></label>
+              <div id="chip-muted-channels" class="chip-box" data-field="muted_channels"></div>
+            </div>
+            <div class="field-row">
+              <label class="field-label" for="input-keywords"><span class="tip-cue" data-i18n="settings.keywords" data-i18n-tip="settings.keywordsTip" data-tip="消息包含这些关键词时自动进入待回复列表">额外关键词</span></label>
+              <div id="chip-keywords" class="chip-box" data-field="keywords"></div>
+            </div>
+            <div class="field-row">
+              <label class="field-label" for="input-polite-closings"><span class="tip-cue" data-i18n="settings.politeClosings" data-i18n-tip="settings.politeClosingsTip" data-tip="如「好的」「收到」等简短礼貌回复不会重新触发待回复">礼貌结束语</span></label>
+              <div id="chip-polite-closings" class="chip-box" data-field="polite_closings"></div>
+            </div>
+          </div>
+
+          <div class="filter-controls">
+            <label class="toggle-field">
+              <span class="tip-cue" data-i18n="settings.ignoreBots" data-i18n-tip="settings.ignoreBotsTip" data-tip="过滤 Bot 账号发送的自动通知消息">忽略机器人</span>
+              <input id="set-ignore-bots" type="checkbox">
+            </label>
+            <label class="num-field">
+              <span class="tip-cue" data-i18n="settings.waitingTimeout" data-i18n-tip="settings.waitingTimeoutTip" data-tip="处于「等待对方」超过该小时数后标橙提醒跟进">等待超时 (小时)</span>
+              <input id="set-waiting-hours" type="number" min="1" max="2160">
+            </label>
+            <label class="num-field">
+              <span class="tip-cue" data-i18n="settings.fyiArchiveDays" data-i18n-tip="settings.fyiArchiveDaysTip" data-tip="「仅知悉」中的广播消息超过该天数自动归档">仅知悉归档 (天)</span>
+              <input id="set-fyi-days" type="number" min="1" max="365">
+            </label>
+            <label class="num-field">
+              <span class="tip-cue" data-i18n="settings.defaultSnooze" data-i18n-tip="settings.defaultSnoozeTip" data-tip="按 s 或点击快捷延后按钮时的默认延后小时数">默认延后 (小时)</span>
+              <input id="set-snooze-hours" type="number" min="1" max="720">
+            </label>
+          </div>
+        </section>
+      </div>
+
+      <div class="modal-footer">
+        <span id="settings-error" class="form-error hidden"></span>
+        <div class="modal-footer-actions">
+          <button id="settings-cancel" class="quiet-btn" type="button" data-i18n="common.cancel">取消</button>
+          <button id="settings-save" class="primary-btn" type="button" data-i18n="common.save">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" data-i18n-aria="guide.title" aria-label="用法与快捷键">
+    <div class="modal modal-guide">
+      <div class="modal-header">
+        <span class="modal-title" data-i18n="guide.title">用法与快捷键</span>
+        <button id="shortcuts-close" class="icon-btn" type="button" data-i18n-tip="common.close" data-i18n-aria="guide.closeAria" data-tip="关闭" data-tip-kbd="Esc" data-tip-pos="bottom" aria-label="关闭用法说明">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="m4.5 4.5 7 7m0-7-7 7"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="guide-layout">
+          <section class="guide-section" data-i18n-aria="guide.shortcutsHeading" aria-label="键盘快捷键">
+            <div class="guide-head">
+              <span class="guide-title" data-i18n="guide.shortcutsHeading">键盘快捷键</span>
+            </div>
+            <div class="shortcuts-list">
+              <div class="shortcut-row"><span data-i18n="shortcut.move">上下选择</span><span><kbd>j</kbd><kbd>k</kbd></span></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.openDetail">查看详情</span><kbd>Enter</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.openMm">在 Mattermost 打开</span><kbd>o</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.toTask">转为任务</span><kbd>t</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.toWaiting">标为等待对方</span><kbd>w</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.snooze">延后提醒</span><kbd>s</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.toDone">标为已完成</span><kbd>e</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.search">聚焦搜索</span><kbd>/</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.switchView">切换视图</span><kbd>1–6</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.close">关闭面板</span><kbd>Esc</kbd></div>
+            </div>
+          </section>
+
+          <section class="guide-section" data-i18n-aria="guide.emojiHeading" aria-label="当前 Emoji 遥控">
+            <div class="guide-head">
+              <span class="guide-title" data-i18n="guide.emojiHeading">当前 Emoji 遥控</span>
+              <button id="guide-open-settings" class="guide-link-btn" type="button" data-i18n="guide.editRules" data-i18n-tip="guide.editRulesTip" data-tip="打开设置自定义 Emoji 规则">自定义规则 →</button>
+            </div>
+            <div id="guide-emoji-list" class="guide-emoji-list"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <div id="tooltip" class="tooltip hidden" role="tooltip"></div>
+</body>
+</html>

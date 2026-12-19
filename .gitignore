@@ -1,0 +1,21 @@
+# Build outputs & desktop binaries
+dist/
+build/bin/
+*.exe
+
+# Local runtime data & secrets
+data/
+.env
+*.db
+*.db-wal
+*.db-shm
+
+# Archived Python caches
+bak/python/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# OS metadata
+.DS_Store
