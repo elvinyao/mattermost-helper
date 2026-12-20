@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"mattermost-helper/internal/config"
+	"mattermost-helper/internal/mm"
 	"mattermost-helper/internal/store"
 	syncmgr "mattermost-helper/internal/sync"
 )
@@ -31,7 +33,9 @@ type fakeSync struct {
 		unitKey string
 		text    string
 	}
-	replyFn func(ctx context.Context, unitKey, text string) (*ReplyResult, error)
+	replyFn         func(ctx context.Context, unitKey, text string) (*ReplyResult, error)
+	loadThreadCalls []string
+	loadThreadFn    func(ctx context.Context, unitKey string) ([]store.Message, error)
 }
 
 func newFakeSync() *fakeSync {
@@ -80,6 +84,20 @@ func (f *fakeSync) ReplyToItem(ctx context.Context, unitKey, text string) (*Repl
 	}
 	return &ReplyResult{
 		PostID: "post-reply-1",
+	}, nil
+}
+
+func (f *fakeSync) LoadFullThread(ctx context.Context, unitKey string) ([]store.Message, error) {
+	f.mu.Lock()
+	f.loadThreadCalls = append(f.loadThreadCalls, unitKey)
+	fn := f.loadThreadFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, unitKey)
+	}
+	return []store.Message{
+		{PostID: "p0", UnitKey: unitKey, SenderName: "Me", Text: "Checking CI now.", IsMe: true},
+		{PostID: "p1", UnitKey: unitKey, SenderName: "Alice", Text: "Can we ship the patch before 5pm?", IsMe: false},
 	}, nil
 }
 
@@ -584,6 +602,43 @@ func TestReplyToItemEndpoint(t *testing.T) {
 		t.Fatalf("expected 502 for generic upstream error, got %d", rec.Code)
 	}
 
+	// Hardened error code mapping: OutcomeUnknownError -> 504, PermissionError -> 403, RateLimitError -> 429
+	te.sync.replyFn = func(_ context.Context, _, _ string) (*ReplyResult, error) {
+		return nil, fmt.Errorf("post write interrupted: %w", &mm.OutcomeUnknownError{Message: "connection reset after sending reply"})
+	}
+	rec504 := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/reply", map[string]any{"message": "hello"})
+	if rec504.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 for OutcomeUnknownError, got %d (%s)", rec504.Code, rec504.Body.String())
+	}
+	m504 := decodeMap(t, rec504)
+	if m504["code"] != "outcome_unknown" || m504["error"] == "" {
+		t.Fatalf("unexpected 504 body: %+v", m504)
+	}
+
+	te.sync.replyFn = func(_ context.Context, _, _ string) (*ReplyResult, error) {
+		return nil, &mm.PermissionError{StatusCode: 403, Message: "cannot post to archived channel"}
+	}
+	rec403 := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/reply", map[string]any{"message": "hello"})
+	if rec403.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for PermissionError, got %d (%s)", rec403.Code, rec403.Body.String())
+	}
+	m403 := decodeMap(t, rec403)
+	if m403["code"] != "permission_denied" || m403["error"] == "" {
+		t.Fatalf("unexpected 403 body: %+v", m403)
+	}
+
+	te.sync.replyFn = func(_ context.Context, _, _ string) (*ReplyResult, error) {
+		return nil, &mm.RateLimitError{StatusCode: 429, RetryAfter: 2500 * time.Millisecond, Message: "too many requests"}
+	}
+	rec429 := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/reply", map[string]any{"message": "hello"})
+	if rec429.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for RateLimitError, got %d (%s)", rec429.Code, rec429.Body.String())
+	}
+	m429 := decodeMap(t, rec429)
+	if m429["code"] != "rate_limited" || m429["retry_after_sec"] != float64(3) || rec429.Header().Get("Retry-After") != "3" {
+		t.Fatalf("unexpected 429 body/headers: body=%+v Retry-After=%q", m429, rec429.Header().Get("Retry-After"))
+	}
+
 	// Success with matched trigger rule
 	item, _ := te.db.GetItem("dm:ch-alice")
 	item.State = "task"
@@ -623,6 +678,274 @@ func TestReplyToItemEndpoint(t *testing.T) {
 	teNil := setupTestRouter(t, func(cfg *RouterConfig) { cfg.Sync = nil })
 	if recNil := doReq(t, teNil.handler, http.MethodPost, "/api/items/dm:ch-alice/reply", map[string]any{"message": "hi"}); recNil.Code != http.StatusConflict {
 		t.Fatalf("expected 409 when Sync is nil, got %d", recNil.Code)
+	}
+}
+
+func TestLoadFullThreadEndpoint(t *testing.T) {
+	te := setupTestRouter(t, nil)
+
+	// Success with escaped unit_key
+	te.sync.loadThreadFn = func(_ context.Context, unitKey string) ([]store.Message, error) {
+		if unitKey != "dm:ch-alice" {
+			t.Fatalf("unexpected unitKey: %q", unitKey)
+		}
+		return []store.Message{
+			{PostID: "p-old", UnitKey: unitKey, SenderName: "Alice", Text: "Earlier context", CreateAt: 1000},
+			{PostID: "p0", UnitKey: unitKey, SenderName: "Me", Text: "Checking CI now.", CreateAt: 2000, IsMe: true},
+			{PostID: "p1", UnitKey: unitKey, SenderName: "Alice", Text: "Can we ship before 5pm?", CreateAt: 3000},
+		}, nil
+	}
+	rec := doReq(t, te.handler, http.MethodPost, "/api/items/dm%3Ach-alice/load-thread", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for load-thread, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Messages []store.Message `json:"messages"`
+		Count    int             `json:"count"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal load-thread: %v", err)
+	}
+	if resp.Count != 3 || len(resp.Messages) != 3 || resp.Messages[0].PostID != "p-old" {
+		t.Fatalf("unexpected load-thread response: %+v", resp)
+	}
+
+	// Nil messages slice normalizes to empty JSON array
+	te.sync.loadThreadFn = func(_ context.Context, _ string) ([]store.Message, error) {
+		return nil, nil
+	}
+	recEmpty := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/load-thread", nil)
+	if recEmpty.Code != http.StatusOK || !strings.Contains(recEmpty.Body.String(), `"messages":[]`) {
+		t.Fatalf("expected empty JSON array, got %d %s", recEmpty.Code, recEmpty.Body.String())
+	}
+
+	// Error mappings: 404, 409, 403, 429, 502
+	te.sync.loadThreadFn = func(_ context.Context, _ string) ([]store.Message, error) {
+		return nil, syncmgr.ErrNotFound
+	}
+	if r := doReq(t, te.handler, http.MethodPost, "/api/items/missing:1/load-thread", nil); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", r.Code)
+	}
+
+	te.sync.loadThreadFn = func(_ context.Context, _ string) ([]store.Message, error) {
+		return nil, syncmgr.ErrNotConnected
+	}
+	if r := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/load-thread", nil); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d", r.Code)
+	}
+
+	te.sync.loadThreadFn = func(_ context.Context, _ string) ([]store.Message, error) {
+		return nil, &mm.PermissionError{StatusCode: 403, Message: "forbidden channel"}
+	}
+	r403 := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/load-thread", nil)
+	if r403.Code != http.StatusForbidden {
+		t.Fatalf("expected 403, got %d", r403.Code)
+	}
+	if m := decodeMap(t, r403); m["code"] != "permission_denied" {
+		t.Fatalf("expected code=permission_denied, got %+v", m)
+	}
+
+	te.sync.loadThreadFn = func(_ context.Context, _ string) ([]store.Message, error) {
+		return nil, &mm.RateLimitError{StatusCode: 429, RetryAfter: 5 * time.Second, Message: "slow down"}
+	}
+	r429 := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/load-thread", nil)
+	if r429.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d", r429.Code)
+	}
+	if m := decodeMap(t, r429); m["code"] != "rate_limited" || m["retry_after_sec"] != float64(5) {
+		t.Fatalf("unexpected 429 payload: %+v", m)
+	}
+
+	te.sync.loadThreadFn = func(_ context.Context, _ string) ([]store.Message, error) {
+		return nil, errors.New("boom")
+	}
+	if r := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/load-thread", nil); r.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d", r.Code)
+	}
+
+	// Nil sync controller returns 409
+	teNil := setupTestRouter(t, func(cfg *RouterConfig) { cfg.Sync = nil })
+	if r := doReq(t, teNil.handler, http.MethodPost, "/api/items/dm:ch-alice/load-thread", nil); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when Sync is nil, got %d", r.Code)
+	}
+}
+
+func TestLocalhostCSRFGuardAndContentType(t *testing.T) {
+	te := setupTestRouter(t, nil)
+
+	sendCustom := func(method, target, host string, headers map[string]string, body string) *httptest.ResponseRecorder {
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, target, r)
+		if host != "" {
+			req.Host = host
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		te.handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Cross-origin / bad browser headers must be blocked with 403 csrf_blocked on state-changing routes.
+	blockedCases := []struct {
+		name    string
+		method  string
+		target  string
+		headers map[string]string
+		body    string
+	}{
+		{
+			name:    "cross-site Sec-Fetch-Site",
+			method:  http.MethodPost,
+			target:  "/api/open-url",
+			headers: map[string]string{"Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"},
+			body:    `{"url":"https://chat.example.com/pl/1"}`,
+		},
+		{
+			name:    "same-site Sec-Fetch-Site",
+			method:  http.MethodPost,
+			target:  "/api/sync",
+			headers: map[string]string{"Sec-Fetch-Site": "same-site"},
+		},
+		{
+			name:    "mismatched Origin",
+			method:  http.MethodPatch,
+			target:  "/api/items/dm:ch-alice",
+			headers: map[string]string{"Origin": "https://evil.example.com", "Content-Type": "application/json"},
+			body:    `{"state":"done"}`,
+		},
+		{
+			name:    "Origin null",
+			method:  http.MethodPost,
+			target:  "/api/items/dm:ch-alice/reply",
+			headers: map[string]string{"Origin": "null", "Content-Type": "application/json"},
+			body:    `{"message":"pwned"}`,
+		},
+		{
+			name:    "Origin empty host",
+			method:  http.MethodPut,
+			target:  "/api/connection",
+			headers: map[string]string{"Origin": "file:///etc/passwd", "Content-Type": "application/json"},
+			body:    `{"mm_url":"https://evil.example.com"}`,
+		},
+		{
+			name:    "mismatched Referer without Origin",
+			method:  http.MethodPost,
+			target:  "/api/open-url",
+			headers: map[string]string{"Referer": "https://evil.example.com/phish", "Content-Type": "application/json"},
+			body:    `{"url":"https://chat.example.com/pl/1"}`,
+		},
+		{
+			name:    "same-origin Sec-Fetch-Site but mismatched Origin",
+			method:  http.MethodPost,
+			target:  "/api/sync",
+			headers: map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": "http://127.0.0.1:9999"},
+		},
+	}
+
+	for _, tc := range blockedCases {
+		rec := sendCustom(tc.method, tc.target, "127.0.0.1:8787", tc.headers, tc.body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: expected 403, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		m := decodeMap(t, rec)
+		if m["code"] != "csrf_blocked" || m["error"] != "cross-origin request blocked" {
+			t.Fatalf("%s: unexpected CSRF response body: %+v", tc.name, m)
+		}
+	}
+	if len(te.openedURLs) != 0 || te.sync.syncCalls != 0 {
+		t.Fatalf("blocked CSRF requests must never invoke handlers: opened=%d sync=%d", len(te.openedURLs), te.sync.syncCalls)
+	}
+
+	// Allowed requests: same-origin, matching Origin (case-insensitive), Sec-Fetch-Site: none, matching Referer, no browser headers, and GET.
+	allowedCases := []struct {
+		name    string
+		method  string
+		target  string
+		host    string
+		headers map[string]string
+		body    string
+	}{
+		{
+			name:    "same-origin + matching Origin",
+			method:  http.MethodPost,
+			target:  "/api/open-url",
+			host:    "127.0.0.1:8787",
+			headers: map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": "http://127.0.0.1:8787", "Content-Type": "application/json"},
+			body:    `{"url":"https://chat.example.com/pl/1"}`,
+		},
+		{
+			name:    "case-insensitive Sec-Fetch-Site + Origin host",
+			method:  http.MethodPost,
+			target:  "/api/sync",
+			host:    "localhost:8787",
+			headers: map[string]string{"Sec-Fetch-Site": "SAME-ORIGIN", "Origin": "http://LOCALHOST:8787"},
+		},
+		{
+			name:    "Sec-Fetch-Site none",
+			method:  http.MethodPost,
+			target:  "/api/sync",
+			host:    "127.0.0.1:8787",
+			headers: map[string]string{"Sec-Fetch-Site": "none"},
+		},
+		{
+			name:    "matching Referer without Origin",
+			method:  http.MethodPatch,
+			target:  "/api/items/dm:ch-alice",
+			host:    "127.0.0.1:8787",
+			headers: map[string]string{"Referer": "http://127.0.0.1:8787/?lang=zh", "Content-Type": "application/json; charset=utf-8"},
+			body:    `{"tag":"safe"}`,
+		},
+		{
+			name:    "no browser headers (curl / local test)",
+			method:  http.MethodPost,
+			target:  "/api/open-url",
+			host:    "127.0.0.1:8787",
+			headers: map[string]string{},
+			body:    `{"url":"https://chat.example.com/pl/2"}`,
+		},
+		{
+			name:    "GET ignores cross-site headers",
+			method:  http.MethodGet,
+			target:  "/api/health",
+			host:    "127.0.0.1:8787",
+			headers: map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example.com"},
+		},
+	}
+
+	for _, tc := range allowedCases {
+		rec := sendCustom(tc.method, tc.target, tc.host, tc.headers, tc.body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Non-JSON Content-Type on POST/PUT/PATCH must return 415 Unsupported Media Type (blocks no-cors simple requests).
+	ctCases := []struct {
+		method string
+		target string
+		ct     string
+		body   string
+	}{
+		{http.MethodPost, "/api/open-url", "text/plain", `{"url":"https://chat.example.com/pl/1"}`},
+		{http.MethodPost, "/api/items/dm:ch-alice/reply", "text/plain; charset=utf-8", `{"message":"hi"}`},
+		{http.MethodPost, "/api/items/bulk-restore", "application/x-www-form-urlencoded", `{"items":[]}`},
+		{http.MethodPost, "/api/sync", "text/plain", ""},
+		{http.MethodPost, "/api/items/dm:ch-alice/load-thread", "text/plain", ""},
+		{http.MethodPost, "/api/items/bulk-clear-fyi", "application/x-www-form-urlencoded", ""},
+		{http.MethodPut, "/api/settings", "text/plain", `{}`},
+		{http.MethodPut, "/api/connection", "text/plain", `{"mm_url":"https://chat.example.com"}`},
+		{http.MethodPatch, "/api/items/dm:ch-alice", "text/plain", `{"state":"done"}`},
+	}
+	for _, tc := range ctCases {
+		rec := sendCustom(tc.method, tc.target, "127.0.0.1:8787", map[string]string{"Content-Type": tc.ct}, tc.body)
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("%s %s (%s): expected 415, got %d (%s)", tc.method, tc.target, tc.ct, rec.Code, rec.Body.String())
+		}
 	}
 }
 
@@ -1086,8 +1409,35 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 		!strings.Contains(htmlSrc, `id="set-conn-verify-ssl"`) || !strings.Contains(htmlSrc, `id="filter-chips"`) ||
 		!strings.Contains(htmlSrc, `id="due-bar"`) || !strings.Contains(htmlSrc, `id="drawer-reply"`) ||
 		!strings.Contains(htmlSrc, `id="reply-rule-preview"`) || !strings.Contains(htmlSrc, `id="drawer-reply-send"`) ||
-		!strings.Contains(htmlSrc, `id="drawer-note-toggle"`) || !strings.Contains(htmlSrc, `id="set-track-outgoing-waiting"`) {
-		t.Fatalf("missing expected v0.2 UI controls in index.html")
+		!strings.Contains(htmlSrc, `id="drawer-note-toggle"`) || !strings.Contains(htmlSrc, `id="set-track-outgoing-waiting"`) ||
+		!strings.Contains(htmlSrc, `id="drawer-load-thread"`) {
+		t.Fatalf("missing expected UI controls in index.html")
+	}
+
+	// Verify global keydown handler guards IME composition (isComposing / keyCode === 229) BEFORE handling Escape.
+	appBytes, err := fs.ReadFile(StaticFS, "static/app.js")
+	if err != nil {
+		t.Fatalf("read static/app.js: %v", err)
+	}
+	appSrc := string(appBytes)
+	keydownRe := regexp.MustCompile(`(?s)document\.addEventListener\("keydown",\s*\(ev\)\s*=>\s*\{(.*?)\n  \}\);`)
+	kdMatches := keydownRe.FindAllStringSubmatch(appSrc, -1)
+	foundEscapeHandler := false
+	for _, m := range kdMatches {
+		body := m[1]
+		escIdx := strings.Index(body, `ev.key === "Escape"`)
+		if escIdx < 0 {
+			continue
+		}
+		foundEscapeHandler = true
+		compIdx := strings.Index(body, "ev.isComposing")
+		key229Idx := strings.Index(body, "ev.keyCode === 229")
+		if compIdx < 0 || key229Idx < 0 || compIdx >= escIdx || key229Idx >= escIdx {
+			t.Fatalf("global keydown handler must check ev.isComposing and ev.keyCode === 229 before Escape (comp=%d key229=%d esc=%d)", compIdx, key229Idx, escIdx)
+		}
+	}
+	if !foundEscapeHandler {
+		t.Fatalf("could not locate global document keydown Escape handler in app.js")
 	}
 	if strings.Index(htmlSrc, "/static/i18n.js") >= strings.Index(htmlSrc, "/static/app.js") {
 		t.Fatalf("i18n.js must load before app.js")
@@ -1103,7 +1453,7 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 
 	// XSS payload returned safely as JSON without HTML reflection.
 	xss := `<script>alert("xss")</script><img src=x onerror=alert(1)>`
-	_, err := te.db.UpsertItem(store.Item{
+	_, upsertErr := te.db.UpsertItem(store.Item{
 		UnitKey:     "thread:xss-1",
 		State:       "reply",
 		NeedsReply:  true,
@@ -1113,8 +1463,8 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 		DesktopURL:  "javascript:alert(1)",
 		WebURL:      "data:text/html,<script>alert(1)</script>",
 	})
-	if err != nil {
-		t.Fatalf("upsert xss item: %v", err)
+	if upsertErr != nil {
+		t.Fatalf("upsert xss item: %v", upsertErr)
 	}
 	detail := doReq(t, te.handler, http.MethodGet, "/api/items/thread:xss-1", nil)
 	if detail.Code != http.StatusOK || !strings.HasPrefix(detail.Header().Get("Content-Type"), "application/json") {
@@ -1283,6 +1633,10 @@ func (a realSyncAdapter) ReplyToItem(ctx context.Context, unitKey, text string) 
 	}, nil
 }
 
+func (a realSyncAdapter) LoadFullThread(ctx context.Context, unitKey string) ([]store.Message, error) {
+	return a.m.LoadFullThread(ctx, unitKey)
+}
+
 func TestRealSyncManagerDemoModeIntegration(t *testing.T) {
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "demo.db"))
@@ -1388,5 +1742,21 @@ func TestRealSyncManagerDemoModeIntegration(t *testing.T) {
 	if replyResp.PostID == "" || replyResp.MatchedAction != "task" || replyResp.MatchedToken != "我看下" ||
 		replyResp.Item == nil || replyResp.Item.State != "task" {
 		t.Fatalf("unexpected demo reply response: %+v", replyResp)
+	}
+
+	// Load full thread in demo mode succeeds and returns persisted messages
+	threadRec := doReq(t, router, http.MethodPost, "/api/items/"+targetKey+"/load-thread", nil)
+	if threadRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/items/%s/load-thread in demo mode: %d (%s)", targetKey, threadRec.Code, threadRec.Body.String())
+	}
+	var threadResp struct {
+		Messages []store.Message `json:"messages"`
+		Count    int             `json:"count"`
+	}
+	if err := json.Unmarshal(threadRec.Body.Bytes(), &threadResp); err != nil {
+		t.Fatalf("unmarshal demo load-thread: %v", err)
+	}
+	if threadResp.Count < 1 || len(threadResp.Messages) != threadResp.Count {
+		t.Fatalf("unexpected demo load-thread response: %+v", threadResp)
 	}
 }

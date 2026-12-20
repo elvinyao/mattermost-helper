@@ -1,17 +1,24 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/mattermost/mattermost/server/public/model"
 
 	"mattermost-helper/internal/config"
@@ -19,7 +26,40 @@ import (
 	"mattermost-helper/internal/store"
 )
 
+// mmID returns a deterministic valid 26-char lowercase alphanumeric Mattermost ID.
+func mmID(seed string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(seed) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	if len(s) >= 26 {
+		return s[:26]
+	}
+	return s + strings.Repeat("0", 26-len(s))
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type fakeWSConn struct {
+	mu        sync.Mutex
 	events    chan *model.WebSocketEvent
 	responses chan *model.WebSocketResponse
 	pings     chan bool
@@ -40,11 +80,26 @@ func (f *fakeWSConn) Events() <-chan *model.WebSocketEvent       { return f.even
 func (f *fakeWSConn) Responses() <-chan *model.WebSocketResponse { return f.responses }
 func (f *fakeWSConn) PingTimeouts() <-chan bool                  { return f.pings }
 func (f *fakeWSConn) ListenError() error                         { return f.listenErr }
+func (f *fakeWSConn) sendEvent(ev *model.WebSocketEvent) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed.Load() {
+		return false
+	}
+	select {
+	case f.events <- ev:
+		return true
+	default:
+		return false
+	}
+}
 func (f *fakeWSConn) Close() error {
 	f.closeOnce.Do(func() {
+		f.mu.Lock()
 		f.closed.Store(true)
 		close(f.events)
 		close(f.responses)
+		f.mu.Unlock()
 	})
 	return nil
 }
@@ -1072,4 +1127,1168 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("condition not satisfied within %v", timeout)
+}
+
+func TestSyncNow403And404ChannelIsolationVs401AuthError(t *testing.T) {
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-live", VerifySSL: true, Source: "env"}
+
+	t.Run("channel_403_and_404_skipped_others_succeed", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		ch403, ch404, chOK := mmID("ch403"), mmID("ch404"), mmID("chok")
+		team1, team2 := mmID("team1"), mmID("team2")
+		postOK := mmID("postok")
+		aliceID := mmID("ualice")
+
+		api.getTeamsFn = func(context.Context) ([]*model.Team, error) {
+			return []*model.Team{
+				{Id: team1, Name: "engineering"},
+				{Id: team2, Name: "restricted"},
+			}, nil
+		}
+		api.searchPostsFn = func(_ context.Context, tid, _ string) (*model.PostList, error) {
+			if tid == team2 {
+				return nil, &mm.PermissionError{StatusCode: http.StatusForbidden, Message: "search forbidden"}
+			}
+			return model.NewPostList(), nil
+		}
+		api.getUserThreadsFn = func(_ context.Context, tid string, _ int64) ([]*model.ThreadResponse, error) {
+			if tid == team2 {
+				return nil, &mm.PermissionError{StatusCode: http.StatusForbidden, Message: "threads forbidden"}
+			}
+			return nil, nil
+		}
+		api.getChannelsFn = func(context.Context) ([]*model.Channel, error) {
+			return []*model.Channel{
+				{Id: ch403, TeamId: team1, Type: model.ChannelTypePrivate, Name: "secret", DisplayName: "Secret", LastPostAt: 3000},
+				{Id: ch404, TeamId: team1, Type: model.ChannelTypeOpen, Name: "deleted", DisplayName: "Deleted", LastPostAt: 3000},
+				{Id: chOK, TeamId: team1, Type: model.ChannelTypeOpen, Name: "general", DisplayName: "General", LastPostAt: 3000},
+			}, nil
+		}
+		api.getPostsSinceFn = func(_ context.Context, cid string, _ int64) (*model.PostList, error) {
+			switch cid {
+			case ch403:
+				return nil, &mm.PermissionError{StatusCode: http.StatusForbidden, Message: "channel access denied"}
+			case ch404:
+				return nil, &mm.MattermostError{StatusCode: http.StatusNotFound, Message: "channel not found"}
+			case chOK:
+				pl := model.NewPostList()
+				pl.AddOrder(postOK)
+				pl.AddPost(&model.Post{
+					Id:        postOK,
+					UserId:    aliceID,
+					ChannelId: chOK,
+					Message:   "@elvin please review",
+					CreateAt:  3000,
+					UpdateAt:  3000,
+				})
+				return pl, nil
+			default:
+				return model.NewPostList(), nil
+			}
+		}
+		api.getUserFn = func(_ context.Context, uid string) (*model.User, error) {
+			return nil, &mm.PermissionError{StatusCode: http.StatusForbidden, Message: "user profile hidden"}
+		}
+
+		mgr := NewManager(false, conn, db, ss, nil, WithClient(api))
+		res := mgr.SyncNow(context.Background())
+		if !res.OK {
+			t.Fatalf("expected SyncNow OK despite 403/404 channels, got %+v", res)
+		}
+		if res.SyncedChannels != 1 {
+			t.Fatalf("expected SyncedChannels=1 (excluding 403/404 skipped channels), got %d", res.SyncedChannels)
+		}
+		if mgr.Status().State == "auth_error" {
+			t.Fatalf("403/404 must NEVER trigger global auth_error, got %+v", mgr.Status())
+		}
+		if it, _ := db.GetItem("thread:" + postOK); it == nil || it.State != "reply" {
+			t.Fatalf("expected item from healthy channel %s, got %+v", chOK, it)
+		}
+		if cOK, _ := db.GetChannel(chOK); cOK == nil || cOK.WatermarkTS != 3000 {
+			t.Fatalf("expected healthy channel watermark updated to 3000, got %+v", cOK)
+		}
+		if c403, _ := db.GetChannel(ch403); c403 != nil && c403.WatermarkTS != 0 {
+			t.Fatalf("skipped 403 channel watermark must not advance, got %+v", c403)
+		}
+		if c404, _ := db.GetChannel(ch404); c404 != nil && c404.WatermarkTS != 0 {
+			t.Fatalf("skipped 404 channel watermark must not advance, got %+v", c404)
+		}
+	})
+
+	t.Run("get_team_channels_fallback_skips_403_team", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		t403, tOK, chOK, postOK := mmID("team403"), mmID("teamok"), mmID("chteamok"), mmID("postteamok")
+
+		api.getTeamsFn = func(context.Context) ([]*model.Team, error) {
+			return []*model.Team{{Id: t403, Name: "blocked"}, {Id: tOK, Name: "okteam"}}, nil
+		}
+		api.getChannelsFn = func(context.Context) ([]*model.Channel, error) {
+			return nil, &mm.MattermostError{StatusCode: http.StatusNotFound, Message: "legacy server"}
+		}
+		api.getTeamChFn = func(_ context.Context, tid string) ([]*model.Channel, error) {
+			if tid == t403 {
+				return nil, &mm.PermissionError{StatusCode: http.StatusForbidden, Message: "team forbidden"}
+			}
+			return []*model.Channel{{Id: chOK, TeamId: tid, Type: model.ChannelTypeOpen, Name: "eng", LastPostAt: 4000}}, nil
+		}
+		api.getPostsSinceFn = func(_ context.Context, cid string, _ int64) (*model.PostList, error) {
+			pl := model.NewPostList()
+			pl.AddOrder(postOK)
+			pl.AddPost(&model.Post{Id: postOK, UserId: mmID("ualice"), ChannelId: cid, Message: "@elvin ping", CreateAt: 4000, UpdateAt: 4000})
+			return pl, nil
+		}
+
+		mgr := NewManager(false, conn, db, ss, nil, WithClient(api))
+		res := mgr.SyncNow(context.Background())
+		if !res.OK || res.SyncedChannels != 1 {
+			t.Fatalf("expected fallback sync to skip 403 team and sync healthy team, got %+v", res)
+		}
+		if mgr.Status().State == "auth_error" {
+			t.Fatalf("team 403 must not set auth_error")
+		}
+	})
+
+	t.Run("channel_401_triggers_auth_error_and_stops_sync_loop", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		api.getPostsSinceFn = func(context.Context, string, int64) (*model.PostList, error) {
+			return nil, &mm.AuthError{StatusCode: http.StatusUnauthorized, Message: "token expired"}
+		}
+
+		mgr := NewManager(false, conn, db, ss, nil, WithClient(api), WithMaintenanceInterval(time.Hour))
+		mgr.Start(context.Background())
+		defer mgr.Stop()
+
+		waitFor(t, 2*time.Second, func() bool { return mgr.Status().State == "auth_error" })
+		if calls := api.getDialCalls(); len(calls) != 0 {
+			t.Fatalf("expected 0 WS dials after REST 401 auth_error, got %d", len(calls))
+		}
+	})
+}
+
+func TestWSHandshake403AndTransientBackoffRecovery(t *testing.T) {
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-ws", VerifySSL: true, Source: "env"}
+
+	t.Run("ws_handshake_403_stops_without_storm", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		api.dialWSFn = func(context.Context, string, int64) (mm.WSConn, error) {
+			return nil, &mm.AuthError{StatusCode: http.StatusForbidden, Message: "WebSocket handshake rejected (403)"}
+		}
+
+		mgr := NewManager(false, conn, db, ss, nil, WithClient(api), WithMaintenanceInterval(time.Hour))
+		mgr.Start(context.Background())
+		defer mgr.Stop()
+
+		waitFor(t, 2*time.Second, func() bool { return mgr.Status().State == "auth_error" })
+		time.Sleep(50 * time.Millisecond)
+		if calls := api.getDialCalls(); len(calls) != 1 {
+			t.Fatalf("expected exact 1 WS dial attempt on 403 handshake, got %d", len(calls))
+		}
+	})
+
+	t.Run("ws_handshake_502_503_tcp_refused_backs_off_and_recovers", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+
+		var sleepMu sync.Mutex
+		var backoffSleeps []time.Duration
+		var attempt atomic.Int32
+		api.dialWSFn = func(ctx context.Context, _ string, _ int64) (mm.WSConn, error) {
+			switch attempt.Add(1) {
+			case 1:
+				return nil, &mm.MattermostError{StatusCode: http.StatusBadGateway, Message: "502 Bad Gateway"}
+			case 2:
+				return nil, &mm.MattermostError{StatusCode: http.StatusServiceUnavailable, Message: "503 Service Unavailable"}
+			case 3:
+				return nil, &mm.MattermostError{Message: "dial tcp: connection refused"}
+			default:
+				ws := newFakeWSConn()
+				ws.events <- makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": "conn-recovered"})
+				go func() {
+					<-ctx.Done()
+					_ = ws.Close()
+				}()
+				return ws, nil
+			}
+		}
+
+		mgr := NewManager(
+			false, conn, db, ss, nil,
+			WithClient(api),
+			WithMaintenanceInterval(time.Hour),
+			WithSleepFunc(func(ctx context.Context, d time.Duration) error {
+				if d >= time.Hour {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				sleepMu.Lock()
+				backoffSleeps = append(backoffSleeps, d)
+				sleepMu.Unlock()
+				return ctx.Err()
+			}),
+		)
+		mgr.Start(context.Background())
+		defer mgr.Stop()
+
+		waitFor(t, 3*time.Second, func() bool { return mgr.Status().State == "connected" })
+
+		sleepMu.Lock()
+		gotSleeps := append([]time.Duration(nil), backoffSleeps...)
+		sleepMu.Unlock()
+		want := []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second}
+		if len(gotSleeps) != len(want) {
+			t.Fatalf("expected exponential backoff sleeps %v, got %v", want, gotSleeps)
+		}
+		for i := range want {
+			if gotSleeps[i] != want[i] {
+				t.Fatalf("backoff[%d]: want %v, got %v", i, want[i], gotSleeps[i])
+			}
+		}
+	})
+
+	t.Run("ws_fail_response_invalid_or_expired_session", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  *model.AppError
+		}{
+			{
+				name: "by_error_id",
+				err:  &model.AppError{Id: "api.context.invalid_or_expired_session", Message: "Session expired", StatusCode: 0},
+			},
+			{
+				name: "by_error_message",
+				err:  &model.AppError{Id: "generic.error", Message: "invalid_or_expired_session", StatusCode: 0},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db, ss := setupSyncEnv(t)
+				api := newDefaultMockAPI()
+				api.dialWSFn = func(context.Context, string, int64) (mm.WSConn, error) {
+					ws := newFakeWSConn()
+					ws.responses <- &model.WebSocketResponse{
+						Status:   model.StatusFail,
+						SeqReply: 1,
+						Error:    tc.err,
+					}
+					return ws, nil
+				}
+
+				mgr := NewManager(false, conn, db, ss, nil, WithClient(api), WithMaintenanceInterval(time.Hour))
+				mgr.Start(context.Background())
+				defer mgr.Stop()
+
+				waitFor(t, 2*time.Second, func() bool { return mgr.Status().State == "auth_error" })
+				time.Sleep(50 * time.Millisecond)
+				if calls := api.getDialCalls(); len(calls) != 1 {
+					t.Fatalf("expected 1 dial on invalid_or_expired_session, got %d", len(calls))
+				}
+			})
+		}
+	})
+}
+
+func TestWSPingTimeoutClosesSocketReconnectsAndRunsCatchUp(t *testing.T) {
+	db, ss := setupSyncEnv(t)
+	api := newDefaultMockAPI()
+
+	var ws1 *fakeWSConn
+	var dialNum atomic.Int32
+	reconnected := make(chan struct{})
+
+	api.dialWSFn = func(ctx context.Context, connID string, seq int64) (mm.WSConn, error) {
+		ws := newFakeWSConn()
+		if dialNum.Add(1) == 1 {
+			ws1 = ws
+			ws.events <- makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": "conn-ping-same"})
+			go func() {
+				time.Sleep(30 * time.Millisecond)
+				ws.pings <- true
+			}()
+			return ws, nil
+		}
+		// Even when server resumes with the SAME connection_id, ping timeout must trigger catch-up!
+		ws.events <- makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": "conn-ping-same"})
+		close(reconnected)
+		go func() {
+			<-ctx.Done()
+			_ = ws.Close()
+		}()
+		return ws, nil
+	}
+
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-ping", VerifySSL: true, Source: "env"}
+	mgr := NewManager(
+		false, conn, db, ss, nil,
+		WithClient(api),
+		WithMaintenanceInterval(time.Hour),
+		WithSleepFunc(func(ctx context.Context, d time.Duration) error {
+			if d >= time.Hour {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return ctx.Err()
+		}),
+	)
+	mgr.Start(context.Background())
+	defer mgr.Stop()
+
+	select {
+	case <-reconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for reconnect after ping timeout")
+	}
+
+	// Initial SyncNow (1) + post-ping-timeout catch-up SyncNow (2).
+	waitFor(t, 2*time.Second, func() bool { return api.getTeamsCalls.Load() >= 2 && mgr.Status().State == "connected" })
+
+	if ws1 == nil || !ws1.closed.Load() {
+		t.Fatalf("expected original WS socket to be closed on PingTimeoutChannel")
+	}
+	calls := api.getDialCalls()
+	if len(calls) < 2 || calls[1].connID != "conn-ping-same" || calls[1].seq != 1 {
+		t.Fatalf("expected reliable reconnect params after ping timeout, got %+v", calls)
+	}
+}
+
+func TestWSAbruptDisconnectListenErrorAndAuthListenError(t *testing.T) {
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-ws", VerifySSL: true, Source: "env"}
+
+	t.Run("listen_error_transient_reconnects_and_catches_up_on_conn_change_and_seq_jump", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		var dialNum atomic.Int32
+		var ws2 *fakeWSConn
+		ws2Ready := make(chan struct{})
+
+		api.dialWSFn = func(ctx context.Context, connID string, seq int64) (mm.WSConn, error) {
+			ws := newFakeWSConn()
+			if dialNum.Add(1) == 1 {
+				ws.events <- makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": "conn-drop-1"})
+				ws.events <- makeWSEvent(model.WebsocketEventTyping, 1, map[string]any{})
+				ws.listenErr = errors.New("unexpected EOF")
+				go func() {
+					time.Sleep(30 * time.Millisecond)
+					_ = ws.Close()
+				}()
+				return ws, nil
+			}
+			ws2 = ws
+			ws.events <- makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": "conn-drop-2"})
+			close(ws2Ready)
+			go func() {
+				<-ctx.Done()
+				_ = ws.Close()
+			}()
+			return ws, nil
+		}
+
+		mgr := NewManager(
+			false, conn, db, ss, nil,
+			WithClient(api),
+			WithMaintenanceInterval(time.Hour),
+			WithSleepFunc(func(ctx context.Context, d time.Duration) error {
+				if d >= time.Hour {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return ctx.Err()
+			}),
+		)
+		mgr.Start(context.Background())
+		defer mgr.Stop()
+
+		select {
+		case <-ws2Ready:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for reconnect after ListenError")
+		}
+		// Sync 1 (initial) + Sync 2 (conn-drop-1 -> conn-drop-2 change).
+		waitFor(t, 2*time.Second, func() bool { return api.getTeamsCalls.Load() >= 2 })
+
+		// Send a sequence jump (expected 1, send 5) on ws2 -> triggers Sync 3!
+		ws2.events <- makeWSEvent(model.WebsocketEventTyping, 5, map[string]any{})
+		waitFor(t, 2*time.Second, func() bool { return api.getTeamsCalls.Load() >= 3 })
+
+		calls := api.getDialCalls()
+		if len(calls) < 2 || calls[1].connID != "conn-drop-1" || calls[1].seq != 2 {
+			t.Fatalf("expected reliable reconnect with conn-drop-1 seq=2, got %+v", calls)
+		}
+	})
+
+	t.Run("listen_error_auth_stops_loop", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		api.dialWSFn = func(context.Context, string, int64) (mm.WSConn, error) {
+			ws := newFakeWSConn()
+			ws.listenErr = &mm.AuthError{StatusCode: http.StatusUnauthorized, Message: "session revoked"}
+			_ = ws.Close()
+			return ws, nil
+		}
+
+		mgr := NewManager(false, conn, db, ss, nil, WithClient(api), WithMaintenanceInterval(time.Hour))
+		mgr.Start(context.Background())
+		defer mgr.Stop()
+
+		waitFor(t, 2*time.Second, func() bool { return mgr.Status().State == "auth_error" })
+		time.Sleep(50 * time.Millisecond)
+		if calls := api.getDialCalls(); len(calls) != 1 {
+			t.Fatalf("expected 1 dial on AuthError ListenError, got %d", len(calls))
+		}
+	})
+}
+
+func TestWSMalformedPayloadsAndPerEventErrorsKeepLoopAlive(t *testing.T) {
+	db, ss := setupSyncEnv(t)
+	api := newDefaultMockAPI()
+
+	ch403 := mmID("chws403")
+	chGood := mmID("chwsgood")
+	p403 := mmID("pws403")
+	p404 := mmID("pws404")
+	pFallback := mmID("pwsfallback")
+	pFinal := mmID("pwsfinal")
+	u500 := mmID("uws500")
+	uAlice := mmID("ualice")
+
+	api.getPostFn = func(_ context.Context, pid string) (*model.Post, error) {
+		if pid == p403 {
+			return nil, &mm.PermissionError{StatusCode: http.StatusForbidden, Message: "post forbidden"}
+		}
+		if pid == p404 {
+			return nil, &mm.MattermostError{StatusCode: http.StatusNotFound, Message: "post deleted"}
+		}
+		return nil, nil
+	}
+	api.getChannelFn = func(_ context.Context, cid string) (*model.Channel, error) {
+		if cid == ch403 {
+			return nil, &mm.PermissionError{StatusCode: http.StatusForbidden, Message: "channel forbidden"}
+		}
+		return &model.Channel{Id: cid, TeamId: "t-eng", Type: model.ChannelTypeOpen, Name: "backend", DisplayName: "Backend"}, nil
+	}
+	api.getUserFn = func(_ context.Context, uid string) (*model.User, error) {
+		if uid == u500 {
+			return nil, &mm.MattermostError{StatusCode: http.StatusInternalServerError, Message: "user lookup failed"}
+		}
+		return &model.User{Id: uid, Username: "alice", FirstName: "Alice", LastName: "Chen"}, nil
+	}
+
+	ws := newFakeWSConn()
+	api.dialWSFn = func(ctx context.Context, _ string, _ int64) (mm.WSConn, error) {
+		go func() {
+			<-ctx.Done()
+			_ = ws.Close()
+		}()
+		return ws, nil
+	}
+
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-ws", VerifySSL: true, Source: "env"}
+	mgr := NewManager(false, conn, db, ss, nil, WithClient(api), WithMaintenanceInterval(time.Hour))
+	mgr.Start(context.Background())
+	defer mgr.Stop()
+
+	ws.events <- makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": "conn-malformed"})
+	waitFor(t, 2*time.Second, func() bool { return mgr.Status().State == "connected" })
+
+	// 1. nil event
+	ws.events <- nil
+	// 2. posted with nil data
+	ws.events <- makeWSEvent(model.WebsocketEventPosted, 1, nil)
+	// 3. posted with malformed post JSON + malformed mentions JSON
+	ws.events <- makeWSEvent(model.WebsocketEventPosted, 2, map[string]any{"post": "{bad json", "mentions": "[bad"})
+	// 4. posted with empty post ID
+	ws.events <- makeWSEvent(model.WebsocketEventPosted, 3, map[string]any{"post": "{}"})
+	// 5. posted with missing channel_id and invalid mentions type
+	missingChJSON, _ := json.Marshal(map[string]any{"id": mmID("pmissingch"), "user_id": uAlice, "message": "hello", "create_at": 1000})
+	ws.events <- makeWSEvent(model.WebsocketEventPosted, 4, map[string]any{"post": string(missingChJSON), "mentions": 12345})
+	// 6. reaction_added with malformed JSON and missing keys
+	ws.events <- makeWSEvent(model.WebsocketEventReactionAdded, 5, map[string]any{"reaction": "{bad"})
+	ws.events <- makeWSEvent(model.WebsocketEventReactionAdded, 6, map[string]any{"reaction": `{"user_id":"u-me"}`})
+	// 7. reaction_added where GetPost returns 403 and 404 -> skipped cleanly!
+	r403, _ := json.Marshal(map[string]any{"user_id": "u-me", "post_id": p403, "emoji_name": "pushpin"})
+	ws.events <- makeWSEvent(model.WebsocketEventReactionAdded, 7, map[string]any{"reaction": string(r403)})
+	r404, _ := json.Marshal(map[string]any{"user_id": "u-me", "post_id": p404, "emoji_name": "pushpin"})
+	ws.events <- makeWSEvent(model.WebsocketEventReactionAdded, 8, map[string]any{"reaction": string(r404)})
+	// 8. posted where GetChannel returns 403 and GetUser returns 500 -> fallback succeeds, loop stays alive!
+	fbPostJSON, _ := json.Marshal(map[string]any{
+		"id": pFallback, "user_id": u500, "channel_id": ch403,
+		"message": "@elvin fallback mention", "create_at": 6000, "update_at": 6000,
+	})
+	ws.events <- makeWSEvent(model.WebsocketEventPosted, 9, map[string]any{
+		"post":                 string(fbPostJSON),
+		"channel_type":         "O",
+		"channel_display_name": "Private Ops",
+		"sender_name":          "@opsbot",
+	})
+	// 9. Healthy posted event AFTER all faults -> proves WS loop is still alive on same connection!
+	finalPostJSON, _ := json.Marshal(map[string]any{
+		"id": pFinal, "user_id": uAlice, "channel_id": chGood,
+		"message": "@elvin loop still alive", "create_at": 7000, "update_at": 7000,
+	})
+	ws.events <- makeWSEvent(model.WebsocketEventPosted, 10, map[string]any{"post": string(finalPostJSON)})
+
+	waitFor(t, 3*time.Second, func() bool {
+		it, _ := db.GetItem("thread:" + pFinal)
+		return it != nil && it.State == "reply"
+	})
+
+	if itFb, _ := db.GetItem("thread:" + pFallback); itFb == nil || itFb.State != "reply" {
+		t.Fatalf("expected fallback item created despite GetChannel 403 / GetUser 500, got %+v", itFb)
+	}
+	if st := mgr.Status(); st.State != "connected" {
+		t.Fatalf("expected WS status to remain connected, got %+v", st)
+	}
+	if calls := api.getDialCalls(); len(calls) != 1 {
+		t.Fatalf("expected WS loop to stay on single connection without reconnecting, got %d dials", len(calls))
+	}
+}
+
+func TestReloadAndStopDuringDialBackoffAndListen(t *testing.T) {
+	conn1 := config.ResolvedConnection{MMURL: "https://mm1.example.com", MMToken: "pat-1", VerifySSL: true, Source: "settings"}
+	conn2 := config.ResolvedConnection{MMURL: "https://mm2.example.com", MMToken: "pat-2", VerifySSL: true, Source: "settings"}
+
+	t.Run("during_blocked_dial", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		dialEntered := make(chan struct{})
+		var which atomic.Int32
+
+		factory := func(c config.ResolvedConnection) (mm.API, error) {
+			api := newDefaultMockAPI()
+			n := which.Add(1)
+			api.dialWSFn = func(ctx context.Context, _ string, _ int64) (mm.WSConn, error) {
+				if n == 1 {
+					select {
+					case <-dialEntered:
+					default:
+						close(dialEntered)
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				ws := newFakeWSConn()
+				ws.events <- makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": "conn-after-reload"})
+				go func() {
+					<-ctx.Done()
+					_ = ws.Close()
+				}()
+				return ws, nil
+			}
+			return api, nil
+		}
+
+		mgr := NewManager(false, conn1, db, ss, nil, WithClientFactory(factory), WithMaintenanceInterval(time.Hour))
+		mgr.Start(context.Background())
+
+		<-dialEntered
+		mgr.Reload(conn2)
+		waitFor(t, 2*time.Second, func() bool { return mgr.Status().State == "connected" })
+		mgr.Stop()
+	})
+
+	t.Run("during_backoff_sleep", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		sleeping := make(chan struct{})
+		var which atomic.Int32
+
+		factory := func(c config.ResolvedConnection) (mm.API, error) {
+			api := newDefaultMockAPI()
+			n := which.Add(1)
+			api.dialWSFn = func(ctx context.Context, _ string, _ int64) (mm.WSConn, error) {
+				if n == 1 {
+					return nil, &mm.MattermostError{StatusCode: http.StatusServiceUnavailable, Message: "503"}
+				}
+				ws := newFakeWSConn()
+				ws.events <- makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": "conn-ok"})
+				go func() {
+					<-ctx.Done()
+					_ = ws.Close()
+				}()
+				return ws, nil
+			}
+			return api, nil
+		}
+
+		mgr := NewManager(
+			false, conn1, db, ss, nil,
+			WithClientFactory(factory),
+			WithMaintenanceInterval(time.Hour),
+			WithSleepFunc(func(ctx context.Context, d time.Duration) error {
+				if d < time.Hour {
+					select {
+					case <-sleeping:
+					default:
+						close(sleeping)
+					}
+				}
+				return defaultSleep(ctx, d)
+			}),
+		)
+		mgr.Start(context.Background())
+
+		<-sleeping
+		start := time.Now()
+		mgr.Reload(conn2)
+		if time.Since(start) > 500*time.Millisecond {
+			t.Fatalf("Reload blocked waiting for backoff sleep: %v", time.Since(start))
+		}
+		waitFor(t, 2*time.Second, func() bool { return mgr.Status().State == "connected" })
+		mgr.Stop()
+	})
+
+	t.Run("during_active_listen_and_real_stalled_handshake_zero_goroutine_leak", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		baseGoroutines := runtime.NumGoroutine()
+
+		// Real TCP listener that accepts and stalls the HTTP WS upgrade.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		accepted := make(chan struct{}, 4)
+		doneAccept := make(chan struct{})
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				select {
+				case accepted <- struct{}{}:
+				default:
+				}
+				go func(nc net.Conn) {
+					defer nc.Close()
+					<-doneAccept
+				}(c)
+			}
+		}()
+		defer close(doneAccept)
+
+		// Serve REST bootstrap OK on a real httptest.Server, while WS dials stalled TCP port.
+		meID := mmID("ume")
+		restSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v4/users/me":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": meID, "username": "elvin"})
+			case "/api/v4/users/me/teams":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"id": mmID("t1"), "name": "eng"}})
+			case "/api/v4/users/me/channels":
+				_ = json.NewEncoder(w).Encode([]map[string]any{})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"order": []string{}, "posts": map[string]any{}})
+			}
+		}))
+		defer restSrv.Close()
+
+		realClient, err := mm.NewClient("http://"+ln.Addr().String(), "pat-stall", true, mm.WithTimeout(10*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer realClient.Close()
+
+		restClient, err := mm.NewClient(restSrv.URL, "pat-rest", true, mm.WithHTTPClient(restSrv.Client()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer restClient.Close()
+
+		// Hybrid API: REST hits restSrv, DialWebSocket hits real stalled TCP listener!
+		hybrid := newDefaultMockAPI()
+		hybrid.getMeFn = restClient.GetMe
+		hybrid.getTeamsFn = restClient.GetTeams
+		hybrid.getChannelsFn = restClient.GetChannels
+		hybrid.searchPostsFn = restClient.SearchPosts
+		hybrid.getUserThreadsFn = restClient.GetUserThreads
+		hybrid.dialWSFn = realClient.DialWebSocket
+
+		mgr := NewManager(false, conn1, db, ss, nil, WithClient(hybrid), WithMaintenanceInterval(time.Hour))
+		mgr.Start(context.Background())
+
+		select {
+		case <-accepted:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for stalled WS TCP connect")
+		}
+
+		stopStart := time.Now()
+		mgr.Stop()
+		if elapsed := time.Since(stopStart); elapsed > 2*time.Second {
+			t.Fatalf("Stop() hung while WS handshake stalled: elapsed=%v", elapsed)
+		}
+
+		// Verify goroutines settle back near baseline (allow tiny runtime/httptest slack).
+		waitFor(t, 2*time.Second, func() bool {
+			return runtime.NumGoroutine() <= baseGoroutines+6
+		})
+	})
+
+	t.Run("during_active_event_stream", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		baseGoroutines := runtime.NumGoroutine()
+
+		streamReady := make(chan struct{})
+		var which atomic.Int32
+		factory := func(c config.ResolvedConnection) (mm.API, error) {
+			api := newDefaultMockAPI()
+			n := which.Add(1)
+			api.dialWSFn = func(ctx context.Context, _ string, _ int64) (mm.WSConn, error) {
+				ws := newFakeWSConn()
+				ws.events <- makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": fmt.Sprintf("conn-stream-%d", n)})
+				go func() {
+					defer ws.Close()
+					if n == 1 {
+						select {
+						case <-streamReady:
+						default:
+							close(streamReady)
+						}
+					}
+					for seq := int64(1); ; seq++ {
+						if ctx.Err() != nil || ws.closed.Load() {
+							return
+						}
+						ws.sendEvent(makeWSEvent(model.WebsocketEventTyping, seq, map[string]any{}))
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(2 * time.Millisecond):
+						}
+					}
+				}()
+				return ws, nil
+			}
+			return api, nil
+		}
+
+		mgr := NewManager(false, conn1, db, ss, nil, WithClientFactory(factory), WithMaintenanceInterval(time.Hour))
+		mgr.Start(context.Background())
+
+		<-streamReady
+		waitFor(t, 2*time.Second, func() bool { return mgr.Status().State == "connected" })
+		mgr.Reload(conn2)
+		waitFor(t, 2*time.Second, func() bool { return mgr.Status().State == "connected" && which.Load() >= 2 })
+		mgr.Stop()
+
+		waitFor(t, 2*time.Second, func() bool {
+			return runtime.NumGoroutine() <= baseGoroutines+6
+		})
+	})
+}
+
+func TestLoadFullThread(t *testing.T) {
+	t.Run("not_found", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		mgr := NewManager(false, config.ResolvedConnection{}, db, ss, nil)
+		if _, err := mgr.LoadFullThread(context.Background(), "thread:missing"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+	})
+
+	t.Run("demo_mode", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		mgr := NewManager(true, config.ResolvedConnection{}, db, ss, nil, WithClient(api), WithMaintenanceInterval(time.Hour))
+		mgr.Start(context.Background())
+		defer mgr.Stop()
+
+		msgs, err := mgr.LoadFullThread(context.Background(), "thread:demo-p-201")
+		if err != nil {
+			t.Fatalf("demo LoadFullThread: %v", err)
+		}
+		if len(msgs) == 0 {
+			t.Fatalf("expected seeded demo messages")
+		}
+		if api.getMeCalls.Load() != 0 {
+			t.Fatalf("demo LoadFullThread must not hit network")
+		}
+	})
+
+	t.Run("not_connected", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		rootID := mmID("prootnc")
+		_, _ = db.UpsertItem(store.Item{
+			UnitKey:        "thread:" + rootID,
+			State:          "reply",
+			TriggerKind:    "mention",
+			ChannelID:      mmID("ch1"),
+			RootID:         rootID,
+			LatestPostID:   rootID,
+			TriggerAt:      1000,
+			LastActivityAt: 1000,
+		})
+		mgr := NewManager(false, config.ResolvedConnection{Source: "none"}, db, ss, nil)
+		if _, err := mgr.LoadFullThread(context.Background(), "thread:"+rootID); !errors.Is(err, ErrNotConnected) {
+			t.Fatalf("expected ErrNotConnected, got %v", err)
+		}
+	})
+
+	t.Run("live_success_filter_cap_200_idempotent_and_sse", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		rootID := mmID("proot200")
+		chID := mmID("chthread")
+		aliceID := mmID("ualice")
+		unitKey := "thread:" + rootID
+
+		_, _ = db.UpsertItem(store.Item{
+			UnitKey:        unitKey,
+			State:          "reply",
+			TriggerKind:    "mention",
+			ChannelID:      chID,
+			RootID:         rootID,
+			LatestPostID:   mmID("platest"),
+			TriggerAt:      1000,
+			LastActivityAt: 1000,
+		})
+
+		var seenThreadTarget string
+		api.getPostThreadFn = func(_ context.Context, postID string) (*model.PostList, error) {
+			seenThreadTarget = postID
+			pl := model.NewPostList()
+			// Add 210 valid posts (out of order) + 2 system posts + 2 deleted posts.
+			for i := 210; i >= 1; i-- {
+				pid := mmID(fmt.Sprintf("p%04d", i))
+				uid := aliceID
+				if i%2 == 0 {
+					uid = "u-me"
+				}
+				pl.AddPost(&model.Post{
+					Id:        pid,
+					UserId:    uid,
+					ChannelId: chID,
+					RootId:    rootID,
+					Message:   fmt.Sprintf("msg-%03d", i),
+					CreateAt:  int64(i * 100),
+				})
+			}
+			pl.AddPost(&model.Post{
+				Id: mmID("psys1"), UserId: aliceID, ChannelId: chID, Type: "system_join_channel",
+				Message: "joined", CreateAt: 99999,
+			})
+			pl.AddPost(&model.Post{
+				Id: mmID("pdel1"), UserId: aliceID, ChannelId: chID, DeleteAt: 50000,
+				Message: "deleted", CreateAt: 99998,
+			})
+			return pl, nil
+		}
+
+		var mu sync.Mutex
+		var events []map[string]any
+		conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-live", VerifySSL: true, Source: "env"}
+		mgr := NewManager(false, conn, db, ss, func(ev map[string]any) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}, WithClient(api))
+		ctx := context.Background()
+
+		if res := mgr.SyncNow(ctx); !res.OK {
+			t.Fatalf("SyncNow bootstrap failed: %+v", res)
+		}
+
+		msgs, err := mgr.LoadFullThread(ctx, unitKey)
+		if err != nil {
+			t.Fatalf("LoadFullThread: %v", err)
+		}
+		if seenThreadTarget != rootID {
+			t.Fatalf("expected GetPostThread(%s), got %s", rootID, seenThreadTarget)
+		}
+		if len(msgs) != 200 {
+			t.Fatalf("expected capped 200 messages, got %d", len(msgs))
+		}
+		// Must keep the LATEST 200 (msg-011 .. msg-210), oldest-first, skipping system & deleted!
+		if msgs[0].Text != "msg-011" || msgs[199].Text != "msg-210" {
+			t.Fatalf("expected latest 200 oldest-first [msg-011..msg-210], got [%s..%s]", msgs[0].Text, msgs[199].Text)
+		}
+		if msgs[0].IsMe || msgs[0].SenderName != "Alice Chen" {
+			t.Fatalf("unexpected non-me message: %+v", msgs[0])
+		}
+		if !msgs[1].IsMe || msgs[1].SenderName != "Elvin Yao" {
+			t.Fatalf("unexpected me message: %+v", msgs[1])
+		}
+
+		// Calling LoadFullThread again is idempotent.
+		msgs2, err := mgr.LoadFullThread(ctx, unitKey)
+		if err != nil || len(msgs2) != 200 {
+			t.Fatalf("second LoadFullThread failed: len=%d err=%v", len(msgs2), err)
+		}
+
+		// Fallback to LatestPostID when RootID is empty.
+		latestOnlyID := mmID("platestonly")
+		latestKey := "thread:" + latestOnlyID
+		_, _ = db.UpsertItem(store.Item{
+			UnitKey: latestKey, State: "reply", TriggerKind: "mention", ChannelID: chID,
+			RootID: "", LatestPostID: latestOnlyID, TriggerAt: 1000, LastActivityAt: 1000,
+		})
+		seenThreadTarget = ""
+		if _, err := mgr.LoadFullThread(ctx, latestKey); err != nil {
+			t.Fatalf("LoadFullThread(fallback LatestPostID): %v", err)
+		}
+		if seenThreadTarget != latestOnlyID {
+			t.Fatalf("expected fallback target %s, got %s", latestOnlyID, seenThreadTarget)
+		}
+
+		// Empty RootID and empty LatestPostID -> returns stored messages without hitting GetPostThread.
+		emptyKey := "dm:" + mmID("chemp")
+		_, _ = db.UpsertItem(store.Item{
+			UnitKey: emptyKey, State: "reply", TriggerKind: "dm", ChannelID: mmID("chemp"),
+			RootID: "", LatestPostID: "", TriggerAt: 1000, LastActivityAt: 1000,
+		})
+		_ = db.AddMessage(store.Message{PostID: mmID("pstored1"), UnitKey: emptyKey, SenderName: "Alice", Text: "stored", CreateAt: 1000})
+		seenThreadTarget = ""
+		storedMsgs, err := mgr.LoadFullThread(ctx, emptyKey)
+		if err != nil || len(storedMsgs) != 1 || seenThreadTarget != "" {
+			t.Fatalf("empty targetPostID should return stored messages with 0 API calls: msgs=%+v target=%q err=%v", storedMsgs, seenThreadTarget, err)
+		}
+
+		mu.Lock()
+		sawLoadThread := false
+		for _, e := range events {
+			if e["type"] == "refresh" && e["reason"] == "load_thread" && e["unit_key"] == unitKey {
+				sawLoadThread = true
+			}
+		}
+		mu.Unlock()
+		if !sawLoadThread {
+			t.Fatalf("expected SSE refresh with reason=load_thread")
+		}
+	})
+
+	t.Run("live_403_and_404_non_fatal_isolation", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		rootID := mmID("proot403")
+		unitKey := "thread:" + rootID
+		_, _ = db.UpsertItem(store.Item{
+			UnitKey: unitKey, State: "reply", TriggerKind: "mention", ChannelID: mmID("ch1"),
+			RootID: rootID, LatestPostID: rootID, TriggerAt: 1000, LastActivityAt: 1000,
+		})
+
+		api.dialWSFn = func(ctx context.Context, _ string, _ int64) (mm.WSConn, error) {
+			ws := newFakeWSConn()
+			ws.events <- makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": "conn-lt"})
+			go func() {
+				<-ctx.Done()
+				_ = ws.Close()
+			}()
+			return ws, nil
+		}
+
+		conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-live", VerifySSL: true, Source: "env"}
+		mgr := NewManager(false, conn, db, ss, nil, WithClient(api), WithMaintenanceInterval(time.Hour))
+		mgr.Start(context.Background())
+		defer mgr.Stop()
+
+		waitFor(t, 2*time.Second, func() bool { return mgr.Status().State == "connected" })
+
+		// 403 -> returns *mm.PermissionError, global state remains connected!
+		api.getPostThreadFn = func(context.Context, string) (*model.PostList, error) {
+			return nil, &mm.PermissionError{StatusCode: http.StatusForbidden, Message: "forbidden thread"}
+		}
+		_, err := mgr.LoadFullThread(context.Background(), unitKey)
+		var permErr *mm.PermissionError
+		if !errors.As(err, &permErr) {
+			t.Fatalf("expected *mm.PermissionError, got %T: %v", err, err)
+		}
+		if st := mgr.Status(); st.State != "connected" {
+			t.Fatalf("LoadFullThread 403 must NOT alter global status, got %+v", st)
+		}
+
+		// 404 -> returns *mm.MattermostError(404), global state remains connected!
+		api.getPostThreadFn = func(context.Context, string) (*model.PostList, error) {
+			return nil, &mm.MattermostError{StatusCode: http.StatusNotFound, Message: "deleted thread"}
+		}
+		_, err = mgr.LoadFullThread(context.Background(), unitKey)
+		var mmErr *mm.MattermostError
+		if !errors.As(err, &mmErr) || mmErr.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected *mm.MattermostError(404), got %T: %v", err, err)
+		}
+		if st := mgr.Status(); st.State != "connected" {
+			t.Fatalf("LoadFullThread 404 must NOT alter global status, got %+v", st)
+		}
+	})
+}
+
+func TestSyncManagerSecretRedactionInLogsAndStatus(t *testing.T) {
+	var logBuf syncBuffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	db, ss := setupSyncEnv(t)
+	api := newDefaultMockAPI()
+	ch403 := mmID("chleak")
+	api.getChannelsFn = func(context.Context) ([]*model.Channel, error) {
+		return []*model.Channel{{Id: ch403, TeamId: "t-eng", Type: model.ChannelTypeOpen, Name: "ops", LastPostAt: 2000}}, nil
+	}
+	api.getPostsSinceFn = func(context.Context, string, int64) (*model.PostList, error) {
+		return nil, &mm.PermissionError{
+			StatusCode: http.StatusForbidden,
+			Message:    "Bearer pat-leak-123 https://u:pass-leak@mm.local/api?token=tok-leak-456",
+		}
+	}
+
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-leak-123", VerifySSL: true, Source: "env"}
+	mgr := NewManager(false, conn, db, ss, nil, WithClient(api))
+	_ = mgr.SyncNow(context.Background())
+
+	// Also force a status error containing raw secrets.
+	api.getMeFn = func(context.Context) (*model.User, error) {
+		return nil, &mm.AuthError{
+			StatusCode: http.StatusUnauthorized,
+			Message:    `failed Authorization: Bearer pat-leak-123 {"token":"json-leak-789"}`,
+		}
+	}
+	mgr2 := NewManager(false, conn, db, ss, nil, WithClient(api))
+	res := mgr2.SyncNow(context.Background())
+	st := mgr2.Status()
+
+	combined := logBuf.String() + "\n" + res.Error
+	if st.Error != nil {
+		combined += "\n" + *st.Error
+	}
+	for _, secret := range []string{"pat-leak-123", "pass-leak", "tok-leak-456", "json-leak-789"} {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("secret %q leaked into logs/status:\n%s", secret, combined)
+		}
+	}
+}
+
+func TestRealClientAndSyncManagerEndToEndHardening(t *testing.T) {
+	meID := mmID("ume")
+	aliceID := mmID("ualice")
+	teamID := mmID("teng")
+	ch403 := mmID("chpriv403")
+	chOK := mmID("chpublicok")
+	postMention := mmID("pmention1")
+	postReply := mmID("preply2")
+	post403 := mmID("pthread403")
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	wsReady := make(chan *websocket.Conn, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/websocket" {
+			c, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			var req map[string]any
+			_ = c.ReadJSON(&req)
+			_ = c.WriteJSON(map[string]any{"status": "OK", "seq_reply": 1})
+			_ = c.WriteJSON(map[string]any{
+				"event": "hello",
+				"seq":   0,
+				"data":  map[string]any{"connection_id": "conn-real-1"},
+			})
+			select {
+			case wsReady <- c:
+			default:
+			}
+			for {
+				if _, _, err := c.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v4/users/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": meID, "username": "elvin", "first_name": "Elvin", "last_name": "Yao"})
+		case "/api/v4/users/me/teams":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": teamID, "name": "engineering"}})
+		case "/api/v4/users/me/channels":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": ch403, "team_id": teamID, "type": "P", "name": "secret", "display_name": "Secret", "last_post_at": 2000},
+				{"id": chOK, "team_id": teamID, "type": "O", "name": "backend", "display_name": "Backend", "last_post_at": 2000},
+			})
+		case "/api/v4/channels/" + ch403 + "/posts":
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "not a member", "status_code": 403})
+		case "/api/v4/channels/" + chOK + "/posts":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"order": []string{postMention},
+				"posts": map[string]any{
+					postMention: map[string]any{
+						"id": postMention, "user_id": aliceID, "channel_id": chOK,
+						"message": "@elvin please check real integration", "create_at": 2000, "update_at": 2000,
+					},
+				},
+			})
+		case "/api/v4/users/" + aliceID:
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": aliceID, "username": "alice", "first_name": "Alice", "last_name": "Lin"})
+		case "/api/v4/posts/" + postMention + "/thread":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"order": []string{postReply, postMention},
+				"posts": map[string]any{
+					postMention: map[string]any{"id": postMention, "user_id": aliceID, "channel_id": chOK, "message": "@elvin root msg", "create_at": 2000},
+					postReply:   map[string]any{"id": postReply, "user_id": meID, "channel_id": chOK, "root_id": postMention, "message": "looking now", "create_at": 2500},
+				},
+			})
+		case "/api/v4/posts/" + post403 + "/thread":
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "thread restricted", "status_code": 403})
+		case "/api/v4/users/me/teams/" + teamID + "/threads":
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "crt disabled", "status_code": 404})
+		case "/api/v4/teams/" + teamID + "/posts/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{"order": []string{}, "posts": map[string]any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "not found", "status_code": 404})
+		}
+	}))
+	defer srv.Close()
+
+	db, ss := setupSyncEnv(t)
+	conn := config.ResolvedConnection{MMURL: srv.URL, MMToken: "pat-e2e", VerifySSL: true, Source: "env"}
+	mgr := NewManager(false, conn, db, ss, nil, WithClientFactory(func(c config.ResolvedConnection) (mm.API, error) {
+		return mm.NewClient(c.MMURL, c.MMToken, c.VerifySSL, mm.WithHTTPClient(srv.Client()))
+	}), WithMaintenanceInterval(time.Hour))
+
+	mgr.Start(context.Background())
+	defer mgr.Stop()
+
+	waitFor(t, 3*time.Second, func() bool { return mgr.Status().State == "connected" })
+
+	// Healthy channel post was synced despite sibling 403 channel!
+	it, _ := db.GetItem("thread:" + postMention)
+	if it == nil || it.State != "reply" {
+		t.Fatalf("expected item from healthy channel, got %+v", it)
+	}
+
+	// LoadFullThread succeeds over real mm.Client.
+	msgs, err := mgr.LoadFullThread(context.Background(), "thread:"+postMention)
+	if err != nil {
+		t.Fatalf("real LoadFullThread: %v", err)
+	}
+	if len(msgs) != 2 || msgs[0].PostID != postMention || msgs[1].PostID != postReply || !msgs[1].IsMe {
+		t.Fatalf("unexpected thread messages: %+v", msgs)
+	}
+
+	// LoadFullThread on a 403 thread returns *mm.PermissionError without breaking connected status.
+	_, _ = db.UpsertItem(store.Item{
+		UnitKey: "thread:" + post403, State: "reply", TriggerKind: "mention", ChannelID: ch403,
+		RootID: post403, LatestPostID: post403, TriggerAt: 2000, LastActivityAt: 2000,
+	})
+	_, err = mgr.LoadFullThread(context.Background(), "thread:"+post403)
+	var permErr *mm.PermissionError
+	if !errors.As(err, &permErr) {
+		t.Fatalf("expected *mm.PermissionError on real 403 thread, got %T: %v", err, err)
+	}
+	if st := mgr.Status(); st.State != "connected" {
+		t.Fatalf("real 403 LoadFullThread must keep status connected, got %+v", st)
+	}
+
+	// Close server WS conn cleanly before srv.Close.
+	select {
+	case c := <-wsReady:
+		_ = c.Close()
+	default:
+	}
 }

@@ -6,15 +6,21 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -25,11 +31,57 @@ const (
 	defaultTimeout       = 20 * time.Second
 	defaultMaxRetries    = 3
 	defaultMaxBackoff    = 30 * time.Second
+	defaultMaxJitter     = 250 * time.Millisecond
+	defaultMaxTotalWait  = 45 * time.Second
 	defaultSinceCap      = 1000
 	defaultAfterPerPage  = 200
 	maxExtraSincePages   = 25
 	unixTimestampThresh  = 1_000_000_000
+	maxErrorDetailRunes  = 200
 )
+
+var (
+	mmIDRe         = regexp.MustCompile(`^[a-z0-9]{26}$`)
+	urlUserinfoRe  = regexp.MustCompile(`(?i)(https?|wss?)://[^/\s?#@]+@`)
+	bearerSecretRe = regexp.MustCompile(`(?i)\bBearer\s+[^\s"',;}\]]+`)
+	jsonSecretRe   = regexp.MustCompile(`(?i)"([^"]*(?:token|secret|password|passwd)[^"]*)"\s*:\s*"(?:\\.|[^"\\])*"`)
+	kvSecretRe     = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:token|secret|password|passwd)[a-z0-9_.-]*)\s*=\s*("[^"]*"|'[^']*'|[^\s&"',;}\]]+)`)
+)
+
+// ValidateID checks that id is a valid 26-character lowercase alphanumeric Mattermost ID.
+func ValidateID(id string) error {
+	if !mmIDRe.MatchString(id) {
+		safe := truncateRunes(SanitizeSecret(id), 64)
+		return &MattermostError{
+			Message: fmt.Sprintf("invalid Mattermost ID %q: must match ^[a-z0-9]{26}$", safe),
+		}
+	}
+	return nil
+}
+
+// SanitizeSecret redacts Bearer tokens, URL userinfo credentials, and token/secret/password
+// key-value or JSON fields from error messages and log lines.
+func SanitizeSecret(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := urlUserinfoRe.ReplaceAllString(s, "${1}://[REDACTED]@")
+	out = bearerSecretRe.ReplaceAllString(out, "Bearer [REDACTED]")
+	out = jsonSecretRe.ReplaceAllString(out, `"${1}":"[REDACTED]"`)
+	out = kvSecretRe.ReplaceAllString(out, "${1}=[REDACTED]")
+	return out
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max])
+}
 
 // MattermostError represents a non-2xx Mattermost API or transport failure.
 type MattermostError struct {
@@ -40,10 +92,10 @@ type MattermostError struct {
 
 func (e *MattermostError) Error() string {
 	if e.Message != "" {
-		return e.Message
+		return SanitizeSecret(e.Message)
 	}
 	if e.Err != nil {
-		return e.Err.Error()
+		return SanitizeSecret(e.Err.Error())
 	}
 	return fmt.Sprintf("Mattermost API error (%d)", e.StatusCode)
 }
@@ -52,7 +104,8 @@ func (e *MattermostError) Unwrap() error {
 	return e.Err
 }
 
-// AuthError is returned on HTTP 401/403 or WebSocket auth failure so sync stops reconnect storms.
+// AuthError is returned on HTTP 401 (or 403 on session-level endpoints /users/me, /users/me/teams,
+// and WebSocket handshake) or WebSocket auth failure so sync stops reconnect storms.
 type AuthError struct {
 	Message    string
 	StatusCode int
@@ -61,10 +114,10 @@ type AuthError struct {
 
 func (e *AuthError) Error() string {
 	if e.Message != "" {
-		return e.Message
+		return SanitizeSecret(e.Message)
 	}
 	if e.Err != nil {
-		return e.Err.Error()
+		return SanitizeSecret(e.Err.Error())
 	}
 	return fmt.Sprintf("Mattermost authentication failed (%d)", e.StatusCode)
 }
@@ -73,19 +126,65 @@ func (e *AuthError) Unwrap() error {
 	return e.Err
 }
 
-// RateLimitError is returned when HTTP 429 retries are exhausted.
+// PermissionError is returned on HTTP 403 for resource-scoped endpoints (channels, posts, users,
+// threads, search, reactions, CreatePost) so callers can skip or surface permission errors without
+// entering global auth_error state.
+type PermissionError struct {
+	StatusCode int
+	Message    string
+	Err        error
+}
+
+func (e *PermissionError) Error() string {
+	if e.Message != "" {
+		return SanitizeSecret(e.Message)
+	}
+	if e.Err != nil {
+		return SanitizeSecret(e.Err.Error())
+	}
+	return fmt.Sprintf("Mattermost permission denied (%d)", e.StatusCode)
+}
+
+func (e *PermissionError) Unwrap() error {
+	return e.Err
+}
+
+// OutcomeUnknownError is returned for write requests (CreatePost) that fail after the request
+// bytes may have been transmitted to the server, so callers avoid automatic duplicate retries.
+type OutcomeUnknownError struct {
+	Message string
+	Err     error
+}
+
+func (e *OutcomeUnknownError) Error() string {
+	if e.Message != "" {
+		return SanitizeSecret(e.Message)
+	}
+	if e.Err != nil {
+		return SanitizeSecret(e.Err.Error())
+	}
+	return "Mattermost write outcome unknown"
+}
+
+func (e *OutcomeUnknownError) Unwrap() error {
+	return e.Err
+}
+
+// RateLimitError is returned when HTTP 429 retries are exhausted, total retry wait budget is
+// exceeded, or a zero-retry write receives HTTP 429.
 type RateLimitError struct {
 	Message    string
 	StatusCode int
+	RetryAfter time.Duration
 	Err        error
 }
 
 func (e *RateLimitError) Error() string {
 	if e.Message != "" {
-		return e.Message
+		return SanitizeSecret(e.Message)
 	}
 	if e.Err != nil {
-		return e.Err.Error()
+		return SanitizeSecret(e.Err.Error())
 	}
 	return "Mattermost rate limit exceeded (429)"
 }
@@ -197,11 +296,36 @@ func WithSleepFunc(fn SleepFunc) Option {
 	}
 }
 
+// WithJitterFunc overrides bounded retry jitter generation (for deterministic unit tests).
+func WithJitterFunc(fn func(max time.Duration) time.Duration) Option {
+	return func(c *Client) {
+		if fn != nil {
+			c.jitter = fn
+		}
+	}
+}
+
+// WithMaxTotalWait sets the maximum cumulative backoff wait budget for a single read call.
+func WithMaxTotalWait(d time.Duration) Option {
+	return func(c *Client) {
+		if d > 0 {
+			c.maxTotalWait = d
+		}
+	}
+}
+
 // WithCertFile sets a PEM CA bundle path (defaults to SSL_CERT_FILE env var when empty).
 func WithCertFile(path string) Option {
 	return func(c *Client) {
 		c.certFile = strings.TrimSpace(path)
 	}
+}
+
+func defaultJitter(max time.Duration) time.Duration {
+	if max <= 0 {
+		return 0
+	}
+	return time.Duration(mathrand.Int64N(int64(max) + 1))
 }
 
 // Client wraps the official Mattermost Go SDK Client4 and WebSocketClient with
@@ -214,8 +338,10 @@ type Client struct {
 	timeout        time.Duration
 	maxRetries     int
 	maxBackoff     time.Duration
+	maxTotalWait   time.Duration
 	sinceCap       int
 	sleep          SleepFunc
+	jitter         func(max time.Duration) time.Duration
 	tlsConfig      *tls.Config
 	httpClient     *http.Client
 	ownsHTTPClient bool
@@ -237,8 +363,10 @@ func NewClient(baseURL, token string, verifySSL bool, opts ...Option) (*Client, 
 		timeout:        defaultTimeout,
 		maxRetries:     defaultMaxRetries,
 		maxBackoff:     defaultMaxBackoff,
+		maxTotalWait:   defaultMaxTotalWait,
 		sinceCap:       defaultSinceCap,
 		sleep:          defaultSleep,
+		jitter:         defaultJitter,
 		ownsHTTPClient: true,
 	}
 	for _, opt := range opts {
@@ -285,9 +413,9 @@ func NewClient(baseURL, token string, verifySSL bool, opts ...Option) (*Client, 
 	return c, nil
 }
 
-// String redacts the authentication token.
+// String redacts the authentication token and any URL userinfo.
 func (c *Client) String() string {
-	return fmt.Sprintf("mm.Client{baseURL:%q verifySSL:%t}", c.baseURL, c.verifySSL)
+	return fmt.Sprintf("mm.Client{baseURL:%q verifySSL:%t}", SanitizeSecret(c.baseURL), c.verifySSL)
 }
 
 // GoString redacts the authentication token.
@@ -386,6 +514,13 @@ func parseResetDelay(headers http.Header, now time.Time) (time.Duration, bool) {
 			}
 			return time.Duration(secs * float64(time.Second)), true
 		}
+		if ts, err := http.ParseTime(retryAfter); err == nil {
+			delay := ts.Sub(now)
+			if delay < 0 {
+				delay = 0
+			}
+			return delay, true
+		}
 	}
 	if resetRaw := strings.TrimSpace(headers.Get("X-Ratelimit-Reset")); resetRaw != "" {
 		resetVal, err := strconv.ParseFloat(resetRaw, 64)
@@ -455,7 +590,7 @@ func (c *Client) resetRateLimitWindow() {
 	c.rateMu.Unlock()
 }
 
-func (c *Client) respectRateLimitWindow(ctx context.Context) error {
+func (c *Client) respectRateLimitWindow(ctx context.Context) (time.Duration, error) {
 	var waitFor time.Duration
 	c.rateMu.Lock()
 	if c.rateLimitRemaining != nil && *c.rateLimitRemaining == 0 && !c.rateLimitResetAt.IsZero() {
@@ -463,47 +598,128 @@ func (c *Client) respectRateLimitWindow(ctx context.Context) error {
 		if waitFor > c.maxBackoff {
 			waitFor = c.maxBackoff
 		}
+		if c.maxTotalWait > 0 && waitFor > c.maxTotalWait {
+			waitFor = c.maxTotalWait
+		}
 		c.rateLimitRemaining = nil
 		c.rateLimitResetAt = time.Time{}
 	}
 	c.rateMu.Unlock()
 
 	if waitFor > 0 {
-		return c.sleep(ctx, waitFor)
+		if err := c.sleep(ctx, waitFor); err != nil {
+			return 0, err
+		}
+		return waitFor, nil
 	}
-	return nil
+	return 0, nil
+}
+
+func (c *Client) boundedJitter() time.Duration {
+	if c.jitter == nil {
+		return 0
+	}
+	j := c.jitter(defaultMaxJitter)
+	if j < 0 {
+		return 0
+	}
+	if j > defaultMaxJitter {
+		return defaultMaxJitter
+	}
+	return j
+}
+
+func extractStatusCode(resp *model.Response, err error) int {
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+	}
+	if status == 0 && err != nil {
+		// Use errors.As instead of model.AsAppError (which fabricates a fake 500 AppError on transport errors).
+		var appErr *model.AppError
+		if errors.As(err, &appErr) && appErr != nil {
+			status = appErr.StatusCode
+		}
+	}
+	return status
 }
 
 func extractErrorDetail(err error, status int) string {
 	if err == nil {
 		return http.StatusText(status)
 	}
-	if appErr := model.AsAppError(err); appErr != nil {
-		if strings.TrimSpace(appErr.Message) != "" {
-			return strings.TrimSpace(appErr.Message)
-		}
-		if strings.TrimSpace(appErr.DetailedError) != "" {
-			return strings.TrimSpace(appErr.DetailedError)
+	var raw string
+	var appErr *model.AppError
+	if errors.As(err, &appErr) && appErr != nil {
+		msg := strings.TrimSpace(appErr.Message)
+		detail := strings.TrimSpace(appErr.DetailedError)
+		if msg != "" && msg != appErr.Id {
+			raw = msg
+		} else if detail != "" {
+			raw = detail
+		} else if unwrapped := appErr.Unwrap(); unwrapped != nil {
+			raw = strings.TrimSpace(unwrapped.Error())
+		} else if msg != "" {
+			raw = msg
 		}
 	}
-	msg := strings.TrimSpace(err.Error())
-	if len(msg) > 200 {
-		return msg[:200]
+	if raw == "" {
+		raw = strings.TrimSpace(err.Error())
 	}
-	return msg
+	if raw == "" {
+		return http.StatusText(status)
+	}
+	return truncateRunes(SanitizeSecret(raw), maxErrorDetailRunes)
+}
+
+func isPreConnectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	var certErr x509.UnknownAuthorityError
+	if errors.As(err, &certErr) {
+		return true
+	}
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		return true
+	}
+	var recordErr tls.RecordHeaderError
+	if errors.As(err, &recordErr) {
+		return true
+	}
+	return false
 }
 
 func doWithRetry[T any](
 	ctx context.Context,
 	c *Client,
 	op string,
+	authOn403 bool,
 	call func() (T, *model.Response, error),
 ) (T, error) {
 	var zero T
+	var totalWait time.Duration
+
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
-		if err := c.respectRateLimitWindow(ctx); err != nil {
+		proactiveWait, err := c.respectRateLimitWindow(ctx)
+		if err != nil {
 			return zero, err
 		}
+		totalWait += proactiveWait
 
 		res, resp, err := call()
 		if resp != nil && resp.Header != nil {
@@ -516,33 +732,25 @@ func doWithRetry[T any](
 			return zero, ctx.Err()
 		}
 
-		status := 0
-		if resp != nil {
-			status = resp.StatusCode
-		}
-		if status == 0 {
-			if appErr := model.AsAppError(err); appErr != nil {
-				status = appErr.StatusCode
-			}
-		}
+		status := extractStatusCode(resp, err)
+		detail := extractErrorDetail(err, status)
 
-		if status == http.StatusUnauthorized || status == http.StatusForbidden {
-			detail := extractErrorDetail(err, status)
+		if status == http.StatusUnauthorized || (status == http.StatusForbidden && authOn403) {
 			return zero, &AuthError{
 				StatusCode: status,
 				Message:    fmt.Sprintf("Mattermost authentication failed (%d): %s", status, detail),
 				Err:        err,
 			}
 		}
+		if status == http.StatusForbidden {
+			return zero, &PermissionError{
+				StatusCode: status,
+				Message:    fmt.Sprintf("Mattermost permission denied (403) on %s: %s", op, detail),
+				Err:        err,
+			}
+		}
 
 		if status == http.StatusTooManyRequests {
-			if attempt >= c.maxRetries {
-				return zero, &RateLimitError{
-					StatusCode: http.StatusTooManyRequests,
-					Message:    fmt.Sprintf("Mattermost rate limit exceeded on %s after %d attempts", op, c.maxRetries+1),
-					Err:        err,
-				}
-			}
 			var hdr http.Header
 			if resp != nil {
 				hdr = resp.Header
@@ -556,18 +764,41 @@ func doWithRetry[T any](
 			if expDelay > wait {
 				wait = expDelay
 			}
+			wait += c.boundedJitter()
 			if wait > c.maxBackoff {
 				wait = c.maxBackoff
+			}
+
+			retryAfter := headerDelay
+			if retryAfter <= 0 {
+				retryAfter = wait
+			}
+
+			if attempt >= c.maxRetries {
+				return zero, &RateLimitError{
+					StatusCode: http.StatusTooManyRequests,
+					RetryAfter: retryAfter,
+					Message:    fmt.Sprintf("Mattermost rate limit exceeded on %s after %d attempts", op, c.maxRetries+1),
+					Err:        err,
+				}
+			}
+			if c.maxTotalWait > 0 && totalWait+wait > c.maxTotalWait {
+				return zero, &RateLimitError{
+					StatusCode: http.StatusTooManyRequests,
+					RetryAfter: retryAfter,
+					Message:    fmt.Sprintf("Mattermost rate limit wait budget (%s) exceeded on %s", c.maxTotalWait, op),
+					Err:        err,
+				}
 			}
 			if sleepErr := c.sleep(ctx, wait); sleepErr != nil {
 				return zero, sleepErr
 			}
+			totalWait += wait
 			// Clear tracked rate-limit window after backoff so retry never double-sleeps.
 			c.resetRateLimitWindow()
 			continue
 		}
 
-		detail := extractErrorDetail(err, status)
 		if status > 0 {
 			return zero, &MattermostError{
 				StatusCode: status,
@@ -587,14 +818,117 @@ func doWithRetry[T any](
 	}
 }
 
+// doWrite executes a non-idempotent write request with ZERO automatic retries.
+// It distinguishes pre-connect failures (*MattermostError) from post-send failures (*OutcomeUnknownError).
+func doWrite[T any](
+	ctx context.Context,
+	c *Client,
+	op string,
+	call func(reqCtx context.Context) (T, *model.Response, error),
+) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+
+	var wroteRequest atomic.Bool
+	trace := &httptrace.ClientTrace{
+		WroteHeaders: func() {
+			wroteRequest.Store(true)
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			wroteRequest.Store(true)
+		},
+	}
+	reqCtx := httptrace.WithClientTrace(ctx, trace)
+
+	res, resp, err := call(reqCtx)
+	if resp != nil && resp.Header != nil {
+		c.updateRateLimitState(resp.Header)
+	}
+	if err == nil {
+		return res, nil
+	}
+
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return zero, ctx.Err()
+	}
+
+	status := extractStatusCode(resp, err)
+	detail := extractErrorDetail(err, status)
+
+	if ctx.Err() != nil {
+		if status == 0 && wroteRequest.Load() {
+			return zero, &OutcomeUnknownError{
+				Message: fmt.Sprintf("Request %s may have been sent before timeout: %s", op, detail),
+				Err:     err,
+			}
+		}
+		return zero, ctx.Err()
+	}
+
+	if status == http.StatusUnauthorized {
+		return zero, &AuthError{
+			StatusCode: status,
+			Message:    fmt.Sprintf("Mattermost authentication failed (%d): %s", status, detail),
+			Err:        err,
+		}
+	}
+	if status == http.StatusForbidden {
+		return zero, &PermissionError{
+			StatusCode: status,
+			Message:    fmt.Sprintf("Mattermost permission denied (403) on %s: %s", op, detail),
+			Err:        err,
+		}
+	}
+	if status == http.StatusTooManyRequests {
+		var hdr http.Header
+		if resp != nil {
+			hdr = resp.Header
+		}
+		delay, _ := parseResetDelay(hdr, time.Now())
+		return zero, &RateLimitError{
+			StatusCode: http.StatusTooManyRequests,
+			RetryAfter: delay,
+			Message:    fmt.Sprintf("Mattermost rate limit exceeded on %s: %s", op, detail),
+			Err:        err,
+		}
+	}
+	if status > 0 {
+		return zero, &MattermostError{
+			StatusCode: status,
+			Message:    fmt.Sprintf("Mattermost API error %d on %s: %s", status, op, detail),
+			Err:        err,
+		}
+	}
+
+	var opErr *net.OpError
+	isReadOrWriteOp := errors.As(err, &opErr) && (opErr.Op == "read" || opErr.Op == "write")
+	if wroteRequest.Load() || (!isPreConnectError(err) && (errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		isReadOrWriteOp)) {
+		return zero, &OutcomeUnknownError{
+			Message: fmt.Sprintf("Request %s may have been sent but response was not received: %s", op, detail),
+			Err:     err,
+		}
+	}
+	return zero, &MattermostError{
+		Message: fmt.Sprintf("Request %s failed: %s", op, detail),
+		Err:     err,
+	}
+}
+
 func (c *Client) GetMe(ctx context.Context) (*model.User, error) {
-	return doWithRetry(ctx, c, "GET /users/me", func() (*model.User, *model.Response, error) {
+	return doWithRetry(ctx, c, "GET /users/me", true, func() (*model.User, *model.Response, error) {
 		return c.api.GetMe(ctx, "")
 	})
 }
 
 func (c *Client) GetTeams(ctx context.Context) ([]*model.Team, error) {
-	teams, err := doWithRetry(ctx, c, "GET /users/me/teams", func() ([]*model.Team, *model.Response, error) {
+	teams, err := doWithRetry(ctx, c, "GET /users/me/teams", true, func() ([]*model.Team, *model.Response, error) {
 		return c.api.GetTeamsForUser(ctx, "me", "")
 	})
 	if err != nil {
@@ -607,7 +941,7 @@ func (c *Client) GetTeams(ctx context.Context) ([]*model.Team, error) {
 }
 
 func (c *Client) GetChannels(ctx context.Context) ([]*model.Channel, error) {
-	channels, err := doWithRetry(ctx, c, "GET /users/me/channels", func() ([]*model.Channel, *model.Response, error) {
+	channels, err := doWithRetry(ctx, c, "GET /users/me/channels", false, func() ([]*model.Channel, *model.Response, error) {
 		return c.api.GetChannelsForUserWithLastDeleteAt(ctx, "me", 0)
 	})
 	if err != nil {
@@ -620,8 +954,11 @@ func (c *Client) GetChannels(ctx context.Context) ([]*model.Channel, error) {
 }
 
 func (c *Client) GetTeamChannels(ctx context.Context, teamID string) ([]*model.Channel, error) {
+	if err := ValidateID(teamID); err != nil {
+		return nil, err
+	}
 	op := fmt.Sprintf("GET /users/me/teams/%s/channels", teamID)
-	channels, err := doWithRetry(ctx, c, op, func() ([]*model.Channel, *model.Response, error) {
+	channels, err := doWithRetry(ctx, c, op, false, func() ([]*model.Channel, *model.Response, error) {
 		return c.api.GetChannelsForTeamForUser(ctx, teamID, "me", false, "")
 	})
 	if err != nil {
@@ -634,22 +971,34 @@ func (c *Client) GetTeamChannels(ctx context.Context, teamID string) ([]*model.C
 }
 
 func (c *Client) GetChannel(ctx context.Context, channelID string) (*model.Channel, error) {
+	if err := ValidateID(channelID); err != nil {
+		return nil, err
+	}
 	op := fmt.Sprintf("GET /channels/%s", channelID)
-	return doWithRetry(ctx, c, op, func() (*model.Channel, *model.Response, error) {
+	return doWithRetry(ctx, c, op, false, func() (*model.Channel, *model.Response, error) {
 		return c.api.GetChannel(ctx, channelID)
 	})
 }
 
 func (c *Client) GetUser(ctx context.Context, userID string) (*model.User, error) {
+	if err := ValidateID(userID); err != nil {
+		return nil, err
+	}
 	op := fmt.Sprintf("GET /users/%s", userID)
-	return doWithRetry(ctx, c, op, func() (*model.User, *model.Response, error) {
+	return doWithRetry(ctx, c, op, false, func() (*model.User, *model.Response, error) {
 		return c.api.GetUser(ctx, userID, "")
 	})
 }
 
 func (c *Client) getChannelPostsAfter(ctx context.Context, channelID, afterPostID string, perPage int) (*model.PostList, error) {
+	if err := ValidateID(channelID); err != nil {
+		return nil, err
+	}
+	if err := ValidateID(afterPostID); err != nil {
+		return nil, err
+	}
 	op := fmt.Sprintf("GET /channels/%s/posts?after=%s", channelID, afterPostID)
-	pl, err := doWithRetry(ctx, c, op, func() (*model.PostList, *model.Response, error) {
+	pl, err := doWithRetry(ctx, c, op, false, func() (*model.PostList, *model.Response, error) {
 		return c.api.GetPostsAfter(ctx, channelID, afterPostID, 0, perPage, "", false, false)
 	})
 	if err != nil {
@@ -667,8 +1016,11 @@ func (c *Client) getChannelPostsAfter(ctx context.Context, channelID, afterPostI
 // GetChannelPostsSince fetches posts updated since sinceMs and paginates past Mattermost's
 // 1000-post `since` cap using GetPostsAfter(perPage=200).
 func (c *Client) GetChannelPostsSince(ctx context.Context, channelID string, sinceMs int64) (*model.PostList, error) {
+	if err := ValidateID(channelID); err != nil {
+		return nil, err
+	}
 	op := fmt.Sprintf("GET /channels/%s/posts?since=%d", channelID, sinceMs)
-	initial, err := doWithRetry(ctx, c, op, func() (*model.PostList, *model.Response, error) {
+	initial, err := doWithRetry(ctx, c, op, false, func() (*model.PostList, *model.Response, error) {
 		return c.api.GetPostsSince(ctx, channelID, sinceMs, false)
 	})
 	if err != nil {
@@ -727,8 +1079,11 @@ func (c *Client) GetChannelPostsSince(ctx context.Context, channelID string, sin
 }
 
 func (c *Client) GetPost(ctx context.Context, postID string) (*model.Post, error) {
+	if err := ValidateID(postID); err != nil {
+		return nil, err
+	}
 	op := fmt.Sprintf("GET /posts/%s", postID)
-	return doWithRetry(ctx, c, op, func() (*model.Post, *model.Response, error) {
+	return doWithRetry(ctx, c, op, false, func() (*model.Post, *model.Response, error) {
 		return c.api.GetPost(ctx, postID, "")
 	})
 }
@@ -737,14 +1092,25 @@ func (c *Client) CreatePost(ctx context.Context, post *model.Post) (*model.Post,
 	if post == nil {
 		return nil, &MattermostError{Message: "CreatePost requires a non-nil post"}
 	}
-	return doWithRetry(ctx, c, "POST /posts", func() (*model.Post, *model.Response, error) {
-		return c.api.CreatePost(ctx, post)
+	if err := ValidateID(post.ChannelId); err != nil {
+		return nil, err
+	}
+	if post.RootId != "" {
+		if err := ValidateID(post.RootId); err != nil {
+			return nil, err
+		}
+	}
+	return doWrite(ctx, c, "POST /posts", func(reqCtx context.Context) (*model.Post, *model.Response, error) {
+		return c.api.CreatePost(reqCtx, post)
 	})
 }
 
 func (c *Client) GetPostThread(ctx context.Context, postID string) (*model.PostList, error) {
+	if err := ValidateID(postID); err != nil {
+		return nil, err
+	}
 	op := fmt.Sprintf("GET /posts/%s/thread", postID)
-	pl, err := doWithRetry(ctx, c, op, func() (*model.PostList, *model.Response, error) {
+	pl, err := doWithRetry(ctx, c, op, false, func() (*model.PostList, *model.Response, error) {
 		return c.api.GetPostThread(ctx, postID, "", false)
 	})
 	if err != nil {
@@ -761,6 +1127,9 @@ func (c *Client) GetPostThread(ctx context.Context, postID string) (*model.PostL
 
 // GetUserThreads fetches CRT user threads, returning (nil, nil) gracefully on HTTP 400/404/501.
 func (c *Client) GetUserThreads(ctx context.Context, teamID string, sinceMs int64) ([]*model.ThreadResponse, error) {
+	if err := ValidateID(teamID); err != nil {
+		return nil, err
+	}
 	opts := model.GetUserThreadsOpts{
 		Extended: true,
 	}
@@ -768,7 +1137,7 @@ func (c *Client) GetUserThreads(ctx context.Context, teamID string, sinceMs int6
 		opts.Since = uint64(sinceMs)
 	}
 	op := fmt.Sprintf("GET /users/me/teams/%s/threads", teamID)
-	threads, err := doWithRetry(ctx, c, op, func() (*model.Threads, *model.Response, error) {
+	threads, err := doWithRetry(ctx, c, op, false, func() (*model.Threads, *model.Response, error) {
 		return c.api.GetUserThreads(ctx, "me", teamID, opts)
 	})
 	if err != nil {
@@ -791,8 +1160,11 @@ func (c *Client) GetUserThreads(ctx context.Context, teamID string, sinceMs int6
 }
 
 func (c *Client) SearchPosts(ctx context.Context, teamID, terms string) (*model.PostList, error) {
+	if err := ValidateID(teamID); err != nil {
+		return nil, err
+	}
 	op := fmt.Sprintf("POST /teams/%s/posts/search", teamID)
-	pl, err := doWithRetry(ctx, c, op, func() (*model.PostList, *model.Response, error) {
+	pl, err := doWithRetry(ctx, c, op, false, func() (*model.PostList, *model.Response, error) {
 		return c.api.SearchPosts(ctx, teamID, terms, false)
 	})
 	if err != nil {
@@ -808,8 +1180,11 @@ func (c *Client) SearchPosts(ctx context.Context, teamID, terms string) (*model.
 }
 
 func (c *Client) GetPostReactions(ctx context.Context, postID string) ([]*model.Reaction, error) {
+	if err := ValidateID(postID); err != nil {
+		return nil, err
+	}
 	op := fmt.Sprintf("GET /posts/%s/reactions", postID)
-	reactions, err := doWithRetry(ctx, c, op, func() ([]*model.Reaction, *model.Response, error) {
+	reactions, err := doWithRetry(ctx, c, op, false, func() ([]*model.Reaction, *model.Response, error) {
 		return c.api.GetReactions(ctx, postID)
 	})
 	if err != nil {
@@ -860,6 +1235,27 @@ func (c *Client) DialWebSocket(ctx context.Context, connID string, seq int64) (W
 	if c.tlsConfig != nil {
 		tlsClone = c.tlsConfig.Clone()
 	}
+
+	// Abort an in-flight WebSocket HTTP upgrade if ctx cancels after TCP dial succeeds.
+	var (
+		connMu      sync.Mutex
+		dialedConn  net.Conn
+		handshakeOK bool
+	)
+	doneCh := make(chan struct{})
+	defer close(doneCh)
+	go func() {
+		select {
+		case <-ctx.Done():
+			connMu.Lock()
+			if !handshakeOK && dialedConn != nil {
+				_ = dialedConn.Close()
+			}
+			connMu.Unlock()
+		case <-doneCh:
+		}
+	}()
+
 	dialer := &websocket.Dialer{
 		Proxy:            http.ProxyFromEnvironment,
 		HandshakeTimeout: c.timeout,
@@ -869,7 +1265,19 @@ func (c *Client) DialWebSocket(ctx context.Context, connID string, seq int64) (W
 				return nil, err
 			}
 			nd := &net.Dialer{Timeout: c.timeout, KeepAlive: 30 * time.Second}
-			return nd.DialContext(ctx, network, addr)
+			conn, err := nd.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			connMu.Lock()
+			if ctx.Err() != nil {
+				connMu.Unlock()
+				_ = conn.Close()
+				return nil, ctx.Err()
+			}
+			dialedConn = conn
+			connMu.Unlock()
+			return conn, nil
 		},
 	}
 
@@ -889,6 +1297,10 @@ func (c *Client) DialWebSocket(ctx context.Context, connID string, seq int64) (W
 	} else {
 		wsc, err = model.NewWebSocketClient4WithDialer(dialer, wsBase, c.token)
 	}
+	connMu.Lock()
+	handshakeOK = true
+	connMu.Unlock()
+
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -902,6 +1314,10 @@ func (c *Client) DialWebSocket(ctx context.Context, connID string, seq int64) (W
 			Message: fmt.Sprintf("WebSocket connect failed: %s", extractErrorDetail(err, 0)),
 			Err:     err,
 		}
+	}
+	if ctx.Err() != nil {
+		wsc.Close()
+		return nil, ctx.Err()
 	}
 
 	wsc.Listen()
@@ -929,7 +1345,10 @@ func (c *Client) checkHandshakeAuthError(ctx context.Context, connID string, seq
 	if err != nil || resp == nil {
 		return nil
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return &AuthError{
 			StatusCode: resp.StatusCode,

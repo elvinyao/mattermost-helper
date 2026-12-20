@@ -8,9 +8,11 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"mattermost-helper/internal/config"
+	"mattermost-helper/internal/mm"
 	"mattermost-helper/internal/store"
 	syncmgr "mattermost-helper/internal/sync"
 )
@@ -33,10 +36,12 @@ const (
 )
 
 var (
-	// ErrNotFound maps to HTTP 404 in POST /api/items/:unit_key/reply.
+	// ErrNotFound maps to HTTP 404 in item action endpoints.
 	ErrNotFound = syncmgr.ErrNotFound
-	// ErrNotConnected maps to HTTP 409 in POST /api/items/:unit_key/reply.
+	// ErrNotConnected maps to HTTP 409 in item action endpoints.
 	ErrNotConnected = syncmgr.ErrNotConnected
+
+	errUnsupportedMediaType = errors.New("Content-Type must be application/json")
 )
 
 // ReplyResult describes the outcome of posting a direct reply via SyncController.
@@ -53,6 +58,7 @@ type SyncController interface {
 	Reload(conn config.ResolvedConnection)
 	Status() any
 	ReplyToItem(ctx context.Context, unitKey, text string) (*ReplyResult, error)
+	LoadFullThread(ctx context.Context, unitKey string) ([]store.Message, error)
 }
 
 // Broadcaster fans out SSE JSON events to connected clients without blocking publishers.
@@ -280,6 +286,140 @@ func securityHeadersMiddleware() gin.HandlerFunc {
 	}
 }
 
+func isStateChangingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func requireSameOriginMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !isStateChangingMethod(c.Request.Method) {
+			c.Next()
+			return
+		}
+		block := func() {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"error":  "cross-origin request blocked",
+				"detail": "cross-origin request blocked",
+				"code":   "csrf_blocked",
+			})
+		}
+
+		if sfs := strings.TrimSpace(c.GetHeader("Sec-Fetch-Site")); sfs != "" {
+			lower := strings.ToLower(sfs)
+			if lower != "same-origin" && lower != "none" {
+				block()
+				return
+			}
+		}
+
+		if origin := strings.TrimSpace(c.GetHeader("Origin")); origin != "" {
+			if strings.EqualFold(origin, "null") {
+				block()
+				return
+			}
+			u, err := url.Parse(origin)
+			if err != nil || u.Host == "" || !strings.EqualFold(u.Host, c.Request.Host) {
+				block()
+				return
+			}
+		} else if referer := strings.TrimSpace(c.GetHeader("Referer")); referer != "" {
+			u, err := url.Parse(referer)
+			if err != nil || u.Host == "" || !strings.EqualFold(u.Host, c.Request.Host) {
+				block()
+				return
+			}
+		}
+
+		c.Next()
+	}
+}
+
+func checkJSONContentType(raw string) error {
+	ct := strings.TrimSpace(raw)
+	if ct == "" {
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		return errUnsupportedMediaType
+	}
+	return nil
+}
+
+func writeDecodeError(c *gin.Context, err error) {
+	if errors.Is(err, errUnsupportedMediaType) {
+		c.JSON(http.StatusUnsupportedMediaType, gin.H{
+			"error":  err.Error(),
+			"detail": err.Error(),
+			"code":   "unsupported_media_type",
+		})
+		return
+	}
+	c.JSON(http.StatusBadRequest, gin.H{"detail": err.Error()})
+}
+
+func writeSyncActionError(c *gin.Context, err error) {
+	var unknownErr *mm.OutcomeUnknownError
+	if errors.As(err, &unknownErr) {
+		c.JSON(http.StatusGatewayTimeout, gin.H{
+			"error":  unknownErr.Error(),
+			"detail": unknownErr.Error(),
+			"code":   "outcome_unknown",
+		})
+		return
+	}
+	var permErr *mm.PermissionError
+	if errors.As(err, &permErr) {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error":  permErr.Error(),
+			"detail": permErr.Error(),
+			"code":   "permission_denied",
+		})
+		return
+	}
+	var rlErr *mm.RateLimitError
+	if errors.As(err, &rlErr) {
+		retrySec := 0
+		if rlErr.RetryAfter > 0 {
+			retrySec = int(math.Ceil(rlErr.RetryAfter.Seconds()))
+		}
+		if retrySec > 0 {
+			c.Header("Retry-After", strconv.Itoa(retrySec))
+		}
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":           rlErr.Error(),
+			"detail":          rlErr.Error(),
+			"code":            "rate_limited",
+			"retry_after_sec": retrySec,
+		})
+		return
+	}
+	switch {
+	case errors.Is(err, syncmgr.ErrNotFound):
+		c.JSON(http.StatusNotFound, gin.H{
+			"error":  err.Error(),
+			"detail": err.Error(),
+			"code":   "not_found",
+		})
+	case errors.Is(err, syncmgr.ErrNotConnected):
+		c.JSON(http.StatusConflict, gin.H{
+			"error":  err.Error(),
+			"detail": err.Error(),
+			"code":   "not_connected",
+		})
+	default:
+		c.JSON(http.StatusBadGateway, gin.H{
+			"error":  err.Error(),
+			"detail": err.Error(),
+		})
+	}
+}
+
 func truncateRunes(s string, maxLen int) string {
 	if maxLen <= 0 || utf8.RuneCountInString(s) <= maxLen {
 		return s
@@ -309,8 +449,14 @@ func contentTypeForPath(name string, data []byte) string {
 	}
 }
 
-func decodeJSONBody(r io.Reader, dst any) error {
-	limited := io.LimitReader(r, maxRequestBodyBytes)
+func decodeJSONBody(req *http.Request, dst any) error {
+	if req == nil || req.Body == nil {
+		return errors.New("request body is empty")
+	}
+	if err := checkJSONContentType(req.Header.Get("Content-Type")); err != nil {
+		return err
+	}
+	limited := io.LimitReader(req.Body, maxRequestBodyBytes)
 	raw, err := io.ReadAll(limited)
 	if err != nil {
 		return err
@@ -403,8 +549,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	r.GET("/static/*filepath", serveStatic)
 	r.HEAD("/static/*filepath", serveStatic)
 
+	api := r.Group("/api", requireSameOriginMiddleware())
+
 	// Health
-	r.GET("/api/health", func(c *gin.Context) {
+	api.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"ok":      true,
 			"desktop": cfg.DesktopMode,
@@ -413,7 +561,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	})
 
 	// Items collection, bulk clear & bulk restore
-	r.GET("/api/items", func(c *gin.Context) {
+	api.GET("/items", func(c *gin.Context) {
 		cleanState := strings.TrimSpace(c.Query("state"))
 		if cleanState != "" && !store.IsValidState(cleanState) {
 			c.JSON(http.StatusBadRequest, gin.H{"detail": fmt.Sprintf("Invalid state: %s", cleanState)})
@@ -443,7 +591,11 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		})
 	})
 
-	r.POST("/api/items/bulk-clear-fyi", func(c *gin.Context) {
+	api.POST("/items/bulk-clear-fyi", func(c *gin.Context) {
+		if ctErr := checkJSONContentType(c.GetHeader("Content-Type")); ctErr != nil {
+			writeDecodeError(c, ctErr)
+			return
+		}
 		fyiItems, listErr := cfg.DB.ListItemsFiltered("fyi", "", "", "")
 		if listErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"detail": listErr.Error()})
@@ -475,10 +627,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		})
 	})
 
-	r.POST("/api/items/bulk-restore", func(c *gin.Context) {
+	api.POST("/items/bulk-restore", func(c *gin.Context) {
 		var payload bulkRestorePayload
-		if decErr := decodeJSONBody(c.Request.Body, &payload); decErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+		if decErr := decodeJSONBody(c.Request, &payload); decErr != nil {
+			writeDecodeError(c, decErr)
 			return
 		}
 		if len(payload.Items) == 0 {
@@ -599,7 +751,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	})
 
 	// Single item detail & patch (uses :unit_key so POST /api/items/bulk-clear-fyi coexists cleanly)
-	r.GET("/api/items/:unit_key", func(c *gin.Context) {
+	api.GET("/items/:unit_key", func(c *gin.Context) {
 		unitKey := unescapeParam(c.Param("unit_key"))
 		item, getErr := cfg.DB.GetItem(unitKey)
 		if getErr != nil {
@@ -621,7 +773,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		})
 	})
 
-	r.PATCH("/api/items/:unit_key", func(c *gin.Context) {
+	api.PATCH("/items/:unit_key", func(c *gin.Context) {
 		unitKey := unescapeParam(c.Param("unit_key"))
 		existing, getErr := cfg.DB.GetItem(unitKey)
 		if getErr != nil {
@@ -634,8 +786,8 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		}
 
 		var payload itemPatchPayload
-		if decErr := decodeJSONBody(c.Request.Body, &payload); decErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+		if decErr := decodeJSONBody(c.Request, &payload); decErr != nil {
+			writeDecodeError(c, decErr)
 			return
 		}
 
@@ -797,11 +949,11 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		})
 	})
 
-	r.POST("/api/items/:unit_key/reply", func(c *gin.Context) {
+	api.POST("/items/:unit_key/reply", func(c *gin.Context) {
 		unitKey := unescapeParam(c.Param("unit_key"))
 		var payload itemReplyPayload
-		if decErr := decodeJSONBody(c.Request.Body, &payload); decErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+		if decErr := decodeJSONBody(c.Request, &payload); decErr != nil {
+			writeDecodeError(c, decErr)
 			return
 		}
 		msg := strings.TrimSpace(payload.Message)
@@ -814,20 +966,17 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			return
 		}
 		if cfg.Sync == nil {
-			c.JSON(http.StatusConflict, gin.H{"detail": ErrNotConnected.Error()})
+			c.JSON(http.StatusConflict, gin.H{
+				"error":  ErrNotConnected.Error(),
+				"detail": ErrNotConnected.Error(),
+				"code":   "not_connected",
+			})
 			return
 		}
 
 		res, replyErr := cfg.Sync.ReplyToItem(c.Request.Context(), unitKey, msg)
 		if replyErr != nil {
-			switch {
-			case errors.Is(replyErr, syncmgr.ErrNotFound):
-				c.JSON(http.StatusNotFound, gin.H{"detail": replyErr.Error()})
-			case errors.Is(replyErr, syncmgr.ErrNotConnected):
-				c.JSON(http.StatusConflict, gin.H{"detail": replyErr.Error()})
-			default:
-				c.JSON(http.StatusBadGateway, gin.H{"detail": replyErr.Error()})
-			}
+			writeSyncActionError(c, replyErr)
 			return
 		}
 
@@ -864,8 +1013,40 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		})
 	})
 
+	api.POST("/items/:unit_key/load-thread", func(c *gin.Context) {
+		if ctErr := checkJSONContentType(c.GetHeader("Content-Type")); ctErr != nil {
+			writeDecodeError(c, ctErr)
+			return
+		}
+		unitKey := unescapeParam(c.Param("unit_key"))
+		if cfg.Sync == nil {
+			c.JSON(http.StatusConflict, gin.H{
+				"error":  ErrNotConnected.Error(),
+				"detail": ErrNotConnected.Error(),
+				"code":   "not_connected",
+			})
+			return
+		}
+		msgs, loadErr := cfg.Sync.LoadFullThread(c.Request.Context(), unitKey)
+		if loadErr != nil {
+			writeSyncActionError(c, loadErr)
+			return
+		}
+		if msgs == nil {
+			msgs = []store.Message{}
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"messages": msgs,
+			"count":    len(msgs),
+		})
+	})
+
 	// Manual sync trigger
-	r.POST("/api/sync", func(c *gin.Context) {
+	api.POST("/sync", func(c *gin.Context) {
+		if ctErr := checkJSONContentType(c.GetHeader("Content-Type")); ctErr != nil {
+			writeDecodeError(c, ctErr)
+			return
+		}
 		var (
 			result  any
 			syncErr error
@@ -891,14 +1072,14 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	})
 
 	// User Settings
-	r.GET("/api/settings", func(c *gin.Context) {
+	api.GET("/settings", func(c *gin.Context) {
 		c.JSON(http.StatusOK, cfg.Settings.Load())
 	})
 
-	r.PUT("/api/settings", func(c *gin.Context) {
+	api.PUT("/settings", func(c *gin.Context) {
 		var parsed config.UserSettings
-		if decErr := decodeJSONBody(c.Request.Body, &parsed); decErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+		if decErr := decodeJSONBody(c.Request, &parsed); decErr != nil {
+			writeDecodeError(c, decErr)
 			return
 		}
 		saved, saveErr := cfg.Settings.Save(parsed)
@@ -914,14 +1095,14 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	})
 
 	// Mattermost Connection (NEVER leaks raw PAT!)
-	r.GET("/api/connection", func(c *gin.Context) {
+	api.GET("/connection", func(c *gin.Context) {
 		c.JSON(http.StatusOK, cfg.Connections.PublicView(cfg.Env))
 	})
 
-	r.PUT("/api/connection", func(c *gin.Context) {
+	api.PUT("/connection", func(c *gin.Context) {
 		var payload connectionPatchPayload
-		if decErr := decodeJSONBody(c.Request.Body, &payload); decErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+		if decErr := decodeJSONBody(c.Request, &payload); decErr != nil {
+			writeDecodeError(c, decErr)
 			return
 		}
 
@@ -962,10 +1143,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	})
 
 	// External URL launcher for desktop mode
-	r.POST("/api/open-url", func(c *gin.Context) {
+	api.POST("/open-url", func(c *gin.Context) {
 		var payload openURLPayload
-		if decErr := decodeJSONBody(c.Request.Body, &payload); decErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"detail": decErr.Error()})
+		if decErr := decodeJSONBody(c.Request, &payload); decErr != nil {
+			writeDecodeError(c, decErr)
 			return
 		}
 		clean, valErr := ValidateExternalURL(payload.URL)
@@ -981,7 +1162,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	})
 
 	// SSE live events stream
-	r.GET("/api/events", func(c *gin.Context) {
+	api.GET("/events", func(c *gin.Context) {
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")

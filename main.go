@@ -79,6 +79,10 @@ func (a syncAdapter) ReplyToItem(ctx context.Context, unitKey, text string) (*we
 	}, nil
 }
 
+func (a syncAdapter) LoadFullThread(ctx context.Context, unitKey string) ([]store.Message, error) {
+	return a.m.LoadFullThread(ctx, unitKey)
+}
+
 func main() {
 	demoFlag := flag.Bool("demo", false, "run with realistic sample data and zero Mattermost network calls")
 	hostFlag := flag.String("host", "", "bind host (overrides MM_HOST, default 127.0.0.1)")

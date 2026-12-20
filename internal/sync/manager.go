@@ -35,7 +35,26 @@ var (
 	ErrNotConnected = errors.New("Mattermost is not connected")
 	// ErrNotFound is returned when the requested inbox item does not exist.
 	ErrNotFound = errors.New("item not found")
+
+	errWSPingTimeout = errors.New("WebSocket ping timeout")
 )
+
+const maxThreadMessages = 200
+
+func isSkippableResourceError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var permErr *mm.PermissionError
+	if errors.As(err, &permErr) {
+		return true
+	}
+	var mmErr *mm.MattermostError
+	if errors.As(err, &mmErr) && mmErr.StatusCode == http.StatusNotFound {
+		return true
+	}
+	return false
+}
 
 // MeInfo summarizes the currently authenticated Mattermost user for UI status.
 type MeInfo struct {
@@ -397,7 +416,7 @@ func (m *Manager) Start(ctx context.Context) {
 
 	if m.demoMode {
 		if err := m.db.SeedDemoData(); err != nil {
-			log.Printf("sync: seed demo data failed: %v", err)
+			log.Printf("sync: seed demo data failed: %s", mm.SanitizeSecret(err.Error()))
 		}
 		m.stateMu.Lock()
 		mmURL := m.conn.MMURL
@@ -565,7 +584,7 @@ func (m *Manager) startWorkerLocked(conn config.ResolvedConnection) bool {
 	}
 	if err != nil {
 		m.state = "error"
-		msg := err.Error()
+		msg := mm.SanitizeSecret(err.Error())
 		m.errMsg = &msg
 		m.stateMu.Unlock()
 		return true
@@ -625,7 +644,7 @@ func (m *Manager) runMaintenanceOnce() int {
 
 	changed, err := eng.RunMaintenanceTick(nowMs())
 	if err != nil {
-		log.Printf("sync: maintenance tick failed: %v", err)
+		log.Printf("sync: maintenance tick failed: %s", mm.SanitizeSecret(err.Error()))
 		return 0
 	}
 	if changed > 0 {
@@ -679,7 +698,7 @@ func (m *Manager) ensureBootstrapped(ctx context.Context, client mm.API) (*engin
 
 	if meID != "" {
 		if err := m.db.UpsertUser(meID, meUsername, meDisplay); err != nil {
-			log.Printf("sync: upsert me user failed: %v", err)
+			log.Printf("sync: upsert me user failed: %s", mm.SanitizeSecret(err.Error()))
 		}
 	}
 
@@ -737,11 +756,11 @@ func (m *Manager) applyDefaultTeam(teamName string, eng *engine.ActionEngine) in
 		activeEng.SetDefaultTeam(clean)
 	}
 	if err := m.db.SetKV("default_team_name", clean); err != nil {
-		log.Printf("sync: persist default_team_name failed: %v", err)
+		log.Printf("sync: persist default_team_name failed: %s", mm.SanitizeSecret(err.Error()))
 	}
 	repaired, err := m.db.RepairRedirectLinks(mmURL, clean)
 	if err != nil {
-		log.Printf("sync: repair redirect links failed: %v", err)
+		log.Printf("sync: repair redirect links failed: %s", mm.SanitizeSecret(err.Error()))
 		return 0
 	}
 	return repaired
@@ -770,6 +789,7 @@ func (m *Manager) getSender(ctx context.Context, client mm.API, userID, fallback
 		if ctx.Err() != nil {
 			return engine.Sender{}, ctx.Err()
 		}
+		log.Printf("sync: GetUser(%s) skipped: %s", userID, mm.SanitizeSecret(err.Error()))
 		uname := strings.TrimLeft(strings.TrimSpace(fallbackUsername), "@")
 		display := uname
 		if display == "" {
@@ -805,11 +825,17 @@ func (m *Manager) getSender(ctx context.Context, client mm.API, userID, fallback
 }
 
 func (m *Manager) getChannel(ctx context.Context, client mm.API, channelID string, fallbackData map[string]any) (*store.Channel, error) {
-	if channelID != "" {
-		cached, err := m.db.GetChannel(channelID)
-		if err == nil && cached != nil && cached.Type != "" {
-			return cached, nil
-		}
+	if channelID == "" {
+		return &store.Channel{
+			Type:        stringField(fallbackData, "channel_type"),
+			Name:        stringField(fallbackData, "channel_name"),
+			DisplayName: stringField(fallbackData, "channel_display_name"),
+			TeamName:    stringField(fallbackData, "team_name"),
+		}, nil
+	}
+	cached, err := m.db.GetChannel(channelID)
+	if err == nil && cached != nil && cached.Type != "" {
+		return cached, nil
 	}
 
 	ch, err := client.GetChannel(ctx, channelID)
@@ -821,6 +847,7 @@ func (m *Manager) getChannel(ctx context.Context, client mm.API, channelID strin
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		log.Printf("sync: GetChannel(%s) skipped: %s", channelID, mm.SanitizeSecret(err.Error()))
 		return &store.Channel{
 			ID:          channelID,
 			Type:        stringField(fallbackData, "channel_type"),
@@ -873,6 +900,7 @@ func (m *Manager) lookupTeamName(ctx context.Context, client mm.API, teamID stri
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
+		log.Printf("sync: GetTeams(lookup=%s) skipped: %s", teamID, mm.SanitizeSecret(err.Error()))
 		return "", nil
 	}
 	m.stateMu.Lock()
@@ -923,6 +951,7 @@ func (m *Manager) seedTrackedThreads(ctx context.Context, client mm.API, teams [
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
+				log.Printf("sync: SearchPosts(team=%s) skipped: %s", team.Id, mm.SanitizeSecret(err.Error()))
 			} else {
 				for _, post := range mm.ExtractSortedPosts(searchRes) {
 					if post.UserId == meID {
@@ -949,6 +978,7 @@ func (m *Manager) seedTrackedThreads(ctx context.Context, client mm.API, teams [
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			log.Printf("sync: GetUserThreads(team=%s) skipped: %s", team.Id, mm.SanitizeSecret(err.Error()))
 			continue
 		}
 		for _, thread := range threads {
@@ -1005,6 +1035,10 @@ func (m *Manager) fetchAllChannels(ctx context.Context, client mm.API, teams []*
 		}
 		teamChs, tErr := client.GetTeamChannels(ctx, team.Id)
 		if tErr != nil {
+			if isSkippableResourceError(tErr) {
+				log.Printf("sync: GetTeamChannels(team=%s) skipped: %s", team.Id, mm.SanitizeSecret(tErr.Error()))
+				continue
+			}
 			return nil, tErr
 		}
 		for _, ch := range teamChs {
@@ -1153,6 +1187,7 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 		channel    store.Channel
 		posts      []*model.Post
 		remoteLast int64
+		skipped    bool
 	}
 	batches := make([]fetchBatch, len(jobs))
 
@@ -1173,18 +1208,27 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 			select {
 			case sem <- struct{}{}:
 			case <-fetchCtx.Done():
+				batches[idx].skipped = true
 				return
 			}
 			defer func() { <-sem }()
 
 			postList, fetchErr := client.GetChannelPostsSince(fetchCtx, j.channel.ID, j.sinceMs)
 			if fetchErr != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = fetchErr
-					cancelFetch()
+				if isSkippableResourceError(fetchErr) {
+					log.Printf("sync: skipping channel %s: %s", j.channel.ID, mm.SanitizeSecret(fetchErr.Error()))
+					batches[idx].skipped = true
+					return
 				}
+				errMu.Lock()
+				var newAuth *mm.AuthError
+				var prevAuth *mm.AuthError
+				if firstErr == nil || (errors.As(fetchErr, &newAuth) && !errors.As(firstErr, &prevAuth)) {
+					firstErr = fetchErr
+				}
+				cancelFetch()
 				errMu.Unlock()
+				batches[idx].skipped = true
 				return
 			}
 			batches[idx] = fetchBatch{
@@ -1200,8 +1244,13 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 		return m.handleSyncError(ctx, gen, firstErr)
 	}
 
+	syncedChannels := 0
 	updatedItems := repairedLinks
 	for _, batch := range batches {
+		if batch.skipped {
+			continue
+		}
+		syncedChannels++
 		ch := batch.channel
 		maxTS := batch.remoteLast
 		for _, post := range batch.posts {
@@ -1212,7 +1261,7 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 			}
 			res, pErr := eng.ProcessPost(post, &ch, sender, nil, false)
 			if pErr != nil {
-				log.Printf("sync: process_post %s failed: %v", post.Id, pErr)
+				log.Printf("sync: process_post %s failed: %s", post.Id, mm.SanitizeSecret(pErr.Error()))
 				continue
 			}
 			if res != nil {
@@ -1247,7 +1296,7 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 
 	result := SyncResult{
 		OK:             true,
-		SyncedChannels: len(jobs),
+		SyncedChannels: syncedChannels,
 		UpdatedItems:   updatedItems,
 	}
 	if updatedItems > 0 {
@@ -1267,13 +1316,13 @@ func (m *Manager) handleSyncError(ctx context.Context, gen uint64, err error) Sy
 	}
 	var authErr *mm.AuthError
 	if errors.As(err, &authErr) {
-		msg := authErr.Error()
+		msg := mm.SanitizeSecret(authErr.Error())
 		if m.setStatusForGen(gen, "auth_error", &msg) {
 			m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 		}
 		return SyncResult{OK: false, Error: msg}
 	}
-	msg := err.Error()
+	msg := mm.SanitizeSecret(err.Error())
 	m.stateMu.Lock()
 	changed := m.generation == gen
 	if changed {
@@ -1310,15 +1359,17 @@ func (m *Manager) HandleWSResponse(resp *model.WebSocketResponse) error {
 		return nil
 	}
 	errID := strings.ToLower(resp.Error.Id)
+	errMsgLower := strings.ToLower(resp.Error.Message)
 	status := resp.Error.StatusCode
 	if status == http.StatusUnauthorized ||
 		status == http.StatusForbidden ||
 		strings.Contains(errID, "session") ||
-		strings.Contains(errID, "auth") {
+		strings.Contains(errID, "auth") ||
+		strings.Contains(errMsgLower, "invalid_or_expired_session") {
 		if status == 0 {
 			status = http.StatusUnauthorized
 		}
-		msg := strings.TrimSpace(resp.Error.Message)
+		msg := mm.SanitizeSecret(strings.TrimSpace(resp.Error.Message))
 		if msg == "" {
 			msg = "WebSocket authentication failed"
 		}
@@ -1516,6 +1567,7 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
+					log.Printf("sync: skipping reaction post %s: %s", reaction.PostId, mm.SanitizeSecret(err.Error()))
 					return nil, nil
 				}
 				post = fetched
@@ -1781,6 +1833,125 @@ func (m *Manager) ReplyToItem(ctx context.Context, unitKey, text string) (*Reply
 	}, nil
 }
 
+// LoadFullThread fetches the full Mattermost thread for an item (up to the latest 200 non-system,
+// non-deleted posts), persists them idempotently to SQLite, publishes an SSE refresh, and returns
+// the stored messages sorted oldest-first.
+func (m *Manager) LoadFullThread(ctx context.Context, unitKey string) ([]store.Message, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unitKey = strings.TrimSpace(unitKey)
+
+	item, err := m.db.GetItem(unitKey)
+	if err != nil {
+		return nil, err
+	}
+	if item == nil {
+		return nil, ErrNotFound
+	}
+
+	if m.demoMode {
+		return m.db.ListMessages(unitKey, maxThreadMessages)
+	}
+
+	m.stateMu.RLock()
+	configured := m.conn.IsConfigured()
+	client := m.client
+	eng := m.engine
+	me := m.me
+	m.stateMu.RUnlock()
+
+	if !configured || client == nil || eng == nil {
+		return nil, ErrNotConnected
+	}
+
+	targetPostID := strings.TrimSpace(item.RootID)
+	if targetPostID == "" {
+		targetPostID = strings.TrimSpace(item.LatestPostID)
+	}
+	if targetPostID == "" {
+		return m.db.ListMessages(unitKey, maxThreadMessages)
+	}
+
+	postList, err := client.GetPostThread(ctx, targetPostID)
+	if err != nil {
+		if isSkippableResourceError(err) {
+			log.Printf("sync: LoadFullThread(%s, post=%s) skipped: %s", unitKey, targetPostID, mm.SanitizeSecret(err.Error()))
+		}
+		return nil, err
+	}
+
+	allPosts := mm.ExtractSortedPosts(postList)
+	filtered := make([]*model.Post, 0, len(allPosts))
+	for _, p := range allPosts {
+		if p == nil || p.Id == "" || p.Type != "" || p.DeleteAt > 0 {
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+	if len(filtered) > maxThreadMessages {
+		filtered = filtered[len(filtered)-maxThreadMessages:]
+	}
+
+	meID := ""
+	meDisplay := ""
+	if me != nil {
+		meID = me.ID
+		meDisplay = strings.TrimSpace(me.DisplayName)
+		if meDisplay == "" {
+			meDisplay = strings.TrimSpace(me.Username)
+		}
+	}
+
+	for _, p := range filtered {
+		m.cachePost(p)
+		isMe := meID != "" && p.UserId == meID
+		senderName := ""
+		if isMe && meDisplay != "" {
+			senderName = meDisplay
+		} else {
+			sender, sErr := m.getSender(ctx, client, p.UserId, "")
+			if sErr != nil {
+				return nil, sErr
+			}
+			senderName = strings.TrimSpace(sender.DisplayName)
+			if senderName == "" {
+				senderName = strings.TrimSpace(sender.Username)
+			}
+			if senderName == "" {
+				senderName = p.UserId
+			}
+		}
+		createAt := p.CreateAt
+		if createAt == 0 {
+			createAt = nowMs()
+		}
+		if err := m.db.AddMessage(store.Message{
+			PostID:     p.Id,
+			UnitKey:    unitKey,
+			SenderID:   p.UserId,
+			SenderName: senderName,
+			Text:       p.Message,
+			CreateAt:   createAt,
+			IsMe:       isMe,
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	msgs, err := m.db.ListMessages(unitKey, maxThreadMessages)
+	if err != nil {
+		return nil, err
+	}
+	m.emitChange(map[string]any{
+		"type":     "refresh",
+		"reason":   "load_thread",
+		"unit_key": unitKey,
+		"sync":     m.Status(),
+	})
+	return msgs, nil
+}
+
 func (m *Manager) runLiveLoop(ctx context.Context, client mm.API, gen uint64) {
 	backoff := initialWSBackoff
 
@@ -1815,14 +1986,14 @@ func (m *Manager) runLiveLoop(ctx context.Context, client mm.API, gen uint64) {
 			}
 			var authErr *mm.AuthError
 			if errors.As(err, &authErr) {
-				msg := authErr.Error()
+				msg := mm.SanitizeSecret(authErr.Error())
 				if m.setStatusForGen(gen, "auth_error", &msg) {
 					m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 				}
 				return
 			}
 
-			msg := err.Error()
+			msg := mm.SanitizeSecret(err.Error())
 			if m.setStatusForGen(gen, "reconnecting", &msg) {
 				m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 			}
@@ -1840,9 +2011,18 @@ func (m *Manager) runLiveLoop(ctx context.Context, client mm.API, gen uint64) {
 			return
 		}
 
+		if errors.Is(disconnectErr, errWSPingTimeout) {
+			// Force REST catch-up on reconnect after a zombie-socket ping timeout.
+			m.stateMu.Lock()
+			if m.generation == gen {
+				m.needsInitialSync = true
+			}
+			m.stateMu.Unlock()
+		}
+
 		var errPtr *string
 		if disconnectErr != nil {
-			s := disconnectErr.Error()
+			s := mm.SanitizeSecret(disconnectErr.Error())
 			errPtr = &s
 		}
 		if m.setStatusForGen(gen, "reconnecting", errPtr) {
@@ -1874,7 +2054,7 @@ func (m *Manager) consumeWS(ctx context.Context, ws mm.WSConn, gen uint64) (auth
 				continue
 			}
 			if authErr := m.HandleWSResponse(resp); authErr != nil {
-				msg := authErr.Error()
+				msg := mm.SanitizeSecret(authErr.Error())
 				if m.setStatusForGen(gen, "auth_error", &msg) {
 					m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 				}
@@ -1892,7 +2072,7 @@ func (m *Manager) consumeWS(ctx context.Context, ws mm.WSConn, gen uint64) (auth
 								goto doneDrain
 							}
 							if authErr := m.HandleWSResponse(resp); authErr != nil {
-								msg := authErr.Error()
+								msg := mm.SanitizeSecret(authErr.Error())
 								if m.setStatusForGen(gen, "auth_error", &msg) {
 									m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 								}
@@ -1907,7 +2087,7 @@ func (m *Manager) consumeWS(ctx context.Context, ws mm.WSConn, gen uint64) (auth
 				lErr := ws.ListenError()
 				var authErr *mm.AuthError
 				if errors.As(lErr, &authErr) {
-					msg := authErr.Error()
+					msg := mm.SanitizeSecret(authErr.Error())
 					if m.setStatusForGen(gen, "auth_error", &msg) {
 						m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 					}
@@ -1922,17 +2102,25 @@ func (m *Manager) consumeWS(ctx context.Context, ws mm.WSConn, gen uint64) (auth
 				}
 				var authErr *mm.AuthError
 				if errors.As(err, &authErr) {
-					msg := authErr.Error()
+					msg := mm.SanitizeSecret(authErr.Error())
 					if m.setStatusForGen(gen, "auth_error", &msg) {
 						m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 					}
 					return true, authErr
 				}
-				log.Printf("sync: handle ws event %q failed: %v", ev.EventType(), err)
+				evType := ""
+				if ev != nil {
+					evType = string(ev.EventType())
+				}
+				log.Printf("sync: handle ws event %q failed: %s", evType, mm.SanitizeSecret(err.Error()))
 			}
 
-		case <-pingCh:
-			return false, errors.New("WebSocket ping timeout")
+		case _, ok := <-pingCh:
+			if !ok {
+				pingCh = nil
+				continue
+			}
+			return false, errWSPingTimeout
 		}
 	}
 }

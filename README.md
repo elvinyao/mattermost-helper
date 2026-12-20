@@ -6,11 +6,11 @@ Turns DMs, `@mentions`, tracked thread follow-ups, broadcasts, emoji reactions, 
 
 **Highlights:**
 - **Unified Trigger Rules:** trigger actions from Mattermost emoji reactions **or** keywords / inline emoji in your replies, with optional proactive tracking when your outgoing message matches a `Waiting` rule.
-- **Direct Reply & Live Rule Preview:** reply straight to Mattermost threads/DMs from the detail drawer (`⌘/Ctrl+Enter`) with a real-time preview of any matched trigger rule.
+- **Direct Reply, Full Thread History & Live Rule Preview:** reply straight to Mattermost threads/DMs from the detail drawer (`⌘/Ctrl+Enter`) with a real-time preview of any matched trigger rule, zero-retry duplicate-send protection, and one-click **Load full thread** history fetching.
 - **Task Due Dates, Inline Filters & Undo:** quick due-date chips (`Today`, `Tomorrow`, `This week`, date picker) with overdue-first task sorting, clickable `#channel` / `tag` filter chips, and a 5-second Undo (`z`) toast for single or bulk transitions.
 - **Windows 11 System Tray:** pure-Go taskbar icon with quiet unread/VIP badge dot, close-to-tray background monitoring, live localized tray menu, and a **Quiet Mode** toggle.
 
-**Strictly local:** binds to `127.0.0.1`, embeds all static assets into the binary with zero external CDNs/fonts/analytics, and makes zero outbound network calls except to your configured Mattermost server.
+**Strictly local & hardened:** binds to `127.0.0.1`, enforces localhost same-origin CSRF protection (`Sec-Fetch-Site` / `Origin` / `Referer` + `application/json` content-type checks) and strict `default-src 'self'` CSP, embeds all static assets into the binary with zero external CDNs/fonts/analytics, and makes zero outbound network calls except to your configured Mattermost server.
 
 ## Quickstart
 

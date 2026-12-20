@@ -67,6 +67,10 @@ func (a syncAdapter) ReplyToItem(ctx context.Context, unitKey, text string) (*we
 	}, nil
 }
 
+func (a syncAdapter) LoadFullThread(ctx context.Context, unitKey string) ([]store.Message, error) {
+	return a.m.LoadFullThread(ctx, unitKey)
+}
+
 type helperStack struct {
 	db          *store.DB
 	settings    *config.SettingsStore
@@ -298,6 +302,43 @@ type bulkRestoreResp struct {
 	Counts   map[string]int `json:"counts"`
 }
 
+type loadThreadResp struct {
+	Messages []store.Message `json:"messages"`
+	Count    int             `json:"count"`
+}
+
+type apiErrorResp struct {
+	Error  string `json:"error"`
+	Detail string `json:"detail"`
+	Code   string `json:"code"`
+}
+
+func doRawHTTP(t *testing.T, method, rawURL string, headers map[string]string, body []byte) (int, []byte) {
+	t.Helper()
+
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, rawURL, reader)
+	if err != nil {
+		t.Fatalf("new request %s %s: %v", method, rawURL, err)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("http %s %s: %v", method, rawURL, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response %s %s: %v", method, rawURL, err)
+	}
+	return resp.StatusCode, raw
+}
+
 func doJSON(t *testing.T, method, rawURL string, body any) (int, []byte) {
 	t.Helper()
 
@@ -417,6 +458,20 @@ func replyToItem(t *testing.T, baseURL, unitKey, message string) itemReplyResp {
 		t.Fatalf("POST %s status=%d body=%s", u, code, string(raw))
 	}
 	var out itemReplyResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode POST %s: %v (raw=%s)", u, err, string(raw))
+	}
+	return out
+}
+
+func loadFullThread(t *testing.T, baseURL, unitKey string) loadThreadResp {
+	t.Helper()
+	u := baseURL + "/api/items/" + url.PathEscape(unitKey) + "/load-thread"
+	code, raw := doJSON(t, http.MethodPost, u, nil)
+	if code != http.StatusOK {
+		t.Fatalf("POST %s status=%d body=%s", u, code, string(raw))
+	}
+	var out loadThreadResp
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("decode POST %s: %v (raw=%s)", u, err, string(raw))
 	}
@@ -587,6 +642,7 @@ func snapshotPatch(it store.Item) map[string]any {
 
 type mmBootstrap struct {
 	mmURL         string
+	suffix        string
 	meUser        *model.User
 	aliceUser     *model.User
 	bobUser       *model.User
@@ -765,6 +821,7 @@ func bootstrapMattermost(t *testing.T, mmURL string) *mmBootstrap {
 
 	return &mmBootstrap{
 		mmURL:         mmURL,
+		suffix:        suffix,
 		meUser:        meUser,
 		aliceUser:     aliceUser,
 		bobUser:       bobUser,
@@ -1536,6 +1593,276 @@ func TestLiveMattermostEndToEnd(t *testing.T) {
 	}
 	t.Logf("PASS TC-11: Task/reply decoupling verified; offline gap REST catch-up recovered DM (%s) & mention (%s) with zero duplicates (total=%d)",
 		recoveredDM.Item.UnitKey, recoveredMention.Item.UnitKey, len(afterOffline.Items))
+
+	// =========================================================================
+	// TC-12 — Real Mattermost Full Thread Loading (POST /api/items/:key/load-thread)
+	// =========================================================================
+	ftRoot := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   "Earlier context 1",
+	})
+	time.Sleep(120 * time.Millisecond)
+	_ = createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		RootId:    ftRoot.Id,
+		Message:   "Earlier context 2",
+	})
+	ftKey := "thread:" + ftRoot.Id
+	time.Sleep(500 * time.Millisecond)
+	assertNotCaptured(t, stack2.server.URL, ftKey, "TC-12 pre-mention thread")
+
+	ftMentionText := fmt.Sprintf("@%s please check the thread above", mm.meUser.Username)
+	ftMentionPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		RootId:    ftRoot.Id,
+		Message:   ftMentionText,
+	})
+	ftBefore := waitForItem(t, stack2.server.URL, ftKey, "TC-12 mention reply captured", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.TriggerKind == "mention" && it.LatestPostID == ftMentionPost.Id, "waiting for TC-12 mention"
+	})
+	if len(ftBefore.Messages) != 1 {
+		t.Fatalf("TC-12: expected initially 1 stored message before load-thread, got %d (%+v)", len(ftBefore.Messages), ftBefore.Messages)
+	}
+
+	ftLoaded := loadFullThread(t, stack2.server.URL, ftKey)
+	if ftLoaded.Count < 3 || len(ftLoaded.Messages) != ftLoaded.Count {
+		t.Fatalf("TC-12: expected load-thread count>=3 and len(messages)==count, got count=%d len=%d msgs=%+v",
+			ftLoaded.Count, len(ftLoaded.Messages), ftLoaded.Messages)
+	}
+	wantTexts := []string{"Earlier context 1", "Earlier context 2", ftMentionText}
+	if len(ftLoaded.Messages) != len(wantTexts) {
+		t.Fatalf("TC-12: expected exactly %d thread messages, got %d (%+v)", len(wantTexts), len(ftLoaded.Messages), ftLoaded.Messages)
+	}
+	for i, want := range wantTexts {
+		if ftLoaded.Messages[i].Text != want {
+			t.Fatalf("TC-12: load-thread message[%d] = %q, want %q (all=%+v)", i, ftLoaded.Messages[i].Text, want, ftLoaded.Messages)
+		}
+		if i > 0 && ftLoaded.Messages[i].CreateAt < ftLoaded.Messages[i-1].CreateAt {
+			t.Fatalf("TC-12: load-thread messages not oldest-first at idx %d (%d < %d)",
+				i, ftLoaded.Messages[i].CreateAt, ftLoaded.Messages[i-1].CreateAt)
+		}
+	}
+
+	// Verify messages are persisted in GET /api/items/:key in oldest-first order and idempotent on repeat load.
+	_, ftAfter := getItemDetail(t, stack2.server.URL, ftKey)
+	if ftAfter == nil || len(ftAfter.Messages) != 3 {
+		t.Fatalf("TC-12: expected 3 persisted messages in GET /api/items/%s, got %+v", ftKey, ftAfter)
+	}
+	for i, want := range wantTexts {
+		if ftAfter.Messages[i].Text != want {
+			t.Fatalf("TC-12: persisted message[%d] = %q, want %q", i, ftAfter.Messages[i].Text, want)
+		}
+	}
+	ftReloaded := loadFullThread(t, stack2.server.URL, ftKey)
+	if ftReloaded.Count != 3 || len(ftReloaded.Messages) != 3 {
+		t.Fatalf("TC-12: expected idempotent repeat load-thread count=3, got count=%d len=%d", ftReloaded.Count, len(ftReloaded.Messages))
+	}
+	t.Logf("PASS TC-12: Real Mattermost full thread loaded (%s: 1 -> %d messages oldest-first, persisted & idempotent)", ftKey, ftLoaded.Count)
+
+	// =========================================================================
+	// TC-13 — Real Mattermost 403 Permission Isolation (NEVER kills WS!)
+	// =========================================================================
+	// Create a genuine non-admin user `carol` with `system_user_access_token` role so real
+	// Mattermost enforces private-channel 403 after removal (unlike system_admin `me`).
+	carolUsername := "carol" + mm.suffix
+	carolUser, _, err := mm.meClient.CreateUser(ctx, &model.User{
+		Username:  carolUsername,
+		Email:     carolUsername + "@acme.test",
+		Password:  e2ePassword,
+		FirstName: "Carol",
+		LastName:  "Lin",
+	})
+	if err != nil {
+		t.Fatalf("TC-13: CreateUser(%q): %v", carolUsername, err)
+	}
+	if _, err := mm.meClient.UpdateUserRoles(ctx, carolUser.Id, model.SystemUserRoleId+" "+model.SystemUserAccessTokenRoleId); err != nil {
+		t.Fatalf("TC-13: UpdateUserRoles(carol): %v", err)
+	}
+	carolPATObj, _, err := mm.meClient.CreateUserAccessToken(ctx, carolUser.Id, "mm-helper-e2e-carol"+mm.suffix, 0)
+	if err != nil || carolPATObj == nil || strings.TrimSpace(carolPATObj.Token) == "" {
+		t.Fatalf("TC-13: CreateUserAccessToken(carol): %v", err)
+	}
+	if _, _, err := mm.meClient.AddTeamMember(ctx, mm.team.Id, carolUser.Id); err != nil {
+		t.Fatalf("TC-13: AddTeamMember(carol): %v", err)
+	}
+
+	// Alice creates private channel `secret-ops` (so `me` is not even a member) and admin adds `carol`.
+	secretChanName := "secret-ops"
+	if mm.suffix != "" {
+		secretChanName = "secret-ops-" + strings.TrimPrefix(mm.suffix, "_")
+	}
+	chSecret, _, err := mm.aliceClient.CreateChannel(ctx, &model.Channel{
+		TeamId:      mm.team.Id,
+		Name:        secretChanName,
+		DisplayName: "Secret Ops",
+		Type:        model.ChannelTypePrivate,
+	})
+	if err != nil {
+		t.Fatalf("TC-13: CreateChannel(secret-ops): %v", err)
+	}
+	if _, _, err := mm.meClient.AddChannelMember(ctx, chSecret.Id, carolUser.Id); err != nil {
+		t.Fatalf("TC-13: AddChannelMember(secret-ops, carol): %v", err)
+	}
+	dmAliceCarol, _, err := mm.aliceClient.CreateDirectChannel(ctx, mm.aliceUser.Id, carolUser.Id)
+	if err != nil {
+		t.Fatalf("TC-13: CreateDirectChannel(alice, carol): %v", err)
+	}
+
+	carolStack := startHelperStack(t, t.TempDir())
+	defer carolStack.Close()
+
+	code, rawCarolConn := doJSON(t, http.MethodPut, carolStack.server.URL+"/api/connection", map[string]any{
+		"mm_url":     mm.mmURL,
+		"mm_token":   carolPATObj.Token,
+		"verify_ssl": true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("TC-13: PUT /api/connection for carol status=%d body=%s", code, string(rawCarolConn))
+	}
+	waitForConnected(t, carolStack.server.URL, carolUser.Username)
+
+	secretPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: chSecret.Id,
+		Message:   fmt.Sprintf("@%s please inspect secret-ops alert", carolUser.Username),
+	})
+	secretKey := "thread:" + secretPost.Id
+	waitForItem(t, carolStack.server.URL, secretKey, "TC-13 carol captures private channel mention", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.TriggerKind == "mention" && it.LatestPostID == secretPost.Id, "waiting for secret-ops capture"
+	})
+
+	// Remove carol from the private channel so real Mattermost returns genuine HTTP 403.
+	if _, err := mm.meClient.RemoveUserFromChannel(ctx, chSecret.Id, carolUser.Id); err != nil {
+		t.Fatalf("TC-13: RemoveUserFromChannel(secret-ops, carol): %v", err)
+	}
+
+	// 1) POST /api/items/:key/load-thread -> HTTP 403 code == "permission_denied".
+	ltCode, ltRaw := doJSON(t, http.MethodPost, carolStack.server.URL+"/api/items/"+url.PathEscape(secretKey)+"/load-thread", nil)
+	if ltCode != http.StatusForbidden {
+		t.Fatalf("TC-13: expected HTTP 403 from load-thread after removal, got status=%d body=%s", ltCode, string(ltRaw))
+	}
+	var ltErr apiErrorResp
+	if err := json.Unmarshal(ltRaw, &ltErr); err != nil {
+		t.Fatalf("TC-13: decode load-thread 403 body: %v (raw=%s)", err, string(ltRaw))
+	}
+	if ltErr.Code != "permission_denied" {
+		t.Fatalf("TC-13: expected load-thread error code=%q, got %q (raw=%s)", "permission_denied", ltErr.Code, string(ltRaw))
+	}
+
+	// 2) POST /api/items/:key/reply -> HTTP 403 code == "permission_denied".
+	rpCode, rpRaw := doJSON(t, http.MethodPost, carolStack.server.URL+"/api/items/"+url.PathEscape(secretKey)+"/reply", map[string]any{
+		"message": "Attempting reply after channel removal",
+	})
+	if rpCode != http.StatusForbidden {
+		t.Fatalf("TC-13: expected HTTP 403 from reply after removal, got status=%d body=%s", rpCode, string(rpRaw))
+	}
+	var rpErr apiErrorResp
+	if err := json.Unmarshal(rpRaw, &rpErr); err != nil {
+		t.Fatalf("TC-13: decode reply 403 body: %v (raw=%s)", err, string(rpRaw))
+	}
+	if rpErr.Code != "permission_denied" {
+		t.Fatalf("TC-13: expected reply error code=%q, got %q (raw=%s)", "permission_denied", rpErr.Code, string(rpRaw))
+	}
+
+	// 3) /api/health MUST still report sync.state == "connected" (NEVER auth_error!).
+	time.Sleep(300 * time.Millisecond)
+	carolHealth := getHealth(t, carolStack.server.URL)
+	if carolHealth.Sync.State != "connected" {
+		t.Fatalf("TC-13: expected carol sync.state=connected after 403s, got %q (err=%v)", carolHealth.Sync.State, carolHealth.Sync.Error)
+	}
+
+	// 4) Subsequent live DM from alice to carol MUST still arrive over the same live WebSocket!
+	carolDMPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: dmAliceCarol.Id,
+		Message:   "Live DM after 403 — confirming WebSocket is still healthy",
+	})
+	carolDMKey := "dm:" + dmAliceCarol.Id
+	waitForItem(t, carolStack.server.URL, carolDMKey, "TC-13 live DM arrives over WS after 403", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.TriggerKind == "dm" && it.LatestPostID == carolDMPost.Id, "waiting for carol DM over WS"
+	})
+	carolHealthAfter := getHealth(t, carolStack.server.URL)
+	if carolHealthAfter.Sync.State != "connected" {
+		t.Fatalf("TC-13: expected carol sync.state=connected after live DM, got %q", carolHealthAfter.Sync.State)
+	}
+	carolStack.Close()
+	t.Logf("PASS TC-13: Real Mattermost 403 on private channel (%s) returned 403 permission_denied on load-thread & reply; WS stayed connected and received live DM (%s)",
+		secretKey, carolDMKey)
+
+	// =========================================================================
+	// TC-14 — Local CSRF / 415 Guard + Real Mattermost 401 Invalid PAT
+	// =========================================================================
+	fyiCountBeforeGuard := len(listItems(t, stack2.server.URL, "fyi").Items)
+
+	// 1) Cross-site POST /api/items/bulk-clear-fyi with Sec-Fetch-Site: cross-site -> 403 csrf_blocked.
+	csrfCode, csrfRaw := doRawHTTP(t, http.MethodPost, stack2.server.URL+"/api/items/bulk-clear-fyi", map[string]string{
+		"Sec-Fetch-Site": "cross-site",
+		"Content-Type":   "application/json",
+	}, []byte(`{}`))
+	if csrfCode != http.StatusForbidden {
+		t.Fatalf("TC-14: expected HTTP 403 for Sec-Fetch-Site: cross-site, got status=%d body=%s", csrfCode, string(csrfRaw))
+	}
+	var csrfErr apiErrorResp
+	if err := json.Unmarshal(csrfRaw, &csrfErr); err != nil {
+		t.Fatalf("TC-14: decode CSRF error response: %v (raw=%s)", err, string(csrfRaw))
+	}
+	if csrfErr.Code != "csrf_blocked" {
+		t.Fatalf("TC-14: expected CSRF error code=%q, got %q (raw=%s)", "csrf_blocked", csrfErr.Code, string(csrfRaw))
+	}
+
+	// 2) POST /api/items/bulk-clear-fyi with Content-Type: text/plain -> 415 Unsupported Media Type.
+	ctCode, ctRaw := doRawHTTP(t, http.MethodPost, stack2.server.URL+"/api/items/bulk-clear-fyi", map[string]string{
+		"Content-Type": "text/plain",
+	}, []byte("plain text body"))
+	if ctCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("TC-14: expected HTTP 415 for Content-Type: text/plain, got status=%d body=%s", ctCode, string(ctRaw))
+	}
+	if fyiAfterGuard := len(listItems(t, stack2.server.URL, "fyi").Items); fyiAfterGuard != fyiCountBeforeGuard {
+		t.Fatalf("TC-14: blocked requests mutated FYI items: before=%d after=%d", fyiCountBeforeGuard, fyiAfterGuard)
+	}
+
+	// 3) Invalid PAT on a separate temporary stack -> /api/health transitions cleanly to sync.state == "auth_error".
+	const badPAT = "invalid-pat-token-1234567890"
+	badAuthStack := startHelperStack(t, t.TempDir())
+	defer badAuthStack.Close()
+
+	badCode, badRaw := doJSON(t, http.MethodPut, badAuthStack.server.URL+"/api/connection", map[string]any{
+		"mm_url":     mm.mmURL,
+		"mm_token":   badPAT,
+		"verify_ssl": true,
+	})
+	if badCode != http.StatusOK {
+		t.Fatalf("TC-14: PUT /api/connection with invalid PAT status=%d body=%s", badCode, string(badRaw))
+	}
+	if strings.Contains(string(badRaw), badPAT) {
+		t.Fatalf("TC-14: PUT /api/connection leaked raw invalid PAT in response")
+	}
+
+	var badHealth healthResp
+	waitUntil(t, connectTimeout, "TC-14 invalid PAT transitions to auth_error", func() (bool, string) {
+		badHealth = getHealth(t, badAuthStack.server.URL)
+		errStr := ""
+		if badHealth.Sync.Error != nil {
+			errStr = *badHealth.Sync.Error
+		}
+		if badHealth.Sync.State == "auth_error" {
+			return true, ""
+		}
+		return false, fmt.Sprintf("state=%q err=%q", badHealth.Sync.State, errStr)
+	})
+	if badHealth.Sync.Error == nil || strings.TrimSpace(*badHealth.Sync.Error) == "" {
+		t.Fatalf("TC-14: expected non-empty sync.error when state==auth_error, got %+v", badHealth.Sync)
+	}
+	if strings.Contains(*badHealth.Sync.Error, badPAT) {
+		t.Fatalf("TC-14: sync.error leaked raw PAT: %q", *badHealth.Sync.Error)
+	}
+
+	// Confirm auth_error remains stable (no reconnect loop / panic).
+	time.Sleep(600 * time.Millisecond)
+	badHealthStable := getHealth(t, badAuthStack.server.URL)
+	if badHealthStable.Sync.State != "auth_error" {
+		t.Fatalf("TC-14: expected sync.state to remain auth_error stably, got %q (err=%v)", badHealthStable.Sync.State, badHealthStable.Sync.Error)
+	}
+	badAuthStack.Close()
+	t.Logf("PASS TC-14: CSRF 403 (code=%s), 415 text/plain guard, and real Mattermost 401 invalid PAT -> stable auth_error verified", csrfErr.Code)
 
 	// =========================================================================
 	// Browser-Showcase Prep (live connected state saved to MM_E2E_KEEP_DATA_DIR)

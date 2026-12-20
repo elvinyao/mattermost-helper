@@ -63,6 +63,7 @@
     openMessages: [],
     noteExpanded: false,
     replySending: false,
+    threadLoading: false,
     replyDrafts: new Map(),
     lastUndo: null,
     settings: null,
@@ -71,6 +72,7 @@
     localeBootSynced: false,
     loadSeq: 0,
     detailSeq: 0,
+    threadLoadSeq: 0,
     refreshTimer: null,
     searchTimer: null,
     toastTimer: null,
@@ -105,6 +107,7 @@
     dueCustomBtn: document.getElementById("due-custom-btn"),
     dueDateInput: document.getElementById("due-date-input"),
     dueClearBtn: document.getElementById("due-clear-btn"),
+    drawerLoadThread: document.getElementById("drawer-load-thread"),
     drawerMessages: document.getElementById("drawer-messages"),
     drawerTag: document.getElementById("drawer-tag"),
     drawerPriority: document.getElementById("drawer-priority"),
@@ -431,14 +434,20 @@
     return Number.isNaN(d.getTime()) ? null : d.getTime();
   }
 
-  function showToast(message) {
+  function showToast(message, options = {}) {
     appState.lastUndo = null;
+    els.toast.classList.remove("toast-warning");
+    if (options && options.tone === "warning") {
+      els.toast.classList.add("toast-warning");
+    }
     els.toast.textContent = message;
     els.toast.classList.remove("hidden");
     clearTimeout(appState.toastTimer);
+    const duration = options && Number(options.duration) > 0 ? Number(options.duration) : 2200;
     appState.toastTimer = setTimeout(() => {
       els.toast.classList.add("hidden");
-    }, 2200);
+      els.toast.classList.remove("toast-warning");
+    }, duration);
   }
 
   function captureUndoSnapshot(item) {
@@ -457,6 +466,7 @@
 
   function showUndoToast(message, undoPayload) {
     appState.lastUndo = { ...undoPayload, expiresAt: Date.now() + 5000 };
+    els.toast.classList.remove("toast-warning");
     els.toast.textContent = "";
     const msgEl = document.createElement("span");
     msgEl.textContent = message;
@@ -531,12 +541,32 @@
       ...options,
     });
     const text = await resp.text();
-    const data = text ? JSON.parse(text) : null;
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
     if (!resp.ok) {
-      const detail = (data && data.detail) || t("error.requestFailed", { status: resp.status });
-      throw new Error(detail);
+      const detail =
+        (data && (data.error || data.detail)) || t("error.requestFailed", { status: resp.status });
+      const err = new Error(detail);
+      err.status = resp.status;
+      err.code = (data && data.code) || "";
+      err.data = data;
+      throw err;
     }
     return data;
+  }
+
+  function formatRateLimitToast(err) {
+    const sec = Number(err && err.data && err.data.retry_after_sec);
+    if (Number.isFinite(sec) && sec > 0) {
+      return t("toast.rateLimitedRetry", { n: Math.ceil(sec) });
+    }
+    return t("toast.rateLimited");
   }
 
   /* External link opening (clean desktop OS launcher vs browser behavior) */
@@ -1129,7 +1159,15 @@
       await refreshOpenDetail(false);
       els.drawerMessages.scrollTop = els.drawerMessages.scrollHeight;
     } catch (err) {
-      showToast(err.message);
+      if (err && (err.code === "outcome_unknown" || err.status === 504)) {
+        showToast(t("toast.replyOutcomeUnknown"), { tone: "warning", duration: 6500 });
+      } else if (err && (err.code === "permission_denied" || err.status === 403)) {
+        showToast(t("toast.replyPermissionDenied"), { duration: 4000 });
+      } else if (err && (err.code === "rate_limited" || err.status === 429)) {
+        showToast(formatRateLimitToast(err), { duration: 4000 });
+      } else {
+        showToast(err.message);
+      }
     } finally {
       appState.replySending = false;
       els.drawerReply.disabled = false;
@@ -1185,8 +1223,11 @@
     appState.openKey = unitKey;
     if (switching) {
       appState.noteExpanded = false;
+      appState.threadLoadSeq += 1;
+      appState.threadLoading = false;
       els.drawerReply.value = appState.replyDrafts.get(unitKey) || "";
       updateReplyComposerUI();
+      updateLoadThreadUI();
     }
     els.snoozeBar.classList.add("hidden");
     els.drawer.classList.remove("hidden");
@@ -1217,6 +1258,8 @@
       else appState.replyDrafts.delete(appState.openKey);
     }
     appState.detailSeq += 1;
+    appState.threadLoadSeq += 1;
+    appState.threadLoading = false;
     appState.openKey = null;
     appState.openItem = null;
     appState.openMessages = [];
@@ -1224,7 +1267,93 @@
     els.snoozeBar.classList.add("hidden");
     els.drawer.classList.add("hidden");
     updateReplyComposerUI();
+    updateLoadThreadUI();
     tooltipCtrl.hide(true);
+  }
+
+  function updateLoadThreadUI() {
+    if (!els.drawerLoadThread) return;
+    els.drawerLoadThread.disabled = appState.threadLoading || !appState.openKey;
+    els.drawerLoadThread.classList.toggle("loading", appState.threadLoading);
+    const label = els.drawerLoadThread.querySelector("span");
+    if (label) {
+      label.textContent = appState.threadLoading ? t("drawer.loadingThread") : t("drawer.loadThread");
+    }
+  }
+
+  function renderDrawerMessages() {
+    const item = appState.openItem;
+    els.drawerMessages.textContent = "";
+    if (!item) return;
+
+    const msgs = appState.openMessages.length > 0
+      ? appState.openMessages
+      : item.preview
+        ? [{ sender_name: item.sender_name, text: item.preview, create_at: item.last_activity_at, is_me: false }]
+        : [];
+
+    const frag = document.createDocumentFragment();
+    for (const msg of msgs) {
+      const wrap = document.createElement("div");
+      wrap.className = "msg-item" + (msg.is_me ? " mine" : "");
+
+      const head = document.createElement("div");
+      head.className = "msg-head";
+      if (!msg.is_me && msg.sender_name) {
+        const sender = document.createElement("span");
+        sender.className = "msg-sender";
+        sender.textContent = msg.sender_name;
+        head.appendChild(sender);
+      }
+      if (msg.create_at) {
+        const ts = document.createElement("span");
+        ts.textContent = formatClock(msg.create_at);
+        ts.setAttribute("data-tip", formatExactTime(msg.create_at));
+        head.appendChild(ts);
+      }
+
+      const body = document.createElement("div");
+      body.className = "msg-body";
+      body.textContent = msg.text || "";
+
+      wrap.appendChild(head);
+      wrap.appendChild(body);
+      frag.appendChild(wrap);
+    }
+    els.drawerMessages.appendChild(frag);
+  }
+
+  async function loadFullThread() {
+    const targetKey = appState.openKey;
+    if (!targetKey || appState.threadLoading) return;
+    const seq = ++appState.threadLoadSeq;
+    appState.threadLoading = true;
+    updateLoadThreadUI();
+    try {
+      const res = await api(`/api/items/${encodeURIComponent(targetKey)}/load-thread`, {
+        method: "POST",
+      });
+      if (seq !== appState.threadLoadSeq || appState.openKey !== targetKey) return;
+      const msgs = Array.isArray(res && res.messages) ? res.messages : [];
+      appState.openMessages = msgs;
+      renderDrawerMessages();
+      const count = Number.isFinite(Number(res && res.count)) ? Number(res.count) : msgs.length;
+      showToast(t("toast.threadLoaded", { n: count }));
+    } catch (err) {
+      if (seq !== appState.threadLoadSeq || appState.openKey !== targetKey) return;
+      if (err && (err.code === "permission_denied" || err.status === 403)) {
+        showToast(t("toast.threadPermissionDenied"), { duration: 4000 });
+      } else if (err && (err.code === "rate_limited" || err.status === 429)) {
+        showToast(formatRateLimitToast(err), { duration: 4000 });
+      } else {
+        showToast(err.message);
+      }
+    } finally {
+      if (seq === appState.threadLoadSeq) {
+        appState.threadLoading = false;
+        updateLoadThreadUI();
+      }
+    }
   }
 
   function renderDrawer(forceFields) {
@@ -1285,43 +1414,8 @@
 
     renderDueBar(item);
     updateReplyComposerUI();
-
-    els.drawerMessages.textContent = "";
-    const msgs = appState.openMessages.length > 0
-      ? appState.openMessages
-      : item.preview
-        ? [{ sender_name: item.sender_name, text: item.preview, create_at: item.last_activity_at, is_me: false }]
-        : [];
-
-    const frag = document.createDocumentFragment();
-    for (const msg of msgs) {
-      const wrap = document.createElement("div");
-      wrap.className = "msg-item" + (msg.is_me ? " mine" : "");
-
-      const head = document.createElement("div");
-      head.className = "msg-head";
-      if (!msg.is_me && msg.sender_name) {
-        const sender = document.createElement("span");
-        sender.className = "msg-sender";
-        sender.textContent = msg.sender_name;
-        head.appendChild(sender);
-      }
-      if (msg.create_at) {
-        const ts = document.createElement("span");
-        ts.textContent = formatClock(msg.create_at);
-        ts.setAttribute("data-tip", formatExactTime(msg.create_at));
-        head.appendChild(ts);
-      }
-
-      const body = document.createElement("div");
-      body.className = "msg-body";
-      body.textContent = msg.text || "";
-
-      wrap.appendChild(head);
-      wrap.appendChild(body);
-      frag.appendChild(wrap);
-    }
-    els.drawerMessages.appendChild(frag);
+    updateLoadThreadUI();
+    renderDrawerMessages();
   }
 
   /* Item mutations */
@@ -1450,6 +1544,7 @@
     }
 
     input.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Enter" || ev.key === ",") {
         ev.preventDefault();
         if (input.value.trim()) commitRaw(input.value);
@@ -1995,6 +2090,7 @@
   });
 
   els.searchInput.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "Backspace" && els.searchInput.value === "") {
       if (appState.tagFilter) {
         ev.preventDefault();
@@ -2047,6 +2143,9 @@
   });
 
   els.drawerClose.addEventListener("click", closeDetail);
+  els.drawerLoadThread.addEventListener("click", () => {
+    loadFullThread();
+  });
 
   els.linkApp.addEventListener("click", (ev) => {
     if (!appState.desktop) return;
@@ -2144,7 +2243,7 @@
   });
 
   els.drawerReply.addEventListener("keydown", (ev) => {
-    if (ev.isComposing) return;
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
       ev.preventDefault();
       sendDirectReply();
@@ -2165,6 +2264,7 @@
   };
   els.drawerTitle.addEventListener("blur", commitTitle);
   els.drawerTitle.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "Enter") {
       ev.preventDefault();
       els.drawerTitle.blur();
@@ -2180,6 +2280,7 @@
   };
   els.drawerTag.addEventListener("blur", commitTag);
   els.drawerTag.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "Enter") {
       ev.preventDefault();
       els.drawerTag.blur();
@@ -2201,6 +2302,7 @@
   };
   els.drawerNote.addEventListener("blur", commitNote);
   els.drawerNote.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
       ev.preventDefault();
       commitNote();
@@ -2272,6 +2374,7 @@
   }
 
   document.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 
     if (ev.key === "Escape") {
@@ -2413,6 +2516,7 @@
     for (const box of Object.values(chipBoxes)) box.refreshLocale();
     refreshEmojiRuleRowsLocale();
     updateReplyComposerUI();
+    updateLoadThreadUI();
   });
 
   /* Periodic age refresh */
