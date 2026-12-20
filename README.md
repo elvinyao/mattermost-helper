@@ -78,6 +78,33 @@ Supported actions: `task`, `done`, `waiting`, `snooze`, `reply`, `fyi`, `ignore`
 - `--data-dir` — directory for `mm_helper.db`, `settings.json`, and `connection.json` (overrides `MM_DATA_DIR`)
 - `--headless` — disable desktop window in `desktop`-tagged builds and serve HTTP only
 
+## Make / Multi-Platform Build & Packaging
+
+A cross-platform [`Makefile`](Makefile) wraps the Go 1.27 Docker runner (`.agent/run.sh`) automatically on the host (pass `USE_DOCKER=0` to run against a local Go toolchain, or `VERSION=v0.2.0` to pin the release version):
+
+```bash
+make help                     # List all build, packaging, test, and cleanup targets
+make build-all                # Cross-compile all 6 platforms (CGO_ENABLED=0)
+make package-all              # Build & package all 6 .tar.gz archives + dist/SHA256SUMS.txt
+make package-all VERSION=v0.2.0
+make test                     # Run unit tests with -race
+make vet                      # Run go vet across default, e2e, and Windows desktop tags
+make e2e                      # Start ephemeral Mattermost stack, run live E2E, auto-teardown
+make clean                    # Remove dist/
+make cleanup                  # Remove temporary Docker containers/networks via .agent/run.sh
+```
+
+| Target | Archive (`dist/mattermost-helper-<version>-<os>-<arch>.tar.gz`) | Binary Type |
+| --- | --- | --- |
+| `package-windows-amd64` | `windows-amd64` (also copies `dist/mm-helper-windows-amd64.exe`) | Wails v2 Desktop + System Tray (`mm-helper.exe`) |
+| `package-windows-arm64` | `windows-arm64` | Wails v2 Desktop + System Tray (`mm-helper.exe`) |
+| `package-darwin-arm64` | `darwin-arm64` | Standalone embedded-Web binary (`mm-helper`) |
+| `package-darwin-amd64` | `darwin-amd64` | Standalone embedded-Web binary (`mm-helper`) |
+| `package-linux-amd64` | `linux-amd64` | Standalone embedded-Web binary (`mm-helper`) |
+| `package-linux-arm64` | `linux-arm64` | Standalone embedded-Web binary (`mm-helper`) |
+
+Each release `.tar.gz` bundles the platform binary (`mm-helper.exe` or `mm-helper`), `.env.example`, [`HELP.md`](HELP.md) (trilingual end-user handbook covering launch, configuration, workflows, shortcuts, and privacy), and `README.md`.
+
 ## Development & Verification
 
 ```bash
