@@ -801,3 +801,160 @@ func TestMemoryDBValidationEmptyJSONAndConcurrency(t *testing.T) {
 		<-done
 	}
 }
+
+func TestMessageFilesReactionsMigrationAndDelta(t *testing.T) {
+	// 1. Legacy DB missing files_json and reactions_json migrates idempotently on Open.
+	legacyPath := filepath.Join(t.TempDir(), "legacy_msgs.db")
+	raw, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDDL := `
+	CREATE TABLE messages (
+		post_id TEXT PRIMARY KEY,
+		unit_key TEXT NOT NULL,
+		sender_id TEXT DEFAULT '',
+		sender_name TEXT DEFAULT '',
+		text TEXT DEFAULT '',
+		create_at INTEGER NOT NULL,
+		is_me INTEGER DEFAULT 0
+	);
+	INSERT INTO messages (post_id, unit_key, sender_id, sender_name, text, create_at, is_me)
+	VALUES ('p-old', 'thread:p-old', 'u1', 'Alice', 'legacy text', 1000, 0);`
+	if _, err := raw.Exec(legacyDDL); err != nil {
+		t.Fatalf("seed legacy messages: %v", err)
+	}
+	_ = raw.Close()
+
+	db, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("Open legacy messages db: %v", err)
+	}
+	msg, err := db.GetMessage("p-old")
+	if err != nil || msg == nil || msg.Text != "legacy text" || len(msg.Files) != 0 || len(msg.Reactions) != 0 {
+		t.Fatalf("legacy message after migration = (%+v, %v)", msg, err)
+	}
+	_ = db.Close()
+
+	// Re-open is idempotent.
+	db, err = Open(legacyPath)
+	if err != nil {
+		t.Fatalf("re-open migrated messages db: %v", err)
+	}
+	defer db.Close()
+
+	if missing, err := db.GetMessage("does-not-exist"); err != nil || missing != nil {
+		t.Fatalf("GetMessage(missing) = (%+v, %v)", missing, err)
+	}
+
+	// 2. AddMessage serializes/deserializes files & reactions and preserves them on empty conflict updates.
+	files := []FileAttachment{
+		{ID: "f1", Name: "chart.png", Extension: "png", MimeType: "image/png", Size: 2048, Width: 640, Height: 360, HasPreview: true},
+	}
+	rx := []MessageReaction{
+		{EmojiName: "eyes", Count: 1, Me: false},
+	}
+	if err := db.AddMessage(Message{
+		PostID:     "p-rich",
+		UnitKey:    "thread:p-rich",
+		SenderID:   "u1",
+		SenderName: "Alice",
+		Text:       "initial",
+		CreateAt:   2000,
+		Files:      files,
+		Reactions:  rx,
+	}); err != nil {
+		t.Fatalf("AddMessage rich: %v", err)
+	}
+
+	// Empty Files/Reactions on conflict must preserve existing files_json & reactions_json.
+	if err := db.AddMessage(Message{
+		PostID:     "p-rich",
+		UnitKey:    "thread:p-rich",
+		SenderID:   "u1",
+		SenderName: "Alice",
+		Text:       "edited text",
+		CreateAt:   2000,
+	}); err != nil {
+		t.Fatalf("AddMessage conflict update: %v", err)
+	}
+
+	got, err := db.GetMessage("p-rich")
+	if err != nil || got == nil || got.Text != "edited text" || !reflect.DeepEqual(got.Files, files) || !reflect.DeepEqual(got.Reactions, rx) {
+		t.Fatalf("expected preserved files & reactions after edit, got %+v err=%v", got, err)
+	}
+
+	// 3. ApplyMessageReactionDelta: missing post -> (nil, false, nil).
+	if r, found, err := db.ApplyMessageReactionDelta("missing-post", "+1", true, true); err != nil || found || r != nil {
+		t.Fatalf("ApplyMessageReactionDelta(missing) = (%+v, %v, %v)", r, found, err)
+	}
+
+	// Self add with colons/spaces/uppercase -> normalized, count=1, Me=true.
+	r, found, err := db.ApplyMessageReactionDelta("p-rich", " :+1: ", true, true)
+	if err != nil || !found || len(r) != 2 || r[1].EmojiName != "+1" || r[1].Count != 1 || !r[1].Me {
+		t.Fatalf("self add +1 = (%+v, %v, %v)", r, found, err)
+	}
+
+	// Idempotency guard: second self-add (e.g. WS self-echo) must NOT double-count!
+	r, found, err = db.ApplyMessageReactionDelta("p-rich", "+1", true, true)
+	if err != nil || !found || len(r) != 2 || r[1].Count != 1 || !r[1].Me {
+		t.Fatalf("duplicate self-add must be idempotent, got (%+v, %v, %v)", r, found, err)
+	}
+
+	// Another user adds +1 -> count=2, Me stays true.
+	r, found, err = db.ApplyMessageReactionDelta("p-rich", "+1", false, true)
+	if err != nil || !found || r[1].Count != 2 || !r[1].Me {
+		t.Fatalf("other user add +1 = (%+v, %v, %v)", r, found, err)
+	}
+
+	// Self removes +1 -> count=1, Me=false.
+	r, found, err = db.ApplyMessageReactionDelta("p-rich", "+1", true, false)
+	if err != nil || !found || r[1].Count != 1 || r[1].Me {
+		t.Fatalf("self remove +1 = (%+v, %v, %v)", r, found, err)
+	}
+
+	// Idempotency guard: duplicate self-remove must NOT decrement other user's count!
+	r, found, err = db.ApplyMessageReactionDelta("p-rich", "+1", true, false)
+	if err != nil || !found || len(r) != 2 || r[1].Count != 1 || r[1].Me {
+		t.Fatalf("duplicate self-remove must be idempotent, got (%+v, %v, %v)", r, found, err)
+	}
+
+	// Other user removes +1 -> count=0 -> entry removed completely!
+	r, found, err = db.ApplyMessageReactionDelta("p-rich", "+1", false, false)
+	if err != nil || !found || len(r) != 1 || r[0].EmojiName != "eyes" {
+		t.Fatalf("other user remove +1 should delete entry, got (%+v, %v, %v)", r, found, err)
+	}
+
+	// UpdateMessageFiles & UpdateMessageReactions replace/clear cleanly.
+	if err := db.UpdateMessageFiles("p-rich", nil); err != nil {
+		t.Fatalf("UpdateMessageFiles(nil): %v", err)
+	}
+	if err := db.UpdateMessageReactions("p-rich", nil); err != nil {
+		t.Fatalf("UpdateMessageReactions(nil): %v", err)
+	}
+	cleared, _ := db.GetMessage("p-rich")
+	if len(cleared.Files) != 0 || len(cleared.Reactions) != 0 {
+		t.Fatalf("expected cleared files & reactions, got %+v", cleared)
+	}
+
+	// 4. Verify SeedDemoData enriches demo-p-101 with Markdown, reactions, and sample attachments.
+	demoDB := openTestDB(t)
+	if err := demoDB.SeedDemoData(); err != nil {
+		t.Fatalf("SeedDemoData: %v", err)
+	}
+	demoMsg, err := demoDB.GetMessage("demo-p-101")
+	if err != nil || demoMsg == nil {
+		t.Fatalf("demo-p-101 missing: %v", err)
+	}
+	for _, snippet := range []string{"**v2.14.3**", "`42ms`", "```bash", "- ", "> ", "https://"} {
+		if !strings.Contains(demoMsg.Text, snippet) {
+			t.Errorf("demo-p-101 missing markdown sample %q", snippet)
+		}
+	}
+	if len(demoMsg.Files) != 2 || demoMsg.Files[0].ID != "demo-file-img-01" || demoMsg.Files[1].ID != "demo-file-doc-01" {
+		t.Fatalf("unexpected demo-p-101 files: %+v", demoMsg.Files)
+	}
+	if len(demoMsg.Reactions) < 2 || demoMsg.Reactions[0].EmojiName != "eyes" || demoMsg.Reactions[1].EmojiName != "+1" || !demoMsg.Reactions[1].Me {
+		t.Fatalf("unexpected demo-p-101 reactions: %+v", demoMsg.Reactions)
+	}
+}

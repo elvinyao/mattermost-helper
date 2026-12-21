@@ -38,6 +38,23 @@ type fakeSync struct {
 	replyFn         func(ctx context.Context, unitKey, text string) (*ReplyResult, error)
 	loadThreadCalls []string
 	loadThreadFn    func(ctx context.Context, unitKey string) ([]store.Message, error)
+	loadContextCalls []struct {
+		unitKey string
+		mode    string
+	}
+	loadContextFn func(ctx context.Context, unitKey, mode string) (*ContextResult, error)
+	reactionCalls []struct {
+		unitKey   string
+		postID    string
+		emojiName string
+		add       bool
+	}
+	reactionFn     func(ctx context.Context, unitKey, postID, emojiName string, add bool) (*ReactionResult, error)
+	proxyFileCalls []struct {
+		fileID    string
+		thumbnail bool
+	}
+	proxyFileFn func(ctx context.Context, fileID string, thumbnail bool) (*FileStream, error)
 }
 
 func newFakeSync() *fakeSync {
@@ -111,6 +128,90 @@ func (f *fakeSync) LoadFullThread(ctx context.Context, unitKey string) ([]store.
 	return []store.Message{
 		{PostID: "p0", UnitKey: unitKey, SenderName: "Me", Text: "Checking CI now.", IsMe: true},
 		{PostID: "p1", UnitKey: unitKey, SenderName: "Alice", Text: "Can we ship the patch before 5pm?", IsMe: false},
+	}, nil
+}
+
+func (f *fakeSync) LoadContext(ctx context.Context, unitKey, mode string) (*ContextResult, error) {
+	f.mu.Lock()
+	f.loadContextCalls = append(f.loadContextCalls, struct {
+		unitKey string
+		mode    string
+	}{unitKey: unitKey, mode: mode})
+	ctxFn := f.loadContextFn
+	threadFn := f.loadThreadFn
+	f.mu.Unlock()
+	if ctxFn != nil {
+		return ctxFn(ctx, unitKey, mode)
+	}
+	if threadFn != nil {
+		msgs, err := f.LoadFullThread(ctx, unitKey)
+		if err != nil {
+			return nil, err
+		}
+		return &ContextResult{
+			Messages: msgs,
+			Mode:     "thread",
+			Count:    len(msgs),
+		}, nil
+	}
+	resMode := mode
+	if resMode == "" || resMode == "auto" {
+		resMode = "thread"
+	}
+	msgs := []store.Message{
+		{PostID: "p0", UnitKey: unitKey, SenderName: "Me", Text: "Checking CI now.", IsMe: true},
+		{PostID: "p1", UnitKey: unitKey, SenderName: "Alice", Text: "Can we ship the patch before 5pm?", IsMe: false},
+	}
+	return &ContextResult{
+		Messages:    msgs,
+		Mode:        resMode,
+		FocalPostID: "p1",
+		Count:       len(msgs),
+	}, nil
+}
+
+func (f *fakeSync) ToggleReaction(ctx context.Context, unitKey, postID, emojiName string, add bool) (*ReactionResult, error) {
+	f.mu.Lock()
+	f.reactionCalls = append(f.reactionCalls, struct {
+		unitKey   string
+		postID    string
+		emojiName string
+		add       bool
+	}{unitKey: unitKey, postID: postID, emojiName: emojiName, add: add})
+	fn := f.reactionFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, unitKey, postID, emojiName, add)
+	}
+	rx := []store.MessageReaction{}
+	if add {
+		rx = append(rx, store.MessageReaction{EmojiName: emojiName, Count: 1, Me: true})
+	}
+	return &ReactionResult{
+		PostID:    postID,
+		EmojiName: emojiName,
+		Added:     add,
+		Reactions: rx,
+	}, nil
+}
+
+func (f *fakeSync) ProxyFile(ctx context.Context, fileID string, thumbnail bool) (*FileStream, error) {
+	f.mu.Lock()
+	f.proxyFileCalls = append(f.proxyFileCalls, struct {
+		fileID    string
+		thumbnail bool
+	}{fileID: fileID, thumbnail: thumbnail})
+	fn := f.proxyFileFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, fileID, thumbnail)
+	}
+	payload := []byte("fake-file-bytes")
+	return &FileStream{
+		Body:        io.NopCloser(bytes.NewReader(payload)),
+		ContentType: "application/octet-stream",
+		Filename:    fileID + ".bin",
+		Size:        int64(len(payload)),
 	}, nil
 }
 
@@ -783,6 +884,341 @@ func TestLoadFullThreadEndpoint(t *testing.T) {
 	}
 }
 
+func TestLoadContextModesAndValidation(t *testing.T) {
+	te := setupTestRouter(t, nil)
+
+	// Empty body defaults mode to "auto".
+	te.sync.loadContextFn = func(_ context.Context, unitKey, mode string) (*ContextResult, error) {
+		if unitKey != "dm:ch-alice" {
+			t.Fatalf("unexpected unitKey=%q", unitKey)
+		}
+		return &ContextResult{
+			Messages: []store.Message{
+				{PostID: "ctx-1", UnitKey: unitKey, SenderName: "Bob", Text: "Before context", CreateAt: 1000, IsContext: true},
+				{PostID: "p1", UnitKey: unitKey, SenderName: "Alice", Text: "Focal message", CreateAt: 2000},
+			},
+			Mode:        mode,
+			FocalPostID: "p1",
+			Count:       2,
+		}, nil
+	}
+
+	recAuto := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/load-thread", nil)
+	if recAuto.Code != http.StatusOK {
+		t.Fatalf("empty body expected 200, got %d (%s)", recAuto.Code, recAuto.Body.String())
+	}
+	if len(te.sync.loadContextCalls) != 1 || te.sync.loadContextCalls[0].mode != "auto" {
+		t.Fatalf("expected mode=auto call, got %+v", te.sync.loadContextCalls)
+	}
+
+	// Explicit mode="channel" returns mode, focal_post_id, and is_context flags.
+	recCh := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/load-thread", map[string]any{"mode": "channel"})
+	if recCh.Code != http.StatusOK {
+		t.Fatalf("channel mode expected 200, got %d (%s)", recCh.Code, recCh.Body.String())
+	}
+	var resp struct {
+		Messages    []store.Message `json:"messages"`
+		Mode        string          `json:"mode"`
+		FocalPostID string          `json:"focal_post_id"`
+		Count       int             `json:"count"`
+	}
+	if err := json.Unmarshal(recCh.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal channel context: %v", err)
+	}
+	if resp.Mode != "channel" || resp.FocalPostID != "p1" || resp.Count != 2 || !resp.Messages[0].IsContext || resp.Messages[1].IsContext {
+		t.Fatalf("unexpected channel context response: %+v", resp)
+	}
+
+	// Invalid mode rejected with 400 without invoking Sync.
+	callsBefore := len(te.sync.loadContextCalls)
+	recBad := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/load-thread", map[string]any{"mode": "everything"})
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid mode, got %d (%s)", recBad.Code, recBad.Body.String())
+	}
+	if len(te.sync.loadContextCalls) != callsBefore {
+		t.Fatalf("invalid mode must not call Sync.LoadContext")
+	}
+
+	// CSRF check on load-thread.
+	csrfReq := httptest.NewRequest(http.MethodPost, "/api/items/dm:ch-alice/load-thread", strings.NewReader(`{"mode":"channel"}`))
+	csrfReq.Host = "127.0.0.1:8787"
+	csrfReq.Header.Set("Content-Type", "application/json")
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfRec := httptest.NewRecorder()
+	te.handler.ServeHTTP(csrfRec, csrfReq)
+	if csrfRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 CSRF block on load-thread, got %d", csrfRec.Code)
+	}
+}
+
+func TestToggleReactionEndpoint(t *testing.T) {
+	te := setupTestRouter(t, nil)
+
+	// Invalid payloads -> 400 without calling Sync.
+	for _, bad := range []map[string]any{
+		{"post_id": "p1", "emoji": "pushpin", "action": "toggle"},
+		{"post_id": "p1", "emoji": "pushpin", "action": ""},
+		{"post_id": "p1", "emoji": "", "action": "add"},
+		{"post_id": "p1", "emoji": ":::", "action": "add"},
+		{"post_id": "p1", "emoji": "bad emoji!", "action": "add"},
+		{"post_id": "p1", "emoji": "../etc", "action": "add"},
+		{"post_id": "p1", "emoji": strings.Repeat("a", 65), "action": "add"},
+	} {
+		rec := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/reactions", bad)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %v, got %d (%s)", bad, rec.Code, rec.Body.String())
+		}
+	}
+	if len(te.sync.reactionCalls) != 0 {
+		t.Fatalf("invalid reaction payloads must not call Sync.ToggleReaction")
+	}
+
+	// CSRF (403) and non-JSON Content-Type (415) guards.
+	reqCSRF := httptest.NewRequest(http.MethodPost, "/api/items/dm:ch-alice/reactions", strings.NewReader(`{"post_id":"p1","emoji":"+1","action":"add"}`))
+	reqCSRF.Host = "127.0.0.1:8787"
+	reqCSRF.Header.Set("Content-Type", "application/json")
+	reqCSRF.Header.Set("Origin", "https://evil.example.com")
+	recCSRF := httptest.NewRecorder()
+	te.handler.ServeHTTP(recCSRF, reqCSRF)
+	if recCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 CSRF on reactions, got %d", recCSRF.Code)
+	}
+
+	req415 := httptest.NewRequest(http.MethodPost, "/api/items/dm:ch-alice/reactions", strings.NewReader(`{"post_id":"p1","emoji":"+1","action":"add"}`))
+	req415.Header.Set("Content-Type", "text/plain")
+	rec415 := httptest.NewRecorder()
+	te.handler.ServeHTTP(rec415, req415)
+	if rec415.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 on reactions, got %d", rec415.Code)
+	}
+
+	// Error mappings: 403, 429, 504, 404, 409, 502.
+	errCases := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantTag  string
+	}{
+		{"permission denied", &mm.PermissionError{StatusCode: 403, Message: "forbidden"}, http.StatusForbidden, "permission_denied"},
+		{"rate limited", &mm.RateLimitError{StatusCode: 429, RetryAfter: 3 * time.Second, Message: "slow down"}, http.StatusTooManyRequests, "rate_limited"},
+		{"outcome unknown", &mm.OutcomeUnknownError{Message: "reset after write"}, http.StatusGatewayTimeout, "outcome_unknown"},
+		{"not found", syncmgr.ErrNotFound, http.StatusNotFound, "not_found"},
+		{"not connected", syncmgr.ErrNotConnected, http.StatusConflict, "not_connected"},
+		{"generic", errors.New("upstream error"), http.StatusBadGateway, ""},
+	}
+	for _, tc := range errCases {
+		te.sync.reactionFn = func(_ context.Context, _, _, _ string, _ bool) (*ReactionResult, error) {
+			return nil, tc.err
+		}
+		rec := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/reactions", map[string]any{
+			"post_id": "p1",
+			"emoji":   "+1",
+			"action":  "add",
+		})
+		if rec.Code != tc.wantCode {
+			t.Fatalf("%s: expected %d, got %d (%s)", tc.name, tc.wantCode, rec.Code, rec.Body.String())
+		}
+		if tc.wantTag != "" {
+			if m := decodeMap(t, rec); m["code"] != tc.wantTag {
+				t.Fatalf("%s: expected code=%q, got %+v", tc.name, tc.wantTag, m)
+			}
+		}
+	}
+
+	// Success add (normalizing :PushPin: -> pushpin) and remove.
+	item, _ := te.db.GetItem("dm:ch-alice")
+	item.State = "task"
+	te.sync.reactionFn = func(_ context.Context, unitKey, postID, emoji string, add bool) (*ReactionResult, error) {
+		if unitKey != "dm:ch-alice" || postID != "p1" || emoji != "pushpin" {
+			t.Fatalf("unexpected reaction args: unitKey=%q postID=%q emoji=%q", unitKey, postID, emoji)
+		}
+		if add {
+			return &ReactionResult{
+				Item:          item,
+				PostID:        postID,
+				EmojiName:     emoji,
+				Added:         true,
+				Reactions:     []store.MessageReaction{{EmojiName: "pushpin", Count: 1, Me: true}},
+				MatchedAction: "task",
+				MatchedToken:  ":pushpin:",
+			}, nil
+		}
+		return &ReactionResult{
+			Item:      item,
+			PostID:    postID,
+			EmojiName: emoji,
+			Added:     false,
+			Reactions: nil,
+		}, nil
+	}
+
+	recAdd := doReq(t, te.handler, http.MethodPost, "/api/items/dm%3Ach-alice/reactions", map[string]any{
+		"post_id": "p1",
+		"emoji":   " :PushPin: ",
+		"action":  "add",
+	})
+	if recAdd.Code != http.StatusOK {
+		t.Fatalf("add reaction expected 200, got %d (%s)", recAdd.Code, recAdd.Body.String())
+	}
+	var rxResp struct {
+		Item          *store.Item             `json:"item"`
+		PostID        string                  `json:"post_id"`
+		EmojiName     string                  `json:"emoji_name"`
+		Added         bool                    `json:"added"`
+		Reactions     []store.MessageReaction `json:"reactions"`
+		MatchedAction string                  `json:"matched_action"`
+		MatchedToken  string                  `json:"matched_token"`
+		Counts        map[string]int          `json:"counts"`
+	}
+	if err := json.Unmarshal(recAdd.Body.Bytes(), &rxResp); err != nil {
+		t.Fatalf("unmarshal add reaction: %v", err)
+	}
+	if !rxResp.Added || rxResp.EmojiName != "pushpin" || rxResp.MatchedAction != "task" ||
+		len(rxResp.Reactions) != 1 || !rxResp.Reactions[0].Me || rxResp.Counts == nil {
+		t.Fatalf("unexpected add reaction response: %+v", rxResp)
+	}
+
+	recRem := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/reactions", map[string]any{
+		"post_id": "p1",
+		"emoji":   "pushpin",
+		"action":  "remove",
+	})
+	if recRem.Code != http.StatusOK || !strings.Contains(recRem.Body.String(), `"reactions":[]`) {
+		t.Fatalf("remove reaction expected 200 with empty reactions array, got %d %s", recRem.Code, recRem.Body.String())
+	}
+
+	// Nil Sync -> 409.
+	teNil := setupTestRouter(t, func(cfg *RouterConfig) { cfg.Sync = nil })
+	if r := doReq(t, teNil.handler, http.MethodPost, "/api/items/dm:ch-alice/reactions", map[string]any{
+		"post_id": "p1",
+		"emoji":   "+1",
+		"action":  "add",
+	}); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when Sync is nil, got %d", r.Code)
+	}
+}
+
+func TestProxyFileEndpointSecurityHeadersAndValidation(t *testing.T) {
+	te := setupTestRouter(t, nil)
+	const validMMID = "abcdefghijklmnopqrstuvwxyz"
+
+	// Invalid file IDs -> 400 without calling ProxyFile.
+	for _, badID := range []string{
+		"short",
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+		"abc123!@#",
+		"demo-file-",
+		"demo-file-UPPER",
+		"demo-file-" + strings.Repeat("a", 60),
+	} {
+		rec := doReq(t, te.handler, http.MethodGet, "/api/files/"+badID, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("fileID=%q: expected 400, got %d (%s)", badID, rec.Code, rec.Body.String())
+		}
+	}
+	if len(te.sync.proxyFileCalls) != 0 {
+		t.Fatalf("invalid file IDs must never call ProxyFile")
+	}
+
+	// Valid 26-char raster image -> inline with strict proxy headers, and thumbnail=true route works.
+	pngBytes := []byte("\x89PNG\r\n\x1a\nfake-png-data")
+	te.sync.proxyFileFn = func(_ context.Context, fileID string, thumb bool) (*FileStream, error) {
+		return &FileStream{
+			Body:        io.NopCloser(bytes.NewReader(pngBytes)),
+			ContentType: "image/png",
+			Filename:    "chart.png",
+			Size:        int64(len(pngBytes)),
+		}, nil
+	}
+
+	recImg := doReq(t, te.handler, http.MethodGet, "/api/files/"+validMMID, nil)
+	if recImg.Code != http.StatusOK {
+		t.Fatalf("expected 200 for raster PNG, got %d (%s)", recImg.Code, recImg.Body.String())
+	}
+	if !strings.HasPrefix(recImg.Header().Get("Content-Disposition"), "inline") {
+		t.Fatalf("expected inline Content-Disposition for image/png, got %q", recImg.Header().Get("Content-Disposition"))
+	}
+	if recImg.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header")
+	}
+	if recImg.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("expected strict sandbox CSP, got %q", recImg.Header().Get("Content-Security-Policy"))
+	}
+	if recImg.Header().Get("Cache-Control") != "private, max-age=300" {
+		t.Fatalf("unexpected Cache-Control: %q", recImg.Header().Get("Cache-Control"))
+	}
+	if !bytes.Equal(recImg.Body.Bytes(), pngBytes) {
+		t.Fatalf("streamed bytes mismatch")
+	}
+
+	// Thumbnail endpoint sets thumbnail=true.
+	recThumb := doReq(t, te.handler, http.MethodGet, "/api/files/"+validMMID+"/thumbnail", nil)
+	if recThumb.Code != http.StatusOK {
+		t.Fatalf("expected 200 for thumbnail, got %d", recThumb.Code)
+	}
+	lastCall := te.sync.proxyFileCalls[len(te.sync.proxyFileCalls)-1]
+	if lastCall.fileID != validMMID || !lastCall.thumbnail {
+		t.Fatalf("expected ProxyFile(%q, true), got %+v", validMMID, lastCall)
+	}
+
+	// ?download=1 forces attachment even for safe raster PNG.
+	recDL := doReq(t, te.handler, http.MethodGet, "/api/files/"+validMMID+"?download=1", nil)
+	if recDL.Code != http.StatusOK || !strings.HasPrefix(recDL.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("expected attachment for ?download=1, got code=%d disp=%q", recDL.Code, recDL.Header().Get("Content-Disposition"))
+	}
+
+	// Active/non-raster types (SVG, HTML, XHTML, JS, PDF, plain text) MUST ALWAYS force attachment + sandbox CSP + nosniff.
+	forcedAttachmentCases := []struct {
+		name     string
+		ct       string
+		filename string
+	}{
+		{"svg", "image/svg+xml", "vector.svg"},
+		{"svg with params", "image/svg+xml; charset=utf-8", "../../evil\r\n.svg"},
+		{"html", "text/html; charset=utf-8", "report.html"},
+		{"xhtml", "application/xhtml+xml", "doc.xhtml"},
+		{"javascript", "application/javascript", "payload.js"},
+		{"pdf", "application/pdf", "spec.pdf"},
+		{"txt", "text/plain; charset=utf-8", "notes.txt"},
+	}
+	for _, tc := range forcedAttachmentCases {
+		te.sync.proxyFileFn = func(_ context.Context, _ string, _ bool) (*FileStream, error) {
+			body := []byte("<svg onload=alert(1)></svg>")
+			return &FileStream{
+				Body:        io.NopCloser(bytes.NewReader(body)),
+				ContentType: tc.ct,
+				Filename:    tc.filename,
+				Size:        int64(len(body)),
+			}, nil
+		}
+		rec := doReq(t, te.handler, http.MethodGet, "/api/files/"+validMMID, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d", tc.name, rec.Code)
+		}
+		disp := rec.Header().Get("Content-Disposition")
+		if !strings.HasPrefix(disp, "attachment") {
+			t.Fatalf("%s (%s): MUST force attachment Content-Disposition, got %q", tc.name, tc.ct, disp)
+		}
+		if strings.ContainsAny(disp, "\r\n") || strings.Contains(disp, "..") {
+			t.Fatalf("%s: unsafe filename leaked into Content-Disposition: %q", tc.name, disp)
+		}
+		if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("%s: missing nosniff", tc.name)
+		}
+		if rec.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+			t.Fatalf("%s: expected strict sandbox CSP, got %q", tc.name, rec.Header().Get("Content-Security-Policy"))
+		}
+	}
+
+	// Demo file ID allowed & error mappings work.
+	te.sync.proxyFileFn = func(_ context.Context, _ string, _ bool) (*FileStream, error) {
+		return nil, &mm.PermissionError{StatusCode: 403, Message: "forbidden file"}
+	}
+	if rec403 := doReq(t, te.handler, http.MethodGet, "/api/files/demo-file-img-01", nil); rec403.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for PermissionError on proxy file, got %d", rec403.Code)
+	}
+}
+
 func TestLocalhostCSRFGuardAndContentType(t *testing.T) {
 	te := setupTestRouter(t, nil)
 
@@ -1358,9 +1794,10 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 	}
 
 	for path, wantCT := range map[string]string{
-		"/static/style.css": "text/css",
-		"/static/i18n.js":   "javascript",
-		"/static/app.js":    "javascript",
+		"/static/style.css":   "text/css",
+		"/static/i18n.js":     "javascript",
+		"/static/markdown.js": "javascript",
+		"/static/app.js":      "javascript",
 	} {
 		rec := doReq(t, te.handler, http.MethodGet, path, nil)
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), wantCT) {
@@ -1375,10 +1812,10 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 	// Zero external CDN/font/script URLs across all static assets.
 	urlRe := regexp.MustCompile(`https?://[^\s'"<>)]+`)
 	allowedExampleURLs := map[string]bool{
-		"http://www.w3.org/2000/svg":      true,
-		"https://mattermost.example.com":  true,
+		"http://www.w3.org/2000/svg":     true,
+		"https://mattermost.example.com": true,
 	}
-	for _, name := range []string{"index.html", "style.css", "i18n.js", "app.js"} {
+	for _, name := range []string{"index.html", "style.css", "i18n.js", "markdown.js", "app.js"} {
 		raw, err := fs.ReadFile(StaticFS, "static/"+name)
 		if err != nil {
 			t.Fatalf("read static/%s: %v", name, err)
@@ -1393,7 +1830,7 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 
 	// Zero raw HTML sinks and zero element .title= assignments in JS.
 	dotTitleRe := regexp.MustCompile(`(\w+)\.title\s*=`)
-	for _, name := range []string{"i18n.js", "app.js"} {
+	for _, name := range []string{"i18n.js", "markdown.js", "app.js"} {
 		raw, _ := fs.ReadFile(StaticFS, "static/"+name)
 		src := string(raw)
 		for _, sink := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
@@ -1458,6 +1895,14 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 		`id="drawer-note-toggle"`,
 		`id="set-track-outgoing-waiting"`,
 		`id="drawer-load-thread"`,
+		`id="drawer-load-around"`,
+		`id="lightbox-modal"`,
+		`id="lightbox-img"`,
+		`id="lightbox-download"`,
+		`id="lightbox-close"`,
+		`id="rx-popover"`,
+		`id="rx-quick-row"`,
+		`id="rx-custom-input"`,
 	} {
 		if !strings.Contains(htmlSrc, want) {
 			t.Fatalf("missing expected UI control %s in index.html", want)
@@ -1498,6 +1943,10 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 	}
 	if strings.Index(htmlSrc, "/static/i18n.js") >= strings.Index(htmlSrc, "/static/app.js") {
 		t.Fatalf("i18n.js must load before app.js")
+	}
+	if strings.Index(htmlSrc, "/static/markdown.js") < 0 ||
+		strings.Index(htmlSrc, "/static/markdown.js") >= strings.Index(htmlSrc, "/static/app.js") {
+		t.Fatalf("markdown.js must load before app.js")
 	}
 
 	// XSS payload returned safely as JSON without HTML reflection.
@@ -1638,9 +2087,11 @@ func TestI18nDictionaryParityAndReferences(t *testing.T) {
 		}
 	}
 
-	// Every literal t("...") call in app.js and i18n.js must exist in MESSAGES.
+	// Every literal t("...") call in app.js, markdown.js, and i18n.js must exist in MESSAGES.
+	mdBytes, _ := fs.ReadFile(StaticFS, "static/markdown.js")
+	mdSrc := string(mdBytes)
 	jsKeyRe := regexp.MustCompile(`\bt\("([^"]+)"`)
-	for _, src := range []string{appSrc, i18nSrc} {
+	for _, src := range []string{appSrc, mdSrc, i18nSrc} {
 		for _, m := range jsKeyRe.FindAllStringSubmatch(src, -1) {
 			if _, ok := enTable[m[1]]; !ok {
 				t.Fatalf("missing i18n key referenced in JS: %q", m[1])
@@ -1699,6 +2150,57 @@ func (a realSyncAdapter) ReplyToItem(ctx context.Context, unitKey, text string) 
 
 func (a realSyncAdapter) LoadFullThread(ctx context.Context, unitKey string) ([]store.Message, error) {
 	return a.m.LoadFullThread(ctx, unitKey)
+}
+
+func (a realSyncAdapter) LoadContext(ctx context.Context, unitKey, mode string) (*ContextResult, error) {
+	res, err := a.m.LoadContext(ctx, unitKey, mode)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &ContextResult{
+		Messages:    res.Messages,
+		Mode:        res.Mode,
+		FocalPostID: res.FocalPostID,
+		Count:       res.Count,
+	}, nil
+}
+
+func (a realSyncAdapter) ToggleReaction(ctx context.Context, unitKey, postID, emojiName string, add bool) (*ReactionResult, error) {
+	res, err := a.m.ToggleReaction(ctx, unitKey, postID, emojiName, add)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &ReactionResult{
+		Item:          res.Item,
+		PostID:        res.PostID,
+		EmojiName:     res.EmojiName,
+		Added:         res.Added,
+		Reactions:     res.Reactions,
+		MatchedAction: res.MatchedAction,
+		MatchedToken:  res.MatchedToken,
+	}, nil
+}
+
+func (a realSyncAdapter) ProxyFile(ctx context.Context, fileID string, thumbnail bool) (*FileStream, error) {
+	res, err := a.m.ProxyFile(ctx, fileID, thumbnail)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &FileStream{
+		Body:        res.Body,
+		ContentType: res.ContentType,
+		Filename:    res.Filename,
+		Size:        res.Size,
+	}, nil
 }
 
 func TestRealSyncManagerDemoModeIntegration(t *testing.T) {
@@ -1808,20 +2310,60 @@ func TestRealSyncManagerDemoModeIntegration(t *testing.T) {
 		t.Fatalf("unexpected demo reply response: %+v", replyResp)
 	}
 
-	// Load full thread in demo mode succeeds and returns persisted messages
+	// Load full thread and surrounding channel context in demo mode
 	threadRec := doReq(t, router, http.MethodPost, "/api/items/"+targetKey+"/load-thread", nil)
 	if threadRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/items/%s/load-thread in demo mode: %d (%s)", targetKey, threadRec.Code, threadRec.Body.String())
 	}
 	var threadResp struct {
-		Messages []store.Message `json:"messages"`
-		Count    int             `json:"count"`
+		Messages    []store.Message `json:"messages"`
+		Mode        string          `json:"mode"`
+		FocalPostID string          `json:"focal_post_id"`
+		Count       int             `json:"count"`
 	}
 	if err := json.Unmarshal(threadRec.Body.Bytes(), &threadResp); err != nil {
 		t.Fatalf("unmarshal demo load-thread: %v", err)
 	}
 	if threadResp.Count < 1 || len(threadResp.Messages) != threadResp.Count {
 		t.Fatalf("unexpected demo load-thread response: %+v", threadResp)
+	}
+
+	ctxRec := doReq(t, router, http.MethodPost, "/api/items/"+targetKey+"/load-thread", map[string]any{"mode": "channel"})
+	if ctxRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/items/%s/load-thread mode=channel in demo mode: %d (%s)", targetKey, ctxRec.Code, ctxRec.Body.String())
+	}
+	var ctxResp struct {
+		Messages []store.Message `json:"messages"`
+		Mode     string          `json:"mode"`
+		Count    int             `json:"count"`
+	}
+	if err := json.Unmarshal(ctxRec.Body.Bytes(), &ctxResp); err != nil {
+		t.Fatalf("unmarshal demo channel context: %v", err)
+	}
+	if ctxResp.Mode != "channel" || ctxResp.Count < 2 {
+		t.Fatalf("expected channel context messages in demo mode, got %+v", ctxResp)
+	}
+
+	// Inline emoji reaction toggle in demo mode
+	rxRec := doReq(t, router, http.MethodPost, "/api/items/"+targetKey+"/reactions", map[string]any{
+		"emoji":  "eyes",
+		"action": "add",
+	})
+	if rxRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/items/%s/reactions in demo mode: %d (%s)", targetKey, rxRec.Code, rxRec.Body.String())
+	}
+
+	// Demo proxied PNG image (inline) & TXT file (attachment)
+	imgRec := doReq(t, router, http.MethodGet, "/api/files/demo-file-img-01/thumbnail", nil)
+	if imgRec.Code != http.StatusOK || imgRec.Header().Get("Content-Type") != "image/png" ||
+		!strings.HasPrefix(imgRec.Header().Get("Content-Disposition"), "inline") {
+		t.Fatalf("unexpected demo PNG proxy response: code=%d ct=%q disp=%q",
+			imgRec.Code, imgRec.Header().Get("Content-Type"), imgRec.Header().Get("Content-Disposition"))
+	}
+	docRec := doReq(t, router, http.MethodGet, "/api/files/demo-file-doc-01", nil)
+	if docRec.Code != http.StatusOK || !strings.HasPrefix(docRec.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("unexpected demo TXT proxy response: code=%d disp=%q",
+			docRec.Code, docRec.Header().Get("Content-Disposition"))
 	}
 
 	// Demo mode backfill succeeds cleanly

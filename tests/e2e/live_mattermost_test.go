@@ -8,6 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"log"
 	"net/http"
@@ -79,6 +82,57 @@ func (a syncAdapter) ReplyToItem(ctx context.Context, unitKey, text string) (*we
 
 func (a syncAdapter) LoadFullThread(ctx context.Context, unitKey string) ([]store.Message, error) {
 	return a.m.LoadFullThread(ctx, unitKey)
+}
+
+func (a syncAdapter) LoadContext(ctx context.Context, unitKey, mode string) (*web.ContextResult, error) {
+	res, err := a.m.LoadContext(ctx, unitKey, mode)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &web.ContextResult{
+		Messages:    res.Messages,
+		Mode:        res.Mode,
+		FocalPostID: res.FocalPostID,
+		Count:       res.Count,
+	}, nil
+}
+
+func (a syncAdapter) ToggleReaction(ctx context.Context, unitKey, postID, emojiName string, add bool) (*web.ReactionResult, error) {
+	res, err := a.m.ToggleReaction(ctx, unitKey, postID, emojiName, add)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &web.ReactionResult{
+		Item:          res.Item,
+		PostID:        res.PostID,
+		EmojiName:     res.EmojiName,
+		Added:         res.Added,
+		Reactions:     res.Reactions,
+		MatchedAction: res.MatchedAction,
+		MatchedToken:  res.MatchedToken,
+	}, nil
+}
+
+func (a syncAdapter) ProxyFile(ctx context.Context, fileID string, thumbnail bool) (*web.FileStream, error) {
+	res, err := a.m.ProxyFile(ctx, fileID, thumbnail)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &web.FileStream{
+		Body:        res.Body,
+		ContentType: res.ContentType,
+		Filename:    res.Filename,
+		Size:        res.Size,
+	}, nil
 }
 
 type helperStack struct {
@@ -343,8 +397,21 @@ type bulkRestoreResp struct {
 }
 
 type loadThreadResp struct {
-	Messages []store.Message `json:"messages"`
-	Count    int             `json:"count"`
+	Messages    []store.Message `json:"messages"`
+	Mode        string          `json:"mode"`
+	FocalPostID string          `json:"focal_post_id"`
+	Count       int             `json:"count"`
+}
+
+type itemReactionResp struct {
+	Item          *store.Item             `json:"item"`
+	PostID        string                  `json:"post_id"`
+	EmojiName     string                  `json:"emoji_name"`
+	Added         bool                    `json:"added"`
+	Reactions     []store.MessageReaction `json:"reactions"`
+	MatchedAction string                  `json:"matched_action"`
+	MatchedToken  string                  `json:"matched_token"`
+	Counts        map[string]int          `json:"counts"`
 }
 
 type apiErrorResp struct {
@@ -353,7 +420,7 @@ type apiErrorResp struct {
 	Code   string `json:"code"`
 }
 
-func doRawHTTP(t *testing.T, method, rawURL string, headers map[string]string, body []byte) (int, []byte) {
+func doRawHTTPResp(t *testing.T, method, rawURL string, headers map[string]string, body []byte) (int, http.Header, []byte) {
 	t.Helper()
 
 	var reader io.Reader
@@ -376,7 +443,13 @@ func doRawHTTP(t *testing.T, method, rawURL string, headers map[string]string, b
 	if err != nil {
 		t.Fatalf("read response %s %s: %v", method, rawURL, err)
 	}
-	return resp.StatusCode, raw
+	return resp.StatusCode, resp.Header.Clone(), raw
+}
+
+func doRawHTTP(t *testing.T, method, rawURL string, headers map[string]string, body []byte) (int, []byte) {
+	t.Helper()
+	code, _, raw := doRawHTTPResp(t, method, rawURL, headers, body)
+	return code, raw
 }
 
 func doJSON(t *testing.T, method, rawURL string, body any) (int, []byte) {
@@ -504,10 +577,10 @@ func replyToItem(t *testing.T, baseURL, unitKey, message string) itemReplyResp {
 	return out
 }
 
-func loadFullThread(t *testing.T, baseURL, unitKey string) loadThreadResp {
+func loadContext(t *testing.T, baseURL, unitKey string, body any) loadThreadResp {
 	t.Helper()
 	u := baseURL + "/api/items/" + url.PathEscape(unitKey) + "/load-thread"
-	code, raw := doJSON(t, http.MethodPost, u, nil)
+	code, raw := doJSON(t, http.MethodPost, u, body)
 	if code != http.StatusOK {
 		t.Fatalf("POST %s status=%d body=%s", u, code, string(raw))
 	}
@@ -516,6 +589,62 @@ func loadFullThread(t *testing.T, baseURL, unitKey string) loadThreadResp {
 		t.Fatalf("decode POST %s: %v (raw=%s)", u, err, string(raw))
 	}
 	return out
+}
+
+func loadFullThread(t *testing.T, baseURL, unitKey string) loadThreadResp {
+	t.Helper()
+	return loadContext(t, baseURL, unitKey, nil)
+}
+
+func toggleReaction(t *testing.T, baseURL, unitKey, postID, emoji, action string) itemReactionResp {
+	t.Helper()
+	u := baseURL + "/api/items/" + url.PathEscape(unitKey) + "/reactions"
+	code, raw := doJSON(t, http.MethodPost, u, map[string]any{
+		"post_id": postID,
+		"emoji":   emoji,
+		"action":  action,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("POST %s status=%d body=%s", u, code, string(raw))
+	}
+	var out itemReactionResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode POST %s: %v (raw=%s)", u, err, string(raw))
+	}
+	return out
+}
+
+func buildTestPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 64, 48))
+	for y := 0; y < 48; y++ {
+		for x := 0; x < 64; x++ {
+			c := color.RGBA{R: 30, G: 41, B: 59, A: 255}
+			if x >= 12 && x < 52 && y >= 10 && y < 38 {
+				c = color.RGBA{R: 16, G: 185, B: 129, A: 255}
+			}
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode test PNG: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func assertNoAuthOrPATLeak(t *testing.T, label string, hdr http.Header, pat string) {
+	t.Helper()
+	for k, vals := range hdr {
+		if strings.EqualFold(k, "Authorization") {
+			t.Fatalf("%s: response must not contain Authorization header", label)
+		}
+		for _, v := range vals {
+			if pat != "" && strings.Contains(v, pat) {
+				t.Fatalf("%s: response header %q leaked PAT", label, k)
+			}
+		}
+	}
 }
 
 func bulkClearFYI(t *testing.T, baseURL string) bulkClearFYIResp {
@@ -2132,6 +2261,297 @@ func TestLiveMattermostEndToEnd(t *testing.T) {
 		t.Fatalf("TC-17: error.log missing expected redacted error/panic entries:\n%s", logText)
 	}
 	t.Logf("PASS TC-17: applog lazily wrote 0600 %s with [ERROR]/[WARN]/[PANIC] entries and ZERO raw PAT leak", errLogPath)
+
+	// =========================================================================
+	// TC-18 — Surrounding Channel Context (mode=auto -> channel, zero SQLite pollution)
+	// =========================================================================
+	ctxBefore1 := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chWatercooler.Id,
+		Message:   "Before context 1: staging rollout metrics look green",
+	})
+	time.Sleep(50 * time.Millisecond)
+	ctxBefore2 := createPost(mm.bobClient, &model.Post{
+		ChannelId: mm.chWatercooler.Id,
+		Message:   "Before context 2: checking canary error budget before sign-off",
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	ctxFocalText := fmt.Sprintf(
+		"@%s **Release check**: please verify `pg_stat_activity` and see [runbook](https://example.com/runbook)\n```sql\nSELECT count(*) FROM pg_stat_activity;\n```",
+		mm.meUser.Username,
+	)
+	ctxFocal := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chWatercooler.Id,
+		Message:   ctxFocalText,
+	})
+	time.Sleep(50 * time.Millisecond)
+	ctxAfter1 := createPost(mm.bobClient, &model.Post{
+		ChannelId: mm.chWatercooler.Id,
+		Message:   "After context 1: watching dashboards during the rollout window",
+	})
+	time.Sleep(50 * time.Millisecond)
+	ctxAfter2 := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chWatercooler.Id,
+		Message:   "After context 2: ping here if p99 latency spikes above 100ms",
+	})
+
+	ctxKey := "thread:" + ctxFocal.Id
+	waitForItem(t, stack2.server.URL, ctxKey, "TC-18 standalone channel @me mention", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.TriggerKind == "mention" && it.LatestPostID == ctxFocal.Id, "waiting for TC-18 mention"
+	})
+
+	ctxLoaded := loadContext(t, stack2.server.URL, ctxKey, map[string]any{})
+	if ctxLoaded.Mode != "channel" {
+		t.Fatalf("TC-18: expected mode=%q, got %q (resp=%+v)", "channel", ctxLoaded.Mode, ctxLoaded)
+	}
+	if ctxLoaded.FocalPostID != ctxFocal.Id {
+		t.Fatalf("TC-18: expected focal_post_id=%q, got %q", ctxFocal.Id, ctxLoaded.FocalPostID)
+	}
+	if ctxLoaded.Count != len(ctxLoaded.Messages) {
+		t.Fatalf("TC-18: count=%d does not match len(messages)=%d", ctxLoaded.Count, len(ctxLoaded.Messages))
+	}
+
+	wantCtxSeq := []struct {
+		id        string
+		isContext bool
+	}{
+		{ctxBefore1.Id, true},
+		{ctxBefore2.Id, true},
+		{ctxFocal.Id, false},
+		{ctxAfter1.Id, true},
+		{ctxAfter2.Id, true},
+	}
+	if len(ctxLoaded.Messages) != len(wantCtxSeq) {
+		t.Fatalf("TC-18: expected %d messages (2 before + focal + 2 after), got %d (%+v)",
+			len(wantCtxSeq), len(ctxLoaded.Messages), ctxLoaded.Messages)
+	}
+	for i, want := range wantCtxSeq {
+		got := ctxLoaded.Messages[i]
+		if got.PostID != want.id || got.IsContext != want.isContext {
+			t.Fatalf("TC-18: message[%d] = (post_id=%s, is_context=%t), want (post_id=%s, is_context=%t)",
+				i, got.PostID, got.IsContext, want.id, want.isContext)
+		}
+		if i > 0 && got.CreateAt < ctxLoaded.Messages[i-1].CreateAt {
+			t.Fatalf("TC-18: messages not chronological at idx %d (%d < %d)", i, got.CreateAt, ctxLoaded.Messages[i-1].CreateAt)
+		}
+	}
+	if ctxLoaded.Messages[2].Text != ctxFocalText {
+		t.Fatalf("TC-18: focal message text mismatch: got %q want %q", ctxLoaded.Messages[2].Text, ctxFocalText)
+	}
+
+	// Local SQLite must NOT be polluted with ephemeral is_context messages.
+	_, ctxStored := getItemDetail(t, stack2.server.URL, ctxKey)
+	if ctxStored == nil || len(ctxStored.Messages) != 1 || ctxStored.Messages[0].PostID != ctxFocal.Id || ctxStored.Messages[0].IsContext {
+		t.Fatalf("TC-18: expected local SQLite to keep only focal message (zero is_context pollution), got %+v", ctxStored)
+	}
+	t.Logf("PASS TC-18: Surrounding channel context loaded (mode=%s, focal=%s, %d msgs chronological, SQLite kept 1 focal msg)",
+		ctxLoaded.Mode, ctxLoaded.FocalPostID, ctxLoaded.Count)
+
+	// =========================================================================
+	// TC-19 — Inline Emoji Reactions + Trigger Rule Sync
+	// =========================================================================
+	findLocalReaction := func(list []store.MessageReaction, emoji string) (store.MessageReaction, bool) {
+		for _, r := range list {
+			if r.EmojiName == emoji {
+				return r, true
+			}
+		}
+		return store.MessageReaction{}, false
+	}
+	hasMMReaction := func(postID, userID, emoji string) bool {
+		t.Helper()
+		rxs, _, err := mm.meClient.GetReactions(ctx, postID)
+		if err != nil {
+			t.Fatalf("TC-19: GetReactions(%s): %v", postID, err)
+		}
+		for _, r := range rxs {
+			if r != nil && r.UserId == userID && r.EmojiName == emoji {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1) Add non-trigger reaction `eyes` -> local reactions + real Mattermost updated, item remains reply.
+	eyesAdd := toggleReaction(t, stack2.server.URL, ctxKey, ctxFocal.Id, "eyes", "add")
+	if !eyesAdd.Added || eyesAdd.EmojiName != "eyes" || eyesAdd.MatchedAction != "" {
+		t.Fatalf("TC-19.1: unexpected eyes add response: %+v", eyesAdd)
+	}
+	if rx, ok := findLocalReaction(eyesAdd.Reactions, "eyes"); !ok || rx.Count < 1 || !rx.Me {
+		t.Fatalf("TC-19.1: expected eyes reaction with count>=1 and me=true, got %+v", eyesAdd.Reactions)
+	}
+	if !hasMMReaction(ctxFocal.Id, mm.meUser.Id, "eyes") {
+		t.Fatalf("TC-19.1: real Mattermost GetReactions(%s) missing 'eyes' from user %s", ctxFocal.Id, mm.meUser.Username)
+	}
+
+	// 2) Add trigger-rule reaction `pushpin` -> matched_action=="task", item.state=="task", real Mattermost synced.
+	pinAdd := toggleReaction(t, stack2.server.URL, ctxKey, ctxFocal.Id, "pushpin", "add")
+	if !pinAdd.Added || pinAdd.EmojiName != "pushpin" || pinAdd.MatchedAction != "task" {
+		t.Fatalf("TC-19.2: expected pushpin matched_action=task, got %+v", pinAdd)
+	}
+	if pinAdd.Item == nil || pinAdd.Item.State != "task" {
+		t.Fatalf("TC-19.2: expected item.state=task after pushpin reaction, got %+v", pinAdd.Item)
+	}
+	if rx, ok := findLocalReaction(pinAdd.Reactions, "pushpin"); !ok || rx.Count < 1 || !rx.Me {
+		t.Fatalf("TC-19.2: expected pushpin reaction with count>=1 and me=true, got %+v", pinAdd.Reactions)
+	}
+	if !hasMMReaction(ctxFocal.Id, mm.meUser.Id, "pushpin") {
+		t.Fatalf("TC-19.2: real Mattermost GetReactions(%s) missing 'pushpin' from user %s", ctxFocal.Id, mm.meUser.Username)
+	}
+
+	// 3) Remove `eyes` -> removed from local reactions & real Mattermost, while `pushpin` and task state remain.
+	eyesRem := toggleReaction(t, stack2.server.URL, ctxKey, ctxFocal.Id, "eyes", "remove")
+	if eyesRem.Added || eyesRem.EmojiName != "eyes" {
+		t.Fatalf("TC-19.3: unexpected eyes remove response: %+v", eyesRem)
+	}
+	if _, ok := findLocalReaction(eyesRem.Reactions, "eyes"); ok {
+		t.Fatalf("TC-19.3: expected 'eyes' removed from local reactions, got %+v", eyesRem.Reactions)
+	}
+	if _, ok := findLocalReaction(eyesRem.Reactions, "pushpin"); !ok {
+		t.Fatalf("TC-19.3: expected 'pushpin' to remain in local reactions, got %+v", eyesRem.Reactions)
+	}
+	if hasMMReaction(ctxFocal.Id, mm.meUser.Id, "eyes") {
+		t.Fatalf("TC-19.3: real Mattermost GetReactions(%s) still contains removed 'eyes'", ctxFocal.Id)
+	}
+	if !hasMMReaction(ctxFocal.Id, mm.meUser.Id, "pushpin") {
+		t.Fatalf("TC-19.3: real Mattermost GetReactions(%s) lost 'pushpin'", ctxFocal.Id)
+	}
+
+	// Allow WS reaction echoes to settle and verify persisted message reactions stay clean (no double-count).
+	time.Sleep(300 * time.Millisecond)
+	_, rxDetail := getItemDetail(t, stack2.server.URL, ctxKey)
+	if rxDetail == nil || rxDetail.Item.State != "task" || len(rxDetail.Messages) != 1 {
+		t.Fatalf("TC-19: unexpected persisted item detail after reaction echoes: %+v", rxDetail)
+	}
+	if _, ok := findLocalReaction(rxDetail.Messages[0].Reactions, "eyes"); ok {
+		t.Fatalf("TC-19: 'eyes' reappeared in persisted reactions: %+v", rxDetail.Messages[0].Reactions)
+	}
+	if rx, ok := findLocalReaction(rxDetail.Messages[0].Reactions, "pushpin"); !ok || rx.Count != 1 || !rx.Me {
+		t.Fatalf("TC-19: expected persisted pushpin (count=1, me=true), got %+v", rxDetail.Messages[0].Reactions)
+	}
+	t.Logf("PASS TC-19: Inline emoji reactions verified (add eyes, add pushpin -> matched_action=task & state=task, remove eyes; real Mattermost + local SQLite synced)")
+
+	// =========================================================================
+	// TC-20 — Real File & Image Proxy + Security Headers
+	// =========================================================================
+	pngBytes := buildTestPNG(t)
+	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
+
+	pngUpload, _, err := mm.aliceClient.UploadFile(ctx, pngBytes, mm.chInfra.Id, "canary-chart.png")
+	if err != nil || pngUpload == nil || len(pngUpload.FileInfos) != 1 {
+		t.Fatalf("TC-20: UploadFile(PNG): err=%v resp=%+v", err, pngUpload)
+	}
+	pngFileID := pngUpload.FileInfos[0].Id
+
+	svgUpload, _, err := mm.aliceClient.UploadFile(ctx, svgBytes, mm.chInfra.Id, "xss-probe.svg")
+	if err != nil || svgUpload == nil || len(svgUpload.FileInfos) != 1 {
+		t.Fatalf("TC-20: UploadFile(SVG): err=%v resp=%+v", err, svgUpload)
+	}
+	svgFileID := svgUpload.FileInfos[0].Id
+
+	filePost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   fmt.Sprintf("@%s please review the attached PNG screenshot and SVG export", mm.meUser.Username),
+		FileIds:   []string{pngFileID, svgFileID},
+	})
+	fileKey := "thread:" + filePost.Id
+	fileDetail := waitForItem(t, stack2.server.URL, fileKey, "TC-20 mention with PNG + SVG attachments", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.TriggerKind == "mention" && it.LatestPostID == filePost.Id, "waiting for TC-20 attachment post"
+	})
+
+	var fileMsg *store.Message
+	for i := range fileDetail.Messages {
+		if fileDetail.Messages[i].PostID == filePost.Id {
+			fileMsg = &fileDetail.Messages[i]
+			break
+		}
+	}
+	if fileMsg == nil || len(fileMsg.Files) != 2 {
+		t.Fatalf("TC-20: expected message %s with 2 files in GET /api/items/%s, got %+v", filePost.Id, fileKey, fileDetail.Messages)
+	}
+	seenFiles := make(map[string]store.FileAttachment, len(fileMsg.Files))
+	for _, f := range fileMsg.Files {
+		seenFiles[f.ID] = f
+	}
+	if f, ok := seenFiles[pngFileID]; !ok || f.Name == "" || f.Size <= 0 {
+		t.Fatalf("TC-20: PNG attachment %s missing or incomplete in message files: %+v", pngFileID, fileMsg.Files)
+	}
+	if f, ok := seenFiles[svgFileID]; !ok || f.Name == "" || f.Size <= 0 {
+		t.Fatalf("TC-20: SVG attachment %s missing or incomplete in message files: %+v", svgFileID, fileMsg.Files)
+	}
+
+	// 1) GET /api/files/<png_id> -> inline image/png with security headers & PNG magic bytes, zero PAT leak.
+	pngCode, pngHdr, pngBody := doRawHTTPResp(t, http.MethodGet, stack2.server.URL+"/api/files/"+pngFileID, nil, nil)
+	if pngCode != http.StatusOK {
+		t.Fatalf("TC-20: GET /api/files/%s status=%d body=%q", pngFileID, pngCode, string(pngBody))
+	}
+	if !strings.HasPrefix(strings.ToLower(pngHdr.Get("Content-Type")), "image/png") {
+		t.Fatalf("TC-20: expected PNG Content-Type starting with image/png, got %q", pngHdr.Get("Content-Type"))
+	}
+	if !strings.HasPrefix(strings.ToLower(pngHdr.Get("Content-Disposition")), "inline") {
+		t.Fatalf("TC-20: expected PNG Content-Disposition starting with inline, got %q", pngHdr.Get("Content-Disposition"))
+	}
+	if pngHdr.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("TC-20: expected PNG X-Content-Type-Options=nosniff, got %q", pngHdr.Get("X-Content-Type-Options"))
+	}
+	if !strings.Contains(strings.ToLower(pngHdr.Get("Content-Security-Policy")), "sandbox") {
+		t.Fatalf("TC-20: expected PNG CSP containing sandbox, got %q", pngHdr.Get("Content-Security-Policy"))
+	}
+	if !bytes.HasPrefix(pngBody, []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("TC-20: expected PNG magic bytes \\x89PNG, got len=%d prefix=%x", len(pngBody), pngBody[:min(8, len(pngBody))])
+	}
+	assertNoAuthOrPATLeak(t, "TC-20 PNG", pngHdr, mm.pat)
+
+	// 2) GET /api/files/<png_id>/thumbnail -> 200 with PNG or JPEG bytes (thumbnail or graceful fallback).
+	thumbCode, thumbHdr, thumbBody := doRawHTTPResp(t, http.MethodGet, stack2.server.URL+"/api/files/"+pngFileID+"/thumbnail", nil, nil)
+	if thumbCode != http.StatusOK {
+		t.Fatalf("TC-20: GET /api/files/%s/thumbnail status=%d body=%q", pngFileID, thumbCode, string(thumbBody))
+	}
+	isThumbPNG := bytes.HasPrefix(thumbBody, []byte{0x89, 'P', 'N', 'G'})
+	isThumbJPEG := bytes.HasPrefix(thumbBody, []byte{0xff, 0xd8, 0xff})
+	if !isThumbPNG && !isThumbJPEG {
+		t.Fatalf("TC-20: expected thumbnail to be PNG or JPEG bytes, got len=%d ct=%q prefix=%x",
+			len(thumbBody), thumbHdr.Get("Content-Type"), thumbBody[:min(8, len(thumbBody))])
+	}
+	if thumbHdr.Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(strings.ToLower(thumbHdr.Get("Content-Security-Policy")), "sandbox") {
+		t.Fatalf("TC-20: thumbnail missing nosniff/sandbox headers: xcto=%q csp=%q",
+			thumbHdr.Get("X-Content-Type-Options"), thumbHdr.Get("Content-Security-Policy"))
+	}
+	assertNoAuthOrPATLeak(t, "TC-20 PNG thumbnail", thumbHdr, mm.pat)
+
+	// 3) GET /api/files/<png_id>?download=1 -> 200 with attachment Content-Disposition.
+	dlCode, dlHdr, dlBody := doRawHTTPResp(t, http.MethodGet, stack2.server.URL+"/api/files/"+pngFileID+"?download=1", nil, nil)
+	if dlCode != http.StatusOK {
+		t.Fatalf("TC-20: GET /api/files/%s?download=1 status=%d body=%q", pngFileID, dlCode, string(dlBody))
+	}
+	if !strings.HasPrefix(strings.ToLower(dlHdr.Get("Content-Disposition")), "attachment") {
+		t.Fatalf("TC-20: expected ?download=1 Content-Disposition starting with attachment, got %q", dlHdr.Get("Content-Disposition"))
+	}
+	if !bytes.HasPrefix(dlBody, []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("TC-20: expected ?download=1 body to start with PNG magic bytes, got len=%d", len(dlBody))
+	}
+	assertNoAuthOrPATLeak(t, "TC-20 PNG download", dlHdr, mm.pat)
+
+	// 4) GET /api/files/<svg_id> -> 200 with Content-Disposition ALWAYS attachment (NEVER inline!), nosniff, sandbox.
+	svgCode, svgHdr, svgBody := doRawHTTPResp(t, http.MethodGet, stack2.server.URL+"/api/files/"+svgFileID, nil, nil)
+	if svgCode != http.StatusOK {
+		t.Fatalf("TC-20: GET /api/files/%s status=%d body=%q", svgFileID, svgCode, string(svgBody))
+	}
+	if !strings.HasPrefix(strings.ToLower(svgHdr.Get("Content-Disposition")), "attachment") {
+		t.Fatalf("TC-20: SECURITY FAILURE: SVG Content-Disposition must start with attachment (NEVER inline), got %q",
+			svgHdr.Get("Content-Disposition"))
+	}
+	if svgHdr.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("TC-20: expected SVG X-Content-Type-Options=nosniff, got %q", svgHdr.Get("X-Content-Type-Options"))
+	}
+	if !strings.Contains(strings.ToLower(svgHdr.Get("Content-Security-Policy")), "sandbox") {
+		t.Fatalf("TC-20: expected SVG CSP containing sandbox, got %q", svgHdr.Get("Content-Security-Policy"))
+	}
+	if !bytes.Contains(svgBody, []byte("<svg")) {
+		t.Fatalf("TC-20: expected proxied SVG body to contain <svg, got len=%d", len(svgBody))
+	}
+	assertNoAuthOrPATLeak(t, "TC-20 SVG", svgHdr, mm.pat)
+	t.Logf("PASS TC-20: Real file proxy verified (2 attachments ingested; PNG inline/thumbnail/download=1 + SVG forced attachment + nosniff + sandbox + zero PAT leak)")
 
 	// =========================================================================
 	// Browser-Showcase Prep (live connected state saved to MM_E2E_KEEP_DATA_DIR)

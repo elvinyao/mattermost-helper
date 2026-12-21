@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -86,14 +87,34 @@ type Item struct {
 	UpdatedAt      int64  `json:"updated_at"`
 }
 
+type FileAttachment struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Extension  string `json:"extension,omitempty"`
+	MimeType   string `json:"mime_type,omitempty"`
+	Size       int64  `json:"size,omitempty"`
+	Width      int    `json:"width,omitempty"`
+	Height     int    `json:"height,omitempty"`
+	HasPreview bool   `json:"has_preview,omitempty"`
+}
+
+type MessageReaction struct {
+	EmojiName string `json:"emoji_name"`
+	Count     int    `json:"count"`
+	Me        bool   `json:"me"`
+}
+
 type Message struct {
-	PostID     string `json:"post_id"`
-	UnitKey    string `json:"unit_key"`
-	SenderID   string `json:"sender_id"`
-	SenderName string `json:"sender_name"`
-	Text       string `json:"text"`
-	CreateAt   int64  `json:"create_at"`
-	IsMe       bool   `json:"is_me"`
+	PostID     string            `json:"post_id"`
+	UnitKey    string            `json:"unit_key"`
+	SenderID   string            `json:"sender_id"`
+	SenderName string            `json:"sender_name"`
+	Text       string            `json:"text"`
+	CreateAt   int64             `json:"create_at"`
+	IsMe       bool              `json:"is_me"`
+	Files      []FileAttachment  `json:"files,omitempty"`
+	Reactions  []MessageReaction `json:"reactions,omitempty"`
+	IsContext  bool              `json:"is_context,omitempty"`
 }
 
 const schemaSQL = `
@@ -142,7 +163,9 @@ CREATE TABLE IF NOT EXISTS messages (
     sender_name TEXT DEFAULT '',
     text TEXT DEFAULT '',
     create_at INTEGER NOT NULL,
-    is_me INTEGER DEFAULT 0
+    is_me INTEGER DEFAULT 0,
+    files_json TEXT DEFAULT '',
+    reactions_json TEXT DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_unit_create
@@ -292,6 +315,47 @@ func migrateSchema(sqlDB *sql.DB) error {
 	}
 	if _, err := sqlDB.Exec("CREATE INDEX IF NOT EXISTS idx_items_due_at ON items(state, due_at)"); err != nil {
 		return err
+	}
+
+	msgRows, err := sqlDB.Query("PRAGMA table_info(messages)")
+	if err != nil {
+		return err
+	}
+	hasFilesJSON := false
+	hasReactionsJSON := false
+	for msgRows.Next() {
+		var (
+			cid     int
+			name    string
+			colType string
+			notNull int
+			dfltVal sql.NullString
+			pk      int
+		)
+		if scanErr := msgRows.Scan(&cid, &name, &colType, &notNull, &dfltVal, &pk); scanErr != nil {
+			_ = msgRows.Close()
+			return scanErr
+		}
+		if strings.EqualFold(name, "files_json") {
+			hasFilesJSON = true
+		} else if strings.EqualFold(name, "reactions_json") {
+			hasReactionsJSON = true
+		}
+	}
+	msgRowsErr := msgRows.Err()
+	_ = msgRows.Close()
+	if msgRowsErr != nil {
+		return msgRowsErr
+	}
+	if !hasFilesJSON {
+		if _, err := sqlDB.Exec("ALTER TABLE messages ADD COLUMN files_json TEXT DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	if !hasReactionsJSON {
+		if _, err := sqlDB.Exec("ALTER TABLE messages ADD COLUMN reactions_json TEXT DEFAULT ''"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1040,19 +1104,230 @@ func (db *DB) CountsByState() (map[string]int, error) {
 
 // --- messages ---
 
+const messageSelectCols = `post_id, unit_key, sender_id, sender_name, text, create_at, is_me, COALESCE(files_json, ''), COALESCE(reactions_json, '')`
+
+func marshalFilesJSON(files []FileAttachment) (string, error) {
+	if len(files) == 0 {
+		return "", nil
+	}
+	b, err := json.Marshal(files)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func unmarshalFilesJSON(raw string) []FileAttachment {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []FileAttachment
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func marshalReactionsJSON(reactions []MessageReaction) (string, error) {
+	if len(reactions) == 0 {
+		return "", nil
+	}
+	b, err := json.Marshal(reactions)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func unmarshalReactionsJSON(raw string) []MessageReaction {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []MessageReaction
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func scanMessage(s rowScanner) (Message, error) {
+	var (
+		m             Message
+		isMe          int
+		filesJSON     string
+		reactionsJSON string
+	)
+	if err := s.Scan(
+		&m.PostID,
+		&m.UnitKey,
+		&m.SenderID,
+		&m.SenderName,
+		&m.Text,
+		&m.CreateAt,
+		&isMe,
+		&filesJSON,
+		&reactionsJSON,
+	); err != nil {
+		return Message{}, err
+	}
+	m.IsMe = isMe != 0
+	m.Files = unmarshalFilesJSON(filesJSON)
+	m.Reactions = unmarshalReactionsJSON(reactionsJSON)
+	return m, nil
+}
+
 func (db *DB) AddMessage(msg Message) error {
+	filesJSON, err := marshalFilesJSON(msg.Files)
+	if err != nil {
+		return fmt.Errorf("marshal message files: %w", err)
+	}
+	reactionsJSON, err := marshalReactionsJSON(msg.Reactions)
+	if err != nil {
+		return fmt.Errorf("marshal message reactions: %w", err)
+	}
+
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	_, err := db.sql.Exec(
-		`INSERT INTO messages (post_id, unit_key, sender_id, sender_name, text, create_at, is_me)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
+	_, err = db.sql.Exec(
+		`INSERT INTO messages (post_id, unit_key, sender_id, sender_name, text, create_at, is_me, files_json, reactions_json)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(post_id) DO UPDATE SET
 		   text = excluded.text,
-		   sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END`,
-		msg.PostID, msg.UnitKey, msg.SenderID, msg.SenderName, msg.Text, msg.CreateAt, boolToInt(msg.IsMe),
+		   sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+		   files_json = CASE WHEN excluded.files_json != '' THEN excluded.files_json ELSE messages.files_json END,
+		   reactions_json = CASE WHEN excluded.reactions_json != '' THEN excluded.reactions_json ELSE messages.reactions_json END`,
+		msg.PostID, msg.UnitKey, msg.SenderID, msg.SenderName, msg.Text, msg.CreateAt, boolToInt(msg.IsMe), filesJSON, reactionsJSON,
 	)
 	return err
+}
+
+// GetMessage returns the stored message for postID, or (nil, nil) if absent.
+func (db *DB) GetMessage(postID string) (*Message, error) {
+	if postID == "" {
+		return nil, nil
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	row := db.sql.QueryRow("SELECT "+messageSelectCols+" FROM messages WHERE post_id = ?", postID)
+	m, err := scanMessage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// UpdateMessageFiles replaces the serialized file attachments for an existing message.
+func (db *DB) UpdateMessageFiles(postID string, files []FileAttachment) error {
+	if postID == "" {
+		return nil
+	}
+	filesJSON, err := marshalFilesJSON(files)
+	if err != nil {
+		return fmt.Errorf("marshal message files: %w", err)
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	_, err = db.sql.Exec("UPDATE messages SET files_json = ? WHERE post_id = ?", filesJSON, postID)
+	return err
+}
+
+// UpdateMessageReactions replaces the serialized reactions for an existing message.
+func (db *DB) UpdateMessageReactions(postID string, reactions []MessageReaction) error {
+	if postID == "" {
+		return nil
+	}
+	reactionsJSON, err := marshalReactionsJSON(reactions)
+	if err != nil {
+		return fmt.Errorf("marshal message reactions: %w", err)
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	_, err = db.sql.Exec("UPDATE messages SET reactions_json = ? WHERE post_id = ?", reactionsJSON, postID)
+	return err
+}
+
+// ApplyMessageReactionDelta atomically applies an add/remove reaction delta to a stored message.
+// Returns (nil, false, nil) if postID is not in messages, and guards against duplicate self-adds/removes.
+func (db *DB) ApplyMessageReactionDelta(postID, emojiName string, isMe, added bool) ([]MessageReaction, bool, error) {
+	emoji := strings.ToLower(strings.Trim(strings.TrimSpace(emojiName), ":"))
+	if postID == "" || emoji == "" {
+		return nil, false, nil
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	var raw string
+	err := db.sql.QueryRow("SELECT COALESCE(reactions_json, '') FROM messages WHERE post_id = ?", postID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	reactions := unmarshalReactionsJSON(raw)
+	if reactions == nil {
+		reactions = []MessageReaction{}
+	}
+
+	idx := -1
+	for i := range reactions {
+		if strings.ToLower(strings.Trim(strings.TrimSpace(reactions[i].EmojiName), ":")) == emoji {
+			idx = i
+			break
+		}
+	}
+
+	// Idempotency guard for local toggle + WS self-echo.
+	if isMe && added && idx >= 0 && reactions[idx].Me {
+		return reactions, true, nil
+	}
+	if isMe && !added && (idx < 0 || !reactions[idx].Me) {
+		return reactions, true, nil
+	}
+	if !isMe && !added && idx < 0 {
+		return reactions, true, nil
+	}
+
+	if added {
+		if idx >= 0 {
+			reactions[idx].Count++
+			if isMe {
+				reactions[idx].Me = true
+			}
+		} else {
+			reactions = append(reactions, MessageReaction{
+				EmojiName: emoji,
+				Count:     1,
+				Me:        isMe,
+			})
+		}
+	} else if idx >= 0 {
+		reactions[idx].Count--
+		if isMe {
+			reactions[idx].Me = false
+		}
+		if reactions[idx].Count <= 0 {
+			reactions = append(reactions[:idx], reactions[idx+1:]...)
+		}
+	}
+
+	encoded, err := marshalReactionsJSON(reactions)
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal message reactions: %w", err)
+	}
+	if _, err := db.sql.Exec("UPDATE messages SET reactions_json = ? WHERE post_id = ?", encoded, postID); err != nil {
+		return nil, false, err
+	}
+	return reactions, true, nil
 }
 
 // HasMessage reports whether a message with the given Mattermost post_id is already stored.
@@ -1083,8 +1358,8 @@ func (db *DB) ListMessages(unitKey string, limit int) ([]Message, error) {
 	defer db.mu.RUnlock()
 
 	rows, err := db.sql.Query(
-		`SELECT post_id, unit_key, sender_id, sender_name, text, create_at, is_me FROM (
-		   SELECT post_id, unit_key, sender_id, sender_name, text, create_at, is_me
+		`SELECT `+messageSelectCols+` FROM (
+		   SELECT post_id, unit_key, sender_id, sender_name, text, create_at, is_me, files_json, reactions_json
 		   FROM messages WHERE unit_key = ?
 		   ORDER BY create_at DESC, post_id DESC LIMIT ?
 		 ) ORDER BY create_at ASC, post_id ASC`,
@@ -1097,12 +1372,10 @@ func (db *DB) ListMessages(unitKey string, limit int) ([]Message, error) {
 
 	msgs := make([]Message, 0)
 	for rows.Next() {
-		var m Message
-		var isMe int
-		if err := rows.Scan(&m.PostID, &m.UnitKey, &m.SenderID, &m.SenderName, &m.Text, &m.CreateAt, &isMe); err != nil {
+		m, err := scanMessage(rows)
+		if err != nil {
 			return nil, err
 		}
-		m.IsMe = isMe != 0
 		msgs = append(msgs, m)
 	}
 	return msgs, rows.Err()
@@ -1325,8 +1598,53 @@ func (db *DB) SeedDemoData() error {
 				WebURL:         "https://demo.mattermost.local/acme/pl/demo-p-102",
 			},
 			msgs: []Message{
-				{PostID: "demo-p-101", SenderID: "u-elena", SenderName: "Elena Chen", Text: "Canary metrics look flat for the last 40 minutes.", CreateAt: now - 22*minute, IsMe: false},
-				{PostID: "demo-p-102", SenderID: "u-elena", SenderName: "Elena Chen", Text: "Production rollback window closes at 18:00 — can we sign off on v2.14.3?", CreateAt: now - 18*minute, IsMe: false},
+				{
+					PostID:     "demo-p-101",
+					SenderID:   "u-elena",
+					SenderName: "Elena Chen",
+					Text: "Canary metrics for **v2.14.3** look flat for the last 40 minutes:\n\n" +
+						"- p99 API latency: `42ms` (SLO `< 80ms`)\n" +
+						"- Error rate: `0.02%` across `edge-us-west`\n" +
+						"- Runbook: [Release Checklist](https://status.example.com/releases/v2-14-3)\n\n" +
+						"> Staging replay and smoke tests passed with zero regressions.\n\n" +
+						"```bash\nkubectl rollout status deploy/api-gateway -n prod\n```",
+					CreateAt: now - 22*minute,
+					IsMe:     false,
+					Files: []FileAttachment{
+						{
+							ID:         "demo-file-img-01",
+							Name:       "latency-spike.png",
+							Extension:  "png",
+							MimeType:   "image/png",
+							Size:       18420,
+							Width:      640,
+							Height:     360,
+							HasPreview: true,
+						},
+						{
+							ID:        "demo-file-doc-01",
+							Name:      "deploy-checklist.txt",
+							Extension: "txt",
+							MimeType:  "text/plain",
+							Size:      512,
+						},
+					},
+					Reactions: []MessageReaction{
+						{EmojiName: "eyes", Count: 2, Me: false},
+						{EmojiName: "+1", Count: 1, Me: true},
+					},
+				},
+				{
+					PostID:     "demo-p-102",
+					SenderID:   "u-elena",
+					SenderName: "Elena Chen",
+					Text:       "Production rollback window closes at **18:00** — can we sign off on `v2.14.3`?",
+					CreateAt:   now - 18*minute,
+					IsMe:       false,
+					Reactions: []MessageReaction{
+						{EmojiName: "eyes", Count: 1, Me: false},
+					},
+				},
 			},
 		},
 		{
@@ -1354,9 +1672,20 @@ func (db *DB) SeedDemoData() error {
 				WebURL:         "https://demo.mattermost.local/engineering/pl/demo-p-203",
 			},
 			msgs: []Message{
-				{PostID: "demo-p-201", SenderID: "u-lin", SenderName: "林致远", Text: "早高峰观测到 auth-service 连接数打满。", CreateAt: now - 8*hour, IsMe: false},
-				{PostID: "demo-p-202", SenderID: "u-me", SenderName: "Me", Text: "先临时调到 400，我看下 prepared statements 是否兼容。", CreateAt: now - 7*hour, IsMe: true},
-				{PostID: "demo-p-203", SenderID: "u-lin", SenderName: "林致远", Text: "@me PgBouncer 连接池上限调到 400 后，主库 CPU 还是偏高，要不要切 transaction pooling？", CreateAt: now - 6*hour, IsMe: false},
+				{PostID: "demo-p-201", SenderID: "u-lin", SenderName: "林致远", Text: "早高峰观测到 `auth-service` 连接数打满。", CreateAt: now - 8*hour, IsMe: false},
+				{PostID: "demo-p-202", SenderID: "u-me", SenderName: "Me", Text: "先临时调到 `400`，我看下 prepared statements 是否兼容。", CreateAt: now - 7*hour, IsMe: true},
+				{
+					PostID:     "demo-p-203",
+					SenderID:   "u-lin",
+					SenderName: "林致远",
+					Text:       "@me PgBouncer 连接池上限调到 `400` 后，主库 CPU 还是偏高，要不要切 **transaction pooling**？",
+					CreateAt:   now - 6*hour,
+					IsMe:       false,
+					Reactions: []MessageReaction{
+						{EmojiName: "eyes", Count: 1, Me: false},
+						{EmojiName: "+1", Count: 1, Me: true},
+					},
+				},
 			},
 		},
 		{
@@ -1557,7 +1886,7 @@ func (db *DB) SeedDemoData() error {
 				ChannelName:    "announcements",
 				ChannelType:    "O",
 				TeamName:       "engineering",
-				RootID:         "demo-p-801",
+				RootID:         "",
 				LatestPostID:   "demo-p-801",
 				SenderID:       "u-ops",
 				SenderName:     "Release Bot",
@@ -1612,7 +1941,7 @@ func (db *DB) SeedDemoData() error {
 				ChannelName:    "product-roadmap",
 				ChannelType:    "O",
 				TeamName:       "product",
-				RootID:         "demo-p-1001",
+				RootID:         "",
 				LatestPostID:   "demo-p-1001",
 				SenderID:       "u-claire",
 				SenderName:     "Claire Wu",

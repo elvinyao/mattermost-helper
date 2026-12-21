@@ -52,6 +52,62 @@
     memo: ["📝"],
     bell: ["🔔"],
   };
+  const EMOJI_GLYPH_MAP = {
+    "+1": "👍",
+    thumbsup: "👍",
+    "-1": "👎",
+    thumbsdown: "👎",
+    eyes: "👀",
+    white_check_mark: "✅",
+    heavy_check_mark: "✔️",
+    check: "✅",
+    pushpin: "📌",
+    hourglass_flowing_sand: "⏳",
+    hourglass: "⌛",
+    alarm_clock: "⏰",
+    pray: "🙏",
+    tada: "🎉",
+    rocket: "🚀",
+    fire: "🔥",
+    heart: "❤️",
+    "100": "💯",
+    sparkles: "✨",
+    thinking: "🤔",
+    bulb: "💡",
+    warning: "⚠️",
+    bookmark: "🔖",
+    memo: "📝",
+    bell: "🔔",
+    clap: "👏",
+    raised_hands: "🙌",
+    sob: "😭",
+    laughing: "😆",
+    smile: "😄",
+    grinning: "😀",
+    sweat_smile: "😅",
+    joy: "😂",
+    ok_hand: "👌",
+    muscle: "💪",
+    wave: "👋",
+    star: "⭐",
+    x: "❌",
+    question: "❓",
+    exclamation: "❗",
+    coffee: "☕",
+    wrench: "🔧",
+    bug: "🐛",
+    lock: "🔒",
+  };
+  const CORE_QUICK_EMOJIS = ["+1", "eyes", "white_check_mark", "pray", "tada"];
+  const SAFE_RASTER_IMAGE_MIMES = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/avif",
+  ]);
+  const VALID_EMOJI_NAME_RE = /^[a-z0-9_+-]{1,64}$/;
 
   const appState = {
     view: "reply",
@@ -67,12 +123,18 @@
     openKey: null,
     openItem: null,
     openMessages: [],
+    openContextMode: "",
+    openFocalPostId: "",
     noteExpanded: false,
     replySending: false,
     threadLoading: false,
+    threadLoadingMode: "",
     backfillRunning: false,
     clearDoneRunning: false,
     replyDrafts: new Map(),
+    pendingReactions: new Set(),
+    rxPopoverPostId: null,
+    rxPopoverAnchor: null,
     lastUndo: null,
     settings: null,
     directory: { users: [], channels: [] },
@@ -116,6 +178,7 @@
     dueDateInput: document.getElementById("due-date-input"),
     dueClearBtn: document.getElementById("due-clear-btn"),
     drawerLoadThread: document.getElementById("drawer-load-thread"),
+    drawerLoadAround: document.getElementById("drawer-load-around"),
     drawerMessages: document.getElementById("drawer-messages"),
     drawerTag: document.getElementById("drawer-tag"),
     drawerPriority: document.getElementById("drawer-priority"),
@@ -164,6 +227,16 @@
     shortcutsClose: document.getElementById("shortcuts-close"),
     guideEmojiList: document.getElementById("guide-emoji-list"),
     guideOpenSettings: document.getElementById("guide-open-settings"),
+    lightboxModal: document.getElementById("lightbox-modal"),
+    lightboxName: document.getElementById("lightbox-name"),
+    lightboxInfo: document.getElementById("lightbox-info"),
+    lightboxDownload: document.getElementById("lightbox-download"),
+    lightboxClose: document.getElementById("lightbox-close"),
+    lightboxStage: document.getElementById("lightbox-stage"),
+    lightboxImg: document.getElementById("lightbox-img"),
+    rxPopover: document.getElementById("rx-popover"),
+    rxQuickRow: document.getElementById("rx-quick-row"),
+    rxCustomInput: document.getElementById("rx-custom-input"),
     toast: document.getElementById("toast"),
     tooltip: document.getElementById("tooltip"),
   };
@@ -369,6 +442,7 @@
     snooze: ["M12.8 9.8A5.3 5.3 0 0 1 6.2 3.2a5.5 5.5 0 1 0 6.6 6.6Z"],
     done: ["M3.2 8.3 6.5 11.5 12.8 4.8"],
     delete: ["m4.5 4.5 7 7m0-7-7 7"],
+    download: ["M8 2.5v8m0 0-3-3m3 3 3-3", "M3 12.5h10"],
   };
 
   function makeSvg(name) {
@@ -1235,6 +1309,480 @@
   }
 
   /* Detail Drawer */
+  function normalizeEmojiShortcode(raw) {
+    return String(raw || "")
+      .trim()
+      .replace(/^:+|:+$/g, "")
+      .toLowerCase();
+  }
+
+  function emojiDisplay(name) {
+    const norm = normalizeEmojiShortcode(name);
+    const glyph = EMOJI_GLYPH_MAP[norm] || "";
+    return {
+      norm,
+      glyph,
+      text: glyph || `:${norm}:`,
+      isShortcode: !glyph,
+    };
+  }
+
+  function isSafeRasterImage(file) {
+    if (!file || !file.id) return false;
+    const mime = String(file.mime_type || "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    return SAFE_RASTER_IMAGE_MIMES.has(mime);
+  }
+
+  function formatFileSize(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n < 1024) return `${Math.round(n)} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function fileExtBadgeText(file) {
+    let ext = String((file && file.extension) || "").trim().replace(/^\.+/, "");
+    if (!ext && file && file.name) {
+      const idx = file.name.lastIndexOf(".");
+      if (idx > 0 && idx < file.name.length - 1) {
+        ext = file.name.slice(idx + 1).trim();
+      }
+    }
+    ext = ext.replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (!ext) return "FILE";
+    return ext.slice(0, 4);
+  }
+
+  function mergeContextMessages(existing, fresh) {
+    const contextMsgs = existing.filter((m) => Boolean(m && m.is_context));
+    if (contextMsgs.length === 0) return fresh;
+    const freshById = new Map();
+    for (const m of fresh) {
+      if (m && m.post_id) freshById.set(m.post_id, m);
+    }
+    const merged = [];
+    const seen = new Set();
+    for (const m of contextMsgs) {
+      if (m.post_id && freshById.has(m.post_id)) continue;
+      if (m.post_id) seen.add(m.post_id);
+      merged.push(m);
+    }
+    for (const m of fresh) {
+      if (m.post_id && seen.has(m.post_id)) continue;
+      if (m.post_id) seen.add(m.post_id);
+      merged.push(m);
+    }
+    merged.sort((a, b) => {
+      const ta = Number(a.create_at || 0);
+      const tb = Number(b.create_at || 0);
+      if (ta !== tb) return ta - tb;
+      return String(a.post_id || "").localeCompare(String(b.post_id || ""));
+    });
+    return merged;
+  }
+
+  function openLightbox(file) {
+    if (!file || !file.id) return;
+    closeReactionPopover();
+    tooltipCtrl.hide(true);
+    const idEnc = encodeURIComponent(file.id);
+    const name = file.name || file.id;
+    els.lightboxName.textContent = name;
+    const infoParts = [];
+    if (Number(file.width) > 0 && Number(file.height) > 0) {
+      infoParts.push(`${file.width}×${file.height}`);
+    }
+    const sz = formatFileSize(file.size);
+    if (sz) infoParts.push(sz);
+    els.lightboxInfo.textContent = infoParts.join(" · ");
+    els.lightboxDownload.href = `/api/files/${idEnc}?download=1`;
+    els.lightboxDownload.setAttribute("download", name);
+    els.lightboxImg.alt = name;
+    els.lightboxImg.src = `/api/files/${idEnc}`;
+    els.lightboxModal.classList.remove("hidden");
+    els.lightboxClose.focus();
+  }
+
+  function closeLightbox() {
+    if (els.lightboxModal.classList.contains("hidden")) return;
+    els.lightboxModal.classList.add("hidden");
+    els.lightboxImg.removeAttribute("src");
+    tooltipCtrl.hide(true);
+  }
+
+  function closeReactionPopover() {
+    if (appState.rxPopoverAnchor) {
+      appState.rxPopoverAnchor.classList.remove("active");
+      appState.rxPopoverAnchor.setAttribute("aria-expanded", "false");
+    }
+    appState.rxPopoverPostId = null;
+    appState.rxPopoverAnchor = null;
+    els.rxPopover.classList.add("hidden");
+    els.rxCustomInput.value = "";
+  }
+
+  function positionReactionPopover(anchor) {
+    if (!anchor || !anchor.isConnected) {
+      closeReactionPopover();
+      return;
+    }
+    const rect = anchor.getBoundingClientRect();
+    els.rxPopover.style.left = "0px";
+    els.rxPopover.style.top = "0px";
+    els.rxPopover.classList.remove("hidden");
+
+    const popRect = els.rxPopover.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pad = 10;
+    const gap = 6;
+
+    let x = rect.left;
+    if (x + popRect.width + pad > vw) {
+      x = rect.right - popRect.width;
+    }
+    x = Math.max(pad, Math.min(x, vw - popRect.width - pad));
+
+    let y = rect.bottom + gap;
+    if (y + popRect.height + pad > vh) {
+      y = rect.top - popRect.height - gap;
+    }
+    y = Math.max(pad, Math.min(y, vh - popRect.height - pad));
+
+    els.rxPopover.style.left = `${Math.round(x)}px`;
+    els.rxPopover.style.top = `${Math.round(y)}px`;
+  }
+
+  function getMessageReactionsByPostId(postId) {
+    const found = appState.openMessages.find((m) => m && m.post_id === postId);
+    return Array.isArray(found && found.reactions) ? found.reactions : [];
+  }
+
+  function openReactionPopover(postId, anchor) {
+    if (!postId || !anchor) return;
+    if (appState.rxPopoverPostId === postId && !els.rxPopover.classList.contains("hidden")) {
+      closeReactionPopover();
+      return;
+    }
+    closeReactionPopover();
+    tooltipCtrl.hide(true);
+    appState.rxPopoverPostId = postId;
+    appState.rxPopoverAnchor = anchor;
+    anchor.classList.add("active");
+    anchor.setAttribute("aria-expanded", "true");
+
+    const existing = getMessageReactionsByPostId(postId);
+    const mineSet = new Set(
+      existing.filter((r) => Boolean(r && r.me)).map((r) => normalizeEmojiShortcode(r.emoji_name))
+    );
+
+    const candidates = [];
+    const seen = new Set();
+    const rules = (appState.settings && appState.settings.emoji_rules) || [];
+    for (const rule of rules) {
+      const norm = normalizeEmojiShortcode(rule && rule.emoji);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      candidates.push({ emoji: norm, rule });
+    }
+    for (const core of CORE_QUICK_EMOJIS) {
+      const norm = normalizeEmojiShortcode(core);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      candidates.push({ emoji: norm, rule: null });
+    }
+
+    els.rxQuickRow.textContent = "";
+    const frag = document.createDocumentFragment();
+    for (const cand of candidates) {
+      const disp = emojiDisplay(cand.emoji);
+      const isMine = mineSet.has(cand.emoji);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className =
+        "rx-quick-btn" + (isMine ? " mine" : "") + (disp.isShortcode ? " is-shortcode" : "");
+      btn.textContent = disp.text;
+      if (cand.rule) {
+        const bolt = document.createElement("span");
+        bolt.className = "rx-rule-bolt";
+        bolt.setAttribute("aria-hidden", "true");
+        bolt.textContent = "⚡";
+        btn.appendChild(bolt);
+        btn.setAttribute("data-tip", `:${cand.emoji}: · ⚡ ${formatRuleActionLabel(cand.rule)}`);
+      } else {
+        btn.setAttribute(
+          "data-tip",
+          `:${cand.emoji}: · ${isMine ? t("reaction.removeTip") : t("reaction.addTip")}`
+        );
+      }
+      btn.setAttribute("aria-label", `:${cand.emoji}:`);
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        closeReactionPopover();
+        toggleMessageReaction(postId, cand.emoji, !isMine);
+      });
+      frag.appendChild(btn);
+    }
+    els.rxQuickRow.appendChild(frag);
+    els.rxCustomInput.value = "";
+    positionReactionPopover(anchor);
+    els.rxCustomInput.focus({ preventScroll: true });
+  }
+
+  function applyLocalReactionDelta(reactions, emoji, add) {
+    const list = Array.isArray(reactions) ? reactions.map((r) => ({ ...r })) : [];
+    const idx = list.findIndex((r) => normalizeEmojiShortcode(r.emoji_name) === emoji);
+    if (add) {
+      if (idx >= 0) {
+        if (!list[idx].me) {
+          list[idx].count = Number(list[idx].count || 0) + 1;
+          list[idx].me = true;
+        }
+      } else {
+        list.push({ emoji_name: emoji, count: 1, me: true });
+      }
+    } else if (idx >= 0 && list[idx].me) {
+      const nextCount = Number(list[idx].count || 1) - 1;
+      if (nextCount <= 0) {
+        list.splice(idx, 1);
+      } else {
+        list[idx].count = nextCount;
+        list[idx].me = false;
+      }
+    }
+    return list;
+  }
+
+  async function toggleMessageReaction(postId, rawEmoji, add) {
+    const unitKey = appState.openKey;
+    if (!unitKey || !postId) return;
+    const emoji = normalizeEmojiShortcode(rawEmoji);
+    if (!VALID_EMOJI_NAME_RE.test(emoji)) {
+      showToast(t("reaction.invalidEmoji"));
+      return;
+    }
+    const lockKey = `${postId}:${emoji}`;
+    if (appState.pendingReactions.has(lockKey)) return;
+    appState.pendingReactions.add(lockKey);
+
+    try {
+      const res = await api(`/api/items/${encodeURIComponent(unitKey)}/reactions`, {
+        method: "POST",
+        body: JSON.stringify({
+          post_id: postId,
+          emoji,
+          action: add ? "add" : "remove",
+        }),
+      });
+      if (appState.openKey !== unitKey) return;
+
+      const updatedPostId = (res && res.post_id) || postId;
+      const resEmoji = normalizeEmojiShortcode((res && res.emoji_name) || emoji);
+      const serverReactions = Array.isArray(res && res.reactions) ? res.reactions : null;
+      appState.openMessages = appState.openMessages.map((m) => {
+        if (!m || m.post_id !== updatedPostId) return m;
+        if (m.is_context) {
+          return { ...m, reactions: applyLocalReactionDelta(m.reactions, resEmoji, add) };
+        }
+        return serverReactions ? { ...m, reactions: serverReactions } : m;
+      });
+      if (res && res.counts) renderCounts(res.counts);
+      if (res && res.item) {
+        appState.openItem = res.item;
+        if (res.item.state !== appState.view) {
+          appState.items = appState.items.filter((it) => it.unit_key !== unitKey);
+          if (appState.selectedKey === unitKey) appState.selectedKey = null;
+        } else {
+          appState.items = appState.items.map((it) => (it.unit_key === unitKey ? res.item : it));
+        }
+        renderList();
+        renderDrawer(false);
+      } else {
+        renderDrawerMessages();
+      }
+
+      if (res && res.matched_action && EMOJI_ACTIONS.includes(res.matched_action)) {
+        const disp = emojiDisplay(res.emoji_name || emoji);
+        const stateToastKey = STATE_TOAST_KEYS[res.matched_action];
+        const actionText = stateToastKey
+          ? t(stateToastKey)
+          : t(`emojiAction.${res.matched_action}`);
+        showToast(t("toast.reactionRule", { emoji: disp.text, action: actionText }));
+      }
+    } catch (err) {
+      if (err && (err.code === "outcome_unknown" || err.status === 504)) {
+        showToast(t("toast.reactionOutcomeUnknown"), { tone: "warning", duration: 6000 });
+      } else if (err && (err.code === "permission_denied" || err.status === 403)) {
+        showToast(t("toast.reactionPermissionDenied"), { duration: 4000 });
+      } else if (err && (err.code === "rate_limited" || err.status === 429)) {
+        showToast(formatRateLimitToast(err), { duration: 4000 });
+      } else {
+        showToast(err.message);
+      }
+    } finally {
+      appState.pendingReactions.delete(lockKey);
+    }
+  }
+
+  function buildFileCard(file) {
+    const idEnc = encodeURIComponent(file.id);
+    const name = file.name || file.id;
+    const card = document.createElement("div");
+    card.className = "att-file-card";
+
+    const badge = document.createElement("span");
+    badge.className = "att-ext-badge";
+    badge.textContent = fileExtBadgeText(file);
+
+    const info = document.createElement("div");
+    info.className = "att-file-info";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "att-file-name";
+    nameEl.textContent = name;
+    nameEl.setAttribute("data-tip", name);
+    info.appendChild(nameEl);
+
+    const metaParts = [];
+    const sz = formatFileSize(file.size);
+    if (sz) metaParts.push(sz);
+    if (Number(file.width) > 0 && Number(file.height) > 0) {
+      metaParts.push(`${file.width}×${file.height}`);
+    }
+    if (metaParts.length > 0) {
+      const metaEl = document.createElement("span");
+      metaEl.className = "att-file-meta";
+      metaEl.textContent = metaParts.join(" · ");
+      info.appendChild(metaEl);
+    }
+
+    const dl = document.createElement("a");
+    dl.className = "att-download-btn";
+    dl.href = `/api/files/${idEnc}?download=1`;
+    dl.setAttribute("download", name);
+    dl.setAttribute("data-tip", t("attachment.downloadTip"));
+    dl.setAttribute("aria-label", t("attachment.downloadTip"));
+    dl.appendChild(makeSvg("download"));
+
+    card.appendChild(badge);
+    card.appendChild(info);
+    card.appendChild(dl);
+    return card;
+  }
+
+  function buildMessageAttachments(files) {
+    const wrap = document.createElement("div");
+    wrap.className = "msg-attachments";
+
+    for (const file of files) {
+      if (!file || !file.id) continue;
+      if (isSafeRasterImage(file)) {
+        const idEnc = encodeURIComponent(file.id);
+        const name = file.name || file.id;
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "att-image-card";
+        card.setAttribute("data-tip", t("attachment.previewTip"));
+
+        const img = document.createElement("img");
+        img.className = "att-thumb";
+        img.loading = "lazy";
+        img.src = `/api/files/${idEnc}/thumbnail`;
+        img.alt = name;
+        img.addEventListener("error", () => {
+          if (card.isConnected) {
+            card.replaceWith(buildFileCard(file));
+          }
+        });
+
+        const caption = document.createElement("span");
+        caption.className = "att-image-caption";
+        const capName = document.createElement("span");
+        capName.className = "att-image-caption-name";
+        capName.textContent = name;
+        caption.appendChild(capName);
+        const sz = formatFileSize(file.size);
+        if (sz) {
+          const capSize = document.createElement("span");
+          capSize.className = "att-image-caption-size";
+          capSize.textContent = sz;
+          caption.appendChild(capSize);
+        }
+
+        card.appendChild(img);
+        card.appendChild(caption);
+        card.addEventListener("click", () => openLightbox(file));
+        wrap.appendChild(card);
+      } else {
+        wrap.appendChild(buildFileCard(file));
+      }
+    }
+    return wrap;
+  }
+
+  function buildMessageReactions(msg) {
+    const bar = document.createElement("div");
+    const reactions = Array.isArray(msg.reactions) ? msg.reactions : [];
+    bar.className = "msg-reactions" + (reactions.length === 0 ? " is-empty" : "");
+
+    for (const rx of reactions) {
+      if (!rx || !rx.emoji_name || Number(rx.count) <= 0) continue;
+      const disp = emojiDisplay(rx.emoji_name);
+      const isMine = Boolean(rx.me);
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "rx-pill" + (isMine ? " mine" : "");
+      pill.setAttribute("aria-pressed", String(isMine));
+      pill.setAttribute(
+        "data-tip",
+        `:${disp.norm}: · ${isMine ? t("reaction.removeTip") : t("reaction.addTip")}`
+      );
+
+      const emojiSpan = document.createElement("span");
+      emojiSpan.className = "rx-emoji" + (disp.isShortcode ? " is-shortcode" : "");
+      emojiSpan.textContent = disp.text;
+
+      const countSpan = document.createElement("span");
+      countSpan.className = "rx-count";
+      countSpan.textContent = String(rx.count);
+
+      pill.appendChild(emojiSpan);
+      pill.appendChild(countSpan);
+      pill.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        closeReactionPopover();
+        toggleMessageReaction(msg.post_id, disp.norm, !isMine);
+      });
+      bar.appendChild(pill);
+    }
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "rx-add-btn";
+    addBtn.textContent = "+";
+    addBtn.setAttribute("data-tip", t("reaction.addBtnTip"));
+    addBtn.setAttribute("aria-label", t("reaction.addBtnTip"));
+    addBtn.setAttribute("aria-expanded", "false");
+    addBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openReactionPopover(msg.post_id, addBtn);
+    });
+    bar.appendChild(addBtn);
+
+    return bar;
+  }
+
+  function makeContextDivider(label) {
+    const div = document.createElement("div");
+    div.className = "msg-context-divider";
+    div.textContent = label;
+    return div;
+  }
+
   async function openDetail(unitKey) {
     const switching = appState.openKey !== unitKey;
     if (switching && appState.openKey) {
@@ -1244,9 +1792,14 @@
     }
     appState.openKey = unitKey;
     if (switching) {
+      closeReactionPopover();
+      closeLightbox();
       appState.noteExpanded = false;
       appState.threadLoadSeq += 1;
       appState.threadLoading = false;
+      appState.threadLoadingMode = "";
+      appState.openContextMode = "";
+      appState.openFocalPostId = "";
       els.drawerReply.value = appState.replyDrafts.get(unitKey) || "";
       updateReplyComposerUI();
       updateLoadThreadUI();
@@ -1264,7 +1817,12 @@
       const data = await api(`/api/items/${encodeURIComponent(targetKey)}`);
       if (seq !== appState.detailSeq || appState.openKey !== targetKey) return;
       appState.openItem = data.item;
-      appState.openMessages = data.messages || [];
+      const freshMsgs = data.messages || [];
+      if (appState.openContextMode === "channel" && appState.openMessages.some((m) => m && m.is_context)) {
+        appState.openMessages = mergeContextMessages(appState.openMessages, freshMsgs);
+      } else {
+        appState.openMessages = freshMsgs;
+      }
       renderDrawer(forceFields);
     } catch {
       if (seq === appState.detailSeq && appState.openKey === targetKey) {
@@ -1274,6 +1832,8 @@
   }
 
   function closeDetail() {
+    closeReactionPopover();
+    closeLightbox();
     if (appState.openKey) {
       const draft = els.drawerReply.value;
       if (draft) appState.replyDrafts.set(appState.openKey, draft);
@@ -1282,9 +1842,12 @@
     appState.detailSeq += 1;
     appState.threadLoadSeq += 1;
     appState.threadLoading = false;
+    appState.threadLoadingMode = "";
     appState.openKey = null;
     appState.openItem = null;
     appState.openMessages = [];
+    appState.openContextMode = "";
+    appState.openFocalPostId = "";
     appState.noteExpanded = false;
     els.snoozeBar.classList.add("hidden");
     els.drawer.classList.add("hidden");
@@ -1294,30 +1857,99 @@
   }
 
   function updateLoadThreadUI() {
-    if (!els.drawerLoadThread) return;
-    els.drawerLoadThread.disabled = appState.threadLoading || !appState.openKey;
-    els.drawerLoadThread.classList.toggle("loading", appState.threadLoading);
-    const label = els.drawerLoadThread.querySelector("span");
-    if (label) {
-      label.textContent = appState.threadLoading ? t("drawer.loadingThread") : t("drawer.loadThread");
+    const item = appState.openItem;
+    const isStandalone = Boolean(item && !item.root_id);
+    const loadingAuto = appState.threadLoading && appState.threadLoadingMode !== "channel";
+    const loadingAround = appState.threadLoading && appState.threadLoadingMode === "channel";
+
+    if (els.drawerLoadThread) {
+      els.drawerLoadThread.disabled = appState.threadLoading || !appState.openKey;
+      els.drawerLoadThread.classList.toggle("loading", loadingAuto);
+      const label = els.drawerLoadThread.querySelector("span");
+      if (label) {
+        label.textContent = loadingAuto
+          ? t("drawer.loadingThread")
+          : isStandalone
+            ? t("drawer.loadContext")
+            : t("drawer.loadThread");
+      }
+      els.drawerLoadThread.setAttribute(
+        "data-tip",
+        isStandalone ? t("drawer.loadContextTip") : t("drawer.loadThreadTip")
+      );
+    }
+
+    if (els.drawerLoadAround) {
+      const showAround = Boolean(item && (item.channel_type === "O" || item.channel_type === "P"));
+      els.drawerLoadAround.classList.toggle("hidden", !showAround);
+      els.drawerLoadAround.disabled = appState.threadLoading || !appState.openKey;
+      els.drawerLoadAround.classList.toggle("loading", loadingAround);
+      els.drawerLoadAround.classList.toggle("active", appState.openContextMode === "channel");
+      const aroundLabel = els.drawerLoadAround.querySelector("span");
+      if (aroundLabel) {
+        aroundLabel.textContent = loadingAround ? t("drawer.loadingThread") : t("drawer.loadAround");
+      }
     }
   }
 
-  function renderDrawerMessages() {
+  function renderDrawerMessages(opts = {}) {
     const item = appState.openItem;
+    closeReactionPopover();
     els.drawerMessages.textContent = "";
     if (!item) return;
 
-    const msgs = appState.openMessages.length > 0
-      ? appState.openMessages
-      : item.preview
-        ? [{ sender_name: item.sender_name, text: item.preview, create_at: item.last_activity_at, is_me: false }]
-        : [];
+    const msgs =
+      appState.openMessages.length > 0
+        ? appState.openMessages
+        : item.preview
+          ? [
+              {
+                post_id: item.latest_post_id || item.root_id || "",
+                sender_name: item.sender_name,
+                text: item.preview,
+                create_at: item.last_activity_at,
+                is_me: false,
+              },
+            ]
+          : [];
+
+    const hasContext = msgs.some((m) => Boolean(m && m.is_context));
+    const focalId = appState.openFocalPostId || item.latest_post_id || item.root_id || "";
+    const mdOpts = {
+      onOpenLink: appState.desktop ? (href) => openUrl(href) : null,
+      copyLabel: t("markdown.copy"),
+      copiedLabel: t("markdown.copied"),
+      copyTip: t("markdown.copyTip"),
+      extImageTip: t("markdown.extImageTip"),
+      formatLookalikeTip: (host) => t("markdown.lookalikeTip", { host }),
+    };
 
     const frag = document.createDocumentFragment();
-    for (const msg of msgs) {
+    let prevIsContext = null;
+
+    for (let i = 0; i < msgs.length; i += 1) {
+      const msg = msgs[i];
+      const isCtx = Boolean(msg.is_context);
+
+      if (hasContext) {
+        if (i === 0 && isCtx) {
+          frag.appendChild(makeContextDivider(t("drawer.contextBeforeDivider")));
+        } else if (prevIsContext === true && !isCtx) {
+          frag.appendChild(makeContextDivider(t("drawer.contextFocalDivider")));
+        } else if (prevIsContext === false && isCtx) {
+          frag.appendChild(makeContextDivider(t("drawer.contextAfterDivider")));
+        }
+      }
+      prevIsContext = isCtx;
+
+      const isFocal = Boolean(hasContext && !isCtx && msg.post_id && focalId && msg.post_id === focalId);
       const wrap = document.createElement("div");
-      wrap.className = "msg-item" + (msg.is_me ? " mine" : "");
+      wrap.className =
+        "msg-item" +
+        (msg.is_me ? " mine" : "") +
+        (isCtx ? " is-context" : "") +
+        (isFocal ? " is-focal" : "");
+      if (msg.post_id) wrap.dataset.postId = msg.post_id;
 
       const head = document.createElement("div");
       head.className = "msg-head";
@@ -1335,32 +1967,69 @@
       }
 
       const body = document.createElement("div");
-      body.className = "msg-body";
-      body.textContent = msg.text || "";
+      const hasText = Boolean(msg.text && msg.text.trim());
+      const hasFiles = Array.isArray(msg.files) && msg.files.length > 0;
+      body.className = "msg-body" + (!hasText && hasFiles ? " attachments-only" : "");
+
+      if (hasText) {
+        if (window.MMMarkdown && typeof window.MMMarkdown.render === "function") {
+          const mdWrap = document.createElement("div");
+          mdWrap.className = "msg-md";
+          mdWrap.appendChild(window.MMMarkdown.render(msg.text, mdOpts));
+          body.appendChild(mdWrap);
+        } else {
+          body.textContent = msg.text;
+        }
+      }
+
+      if (hasFiles) {
+        body.appendChild(buildMessageAttachments(msg.files));
+      }
 
       wrap.appendChild(head);
       wrap.appendChild(body);
+      if (msg.post_id) {
+        wrap.appendChild(buildMessageReactions(msg));
+      }
       frag.appendChild(wrap);
     }
+
     els.drawerMessages.appendChild(frag);
+
+    if (opts && opts.scrollToFocal) {
+      const focalEl =
+        els.drawerMessages.querySelector(".msg-item.is-focal") ||
+        els.drawerMessages.querySelector(".msg-item:not(.is-context)");
+      if (focalEl && typeof focalEl.scrollIntoView === "function") {
+        focalEl.scrollIntoView({ block: "center", behavior: "smooth" });
+      }
+    }
   }
 
-  async function loadFullThread() {
+  async function loadFullThread(mode = "auto") {
     const targetKey = appState.openKey;
     if (!targetKey || appState.threadLoading) return;
     const seq = ++appState.threadLoadSeq;
     appState.threadLoading = true;
+    appState.threadLoadingMode = mode;
     updateLoadThreadUI();
     try {
       const res = await api(`/api/items/${encodeURIComponent(targetKey)}/load-thread`, {
         method: "POST",
+        body: JSON.stringify({ mode }),
       });
       if (seq !== appState.threadLoadSeq || appState.openKey !== targetKey) return;
       const msgs = Array.isArray(res && res.messages) ? res.messages : [];
       appState.openMessages = msgs;
-      renderDrawerMessages();
+      appState.openContextMode = (res && res.mode) || "";
+      appState.openFocalPostId = (res && res.focal_post_id) || "";
+      renderDrawerMessages({ scrollToFocal: appState.openContextMode === "channel" });
       const count = Number.isFinite(Number(res && res.count)) ? Number(res.count) : msgs.length;
-      showToast(t("toast.threadLoaded", { n: count }));
+      showToast(
+        t(appState.openContextMode === "channel" ? "toast.contextLoaded" : "toast.threadLoaded", {
+          n: count,
+        })
+      );
     } catch (err) {
       if (seq !== appState.threadLoadSeq || appState.openKey !== targetKey) return;
       if (err && (err.code === "permission_denied" || err.status === 403)) {
@@ -1373,6 +2042,7 @@
     } finally {
       if (seq === appState.threadLoadSeq) {
         appState.threadLoading = false;
+        appState.threadLoadingMode = "";
         updateLoadThreadUI();
       }
     }
@@ -2531,7 +3201,56 @@
 
   els.drawerClose.addEventListener("click", closeDetail);
   els.drawerLoadThread.addEventListener("click", () => {
-    loadFullThread();
+    loadFullThread("auto");
+  });
+  els.drawerLoadAround.addEventListener("click", () => {
+    loadFullThread("channel");
+  });
+
+  els.drawerMessages.addEventListener("scroll", () => {
+    if (!els.rxPopover.classList.contains("hidden")) closeReactionPopover();
+  });
+
+  document.addEventListener("pointerdown", (ev) => {
+    if (els.rxPopover.classList.contains("hidden")) return;
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (target && (els.rxPopover.contains(target) || target.closest(".rx-add-btn"))) return;
+    closeReactionPopover();
+  });
+
+  window.addEventListener("resize", () => {
+    if (!els.rxPopover.classList.contains("hidden")) closeReactionPopover();
+  });
+
+  els.rxCustomInput.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      const postId = appState.rxPopoverPostId;
+      const emoji = normalizeEmojiShortcode(els.rxCustomInput.value);
+      if (!emoji) return;
+      if (!VALID_EMOJI_NAME_RE.test(emoji)) {
+        showToast(t("reaction.invalidEmoji"));
+        return;
+      }
+      const existing = getMessageReactionsByPostId(postId);
+      const isMine = existing.some(
+        (r) => Boolean(r && r.me) && normalizeEmojiShortcode(r.emoji_name) === emoji
+      );
+      closeReactionPopover();
+      toggleMessageReaction(postId, emoji, !isMine);
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeReactionPopover();
+    }
+  });
+
+  els.lightboxClose.addEventListener("click", closeLightbox);
+  els.lightboxModal.addEventListener("click", (ev) => {
+    if (ev.target === els.lightboxModal || ev.target === els.lightboxStage) {
+      closeLightbox();
+    }
   });
 
   els.linkWeb.addEventListener("click", (ev) => {
@@ -2766,6 +3485,14 @@
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 
     if (ev.key === "Escape") {
+      if (!els.lightboxModal.classList.contains("hidden")) {
+        closeLightbox();
+        return;
+      }
+      if (!els.rxPopover.classList.contains("hidden")) {
+        closeReactionPopover();
+        return;
+      }
       if (!els.confirmModal.classList.contains("hidden")) {
         closeClearDoneConfirm();
         return;
@@ -2798,6 +3525,7 @@
     }
 
     if (isEditable(ev.target)) return;
+    if (!els.lightboxModal.classList.contains("hidden")) return;
     if (!els.confirmModal.classList.contains("hidden")) return;
     if (!els.settingsModal.classList.contains("hidden")) return;
 

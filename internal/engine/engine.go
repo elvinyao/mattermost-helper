@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"net/url"
 	"regexp"
 	"slices"
@@ -114,6 +115,121 @@ func isTruthy(val any) bool {
 	default:
 		return false
 	}
+}
+
+// FilesFromModel converts Mattermost FileInfo records into compact store.FileAttachment structs.
+func FilesFromModel(infos []*model.FileInfo) []store.FileAttachment {
+	if len(infos) == 0 {
+		return nil
+	}
+	out := make([]store.FileAttachment, 0, len(infos))
+	for _, f := range infos {
+		if f == nil || f.DeleteAt > 0 {
+			continue
+		}
+		id := strings.TrimSpace(f.Id)
+		if id == "" {
+			continue
+		}
+		name := strings.TrimSpace(f.Name)
+		if name == "" {
+			name = id
+		}
+		out = append(out, store.FileAttachment{
+			ID:         id,
+			Name:       name,
+			Extension:  strings.ToLower(strings.TrimPrefix(strings.TrimSpace(f.Extension), ".")),
+			MimeType:   strings.TrimSpace(f.MimeType),
+			Size:       f.Size,
+			Width:      f.Width,
+			Height:     f.Height,
+			HasPreview: f.HasPreviewImage,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ReactionsFromModel aggregates raw Mattermost Reaction rows per normalized emoji_name,
+// preserving deterministic first-seen order and marking Me when any reaction matches meUserID.
+func ReactionsFromModel(rx []*model.Reaction, meUserID string) []store.MessageReaction {
+	if len(rx) == 0 {
+		return nil
+	}
+	me := strings.TrimSpace(meUserID)
+	out := make([]store.MessageReaction, 0, len(rx))
+	idxByEmoji := make(map[string]int, len(rx))
+	type userEmojiKey struct {
+		emoji string
+		user  string
+	}
+	seen := make(map[userEmojiKey]struct{}, len(rx))
+	for _, r := range rx {
+		if r == nil || r.DeleteAt > 0 {
+			continue
+		}
+		emoji := strings.ToLower(strings.Trim(strings.TrimSpace(r.EmojiName), ":"))
+		if emoji == "" {
+			continue
+		}
+		uid := strings.TrimSpace(r.UserId)
+		if uid != "" {
+			k := userEmojiKey{emoji: emoji, user: uid}
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+		}
+		isMe := me != "" && uid == me
+		if idx, ok := idxByEmoji[emoji]; ok {
+			out[idx].Count++
+			if isMe {
+				out[idx].Me = true
+			}
+		} else {
+			idxByEmoji[emoji] = len(out)
+			out = append(out, store.MessageReaction{
+				EmojiName: emoji,
+				Count:     1,
+				Me:        isMe,
+			})
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func makePostPreview(text string, files []store.FileAttachment, fileIDs []string, limit int) string {
+	if strings.TrimSpace(text) != "" {
+		return makePreview(text, limit)
+	}
+	if len(files) == 1 {
+		if name := strings.TrimSpace(files[0].Name); name != "" {
+			return makePreview("[📎 "+name+"]", limit)
+		}
+		return "[📎 1 file]"
+	}
+	if len(files) > 1 {
+		return fmt.Sprintf("[📎 %d files]", len(files))
+	}
+	if len(fileIDs) == 1 {
+		return "[📎 1 file]"
+	}
+	if len(fileIDs) > 1 {
+		return fmt.Sprintf("[📎 %d files]", len(fileIDs))
+	}
+	return ""
+}
+
+func (e *ActionEngine) postFilesAndReactions(post *model.Post) ([]store.FileAttachment, []store.MessageReaction) {
+	if post == nil || post.Metadata == nil {
+		return nil, nil
+	}
+	return FilesFromModel(post.Metadata.Files), ReactionsFromModel(post.Metadata.Reactions, e.meUserID)
 }
 
 func makePreview(text string, limit int) string {
@@ -797,6 +913,7 @@ func (e *ActionEngine) processPost(
 		createAt = nowMs()
 	}
 	text := post.Message
+	postFiles, postReactions := e.postFilesAndReactions(post)
 
 	ch := store.Channel{}
 	if channel != nil {
@@ -867,6 +984,8 @@ func (e *ActionEngine) processPost(
 				Text:       text,
 				CreateAt:   createAt,
 				IsMe:       true,
+				Files:      postFiles,
+				Reactions:  postReactions,
 			}); err != nil {
 				return nil, err
 			}
@@ -899,7 +1018,7 @@ func (e *ActionEngine) processPost(
 					lastActivity = createAt
 				}
 				base.LatestPostID = postID
-				base.Preview = makePreview(text, defaultPreviewLimit)
+				base.Preview = makePostPreview(text, postFiles, post.FileIds, defaultPreviewLimit)
 				base.LastActivityAt = lastActivity
 				base.WebURL = webURL
 				base.DesktopURL = desktopURL
@@ -955,7 +1074,7 @@ func (e *ActionEngine) processPost(
 				LatestPostID:   postID,
 				SenderID:       userID,
 				SenderName:     meName,
-				Preview:        makePreview(text, defaultPreviewLimit),
+				Preview:        makePostPreview(text, postFiles, post.FileIds, defaultPreviewLimit),
 				UnreadCount:    0,
 				TriggerAt:      createAt,
 				LastActivityAt: createAt,
@@ -978,6 +1097,8 @@ func (e *ActionEngine) processPost(
 				Text:       text,
 				CreateAt:   createAt,
 				IsMe:       true,
+				Files:      postFiles,
+				Reactions:  postReactions,
 			}); err != nil {
 				return nil, err
 			}
@@ -1157,6 +1278,8 @@ func (e *ActionEngine) processPost(
 						Text:       text,
 						CreateAt:   createAt,
 						IsMe:       false,
+						Files:      postFiles,
+						Reactions:  postReactions,
 					}); err != nil {
 						return nil, err
 					}
@@ -1193,6 +1316,8 @@ func (e *ActionEngine) processPost(
 				Text:       text,
 				CreateAt:   createAt,
 				IsMe:       false,
+				Files:      postFiles,
+				Reactions:  postReactions,
 			}); err != nil {
 				return nil, err
 			}
@@ -1207,7 +1332,7 @@ func (e *ActionEngine) processPost(
 
 	webURL, desktopURL := BuildDeepLinks(e.mmURL, postID, channelType, teamName, e.DefaultTeam())
 	displayChannel := e.displayChannelName(&ch, &sender)
-	preview := makePreview(text, defaultPreviewLimit)
+	preview := makePostPreview(text, postFiles, post.FileIds, defaultPreviewLimit)
 
 	var (
 		newState         string
@@ -1346,6 +1471,8 @@ func (e *ActionEngine) processPost(
 		Text:       text,
 		CreateAt:   createAt,
 		IsMe:       false,
+		Files:      postFiles,
+		Reactions:  postReactions,
 	}); err != nil {
 		return nil, err
 	}
@@ -1438,6 +1565,8 @@ func (e *ActionEngine) ProcessReaction(
 		channelType = existing.ChannelType
 	}
 
+	postFiles, postReactions := e.postFilesAndReactions(post)
+
 	var base store.Item
 	if existing == nil {
 		createAt := post.CreateAt
@@ -1466,7 +1595,7 @@ func (e *ActionEngine) ProcessReaction(
 			LatestPostID:   postID,
 			SenderID:       postUserID,
 			SenderName:     senderDisplay,
-			Preview:        makePreview(text, defaultPreviewLimit),
+			Preview:        makePostPreview(text, postFiles, post.FileIds, defaultPreviewLimit),
 			UnreadCount:    1,
 			TriggerAt:      createAt,
 			LastActivityAt: createAt,
@@ -1570,6 +1699,8 @@ func (e *ActionEngine) ProcessReaction(
 			Text:       post.Message,
 			CreateAt:   createAt,
 			IsMe:       postUserID == e.meUserID,
+			Files:      postFiles,
+			Reactions:  postReactions,
 		}); err != nil {
 			return nil, err
 		}

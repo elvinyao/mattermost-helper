@@ -133,6 +133,57 @@ func (a syncAdapter) LoadFullThread(ctx context.Context, unitKey string) ([]stor
 	return a.m.LoadFullThread(ctx, unitKey)
 }
 
+func (a syncAdapter) LoadContext(ctx context.Context, unitKey, mode string) (*web.ContextResult, error) {
+	res, err := a.m.LoadContext(ctx, unitKey, mode)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &web.ContextResult{
+		Messages:    res.Messages,
+		Mode:        res.Mode,
+		FocalPostID: res.FocalPostID,
+		Count:       res.Count,
+	}, nil
+}
+
+func (a syncAdapter) ToggleReaction(ctx context.Context, unitKey, postID, emojiName string, add bool) (*web.ReactionResult, error) {
+	res, err := a.m.ToggleReaction(ctx, unitKey, postID, emojiName, add)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &web.ReactionResult{
+		Item:          res.Item,
+		PostID:        res.PostID,
+		EmojiName:     res.EmojiName,
+		Added:         res.Added,
+		Reactions:     res.Reactions,
+		MatchedAction: res.MatchedAction,
+		MatchedToken:  res.MatchedToken,
+	}, nil
+}
+
+func (a syncAdapter) ProxyFile(ctx context.Context, fileID string, thumbnail bool) (*web.FileStream, error) {
+	res, err := a.m.ProxyFile(ctx, fileID, thumbnail)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return &web.FileStream{
+		Body:        res.Body,
+		ContentType: res.ContentType,
+		Filename:    res.Filename,
+		Size:        res.Size,
+	}, nil
+}
+
 func main() {
 	demoFlag := flag.Bool("demo", false, "run with realistic sample data and zero Mattermost network calls")
 	hostFlag := flag.String("host", "", "bind host (overrides MM_HOST, default 127.0.0.1)")

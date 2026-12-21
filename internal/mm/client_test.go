@@ -171,11 +171,29 @@ func TestClient401Vs403AcrossAllEndpoints(t *testing.T) {
 		{"GetChannel", func() error { _, err := client.GetChannel(ctx, cid); return err }},
 		{"GetUser", func() error { _, err := client.GetUser(ctx, uid); return err }},
 		{"GetChannelPostsSince", func() error { _, err := client.GetChannelPostsSince(ctx, cid, 100); return err }},
+		{"GetPostsBefore", func() error { _, err := client.GetPostsBefore(ctx, cid, pid, 0, 5); return err }},
+		{"GetPostsAfter", func() error { _, err := client.GetPostsAfter(ctx, cid, pid, 0, 5); return err }},
 		{"GetPost", func() error { _, err := client.GetPost(ctx, pid); return err }},
 		{"GetPostThread", func() error { _, err := client.GetPostThread(ctx, pid); return err }},
 		{"GetUserThreads", func() error { _, err := client.GetUserThreads(ctx, tid, 0); return err }},
 		{"SearchPosts", func() error { _, err := client.SearchPosts(ctx, tid, "from:elvin"); return err }},
+		{"GetFileInfosForPost", func() error { _, err := client.GetFileInfosForPost(ctx, pid); return err }},
 		{"GetPostReactions", func() error { _, err := client.GetPostReactions(ctx, pid); return err }},
+		{"GetReactions", func() error { _, err := client.GetReactions(ctx, pid); return err }},
+		{"SaveReaction", func() error {
+			_, err := client.SaveReaction(ctx, &model.Reaction{UserId: uid, PostId: pid, EmojiName: "+1"})
+			return err
+		}},
+		{"DeleteReaction", func() error {
+			return client.DeleteReaction(ctx, &model.Reaction{UserId: uid, PostId: pid, EmojiName: "+1"})
+		}},
+		{"DownloadFile", func() error {
+			body, _, _, _, err := client.DownloadFile(ctx, mmID("file1"), false)
+			if body != nil {
+				_ = body.Close()
+			}
+			return err
+		}},
 		{"CreatePost", func() error {
 			_, err := client.CreatePost(ctx, &model.Post{ChannelId: cid, Message: "hi"})
 			return err
@@ -983,11 +1001,36 @@ func TestValidateIDAndRejectedBeforeNetworkCall(t *testing.T) {
 		{"GetChannel", func() error { _, err := client.GetChannel(ctx, "ch/1"); return err }},
 		{"GetUser", func() error { _, err := client.GetUser(ctx, "u1"); return err }},
 		{"GetChannelPostsSince", func() error { _, err := client.GetChannelPostsSince(ctx, "short", 0); return err }},
+		{"GetPostsBefore_bad_ch", func() error { _, err := client.GetPostsBefore(ctx, "../ch", mmID("p1"), 0, 5); return err }},
+		{"GetPostsBefore_bad_post", func() error { _, err := client.GetPostsBefore(ctx, validCh, "../p", 0, 5); return err }},
+		{"GetPostsAfter_bad_ch", func() error { _, err := client.GetPostsAfter(ctx, "bad", mmID("p1"), 0, 5); return err }},
+		{"GetPostsAfter_bad_post", func() error { _, err := client.GetPostsAfter(ctx, validCh, "bad/post", 0, 5); return err }},
 		{"GetPost", func() error { _, err := client.GetPost(ctx, "../p"); return err }},
 		{"GetPostThread", func() error { _, err := client.GetPostThread(ctx, "bad_id"); return err }},
 		{"GetUserThreads", func() error { _, err := client.GetUserThreads(ctx, "t1", 0); return err }},
 		{"SearchPosts", func() error { _, err := client.SearchPosts(ctx, "t/1", "hello"); return err }},
+		{"GetFileInfosForPost", func() error { _, err := client.GetFileInfosForPost(ctx, "bad/file"); return err }},
 		{"GetPostReactions", func() error { _, err := client.GetPostReactions(ctx, "p-1"); return err }},
+		{"GetReactions", func() error { _, err := client.GetReactions(ctx, "p-1"); return err }},
+		{"SaveReaction_bad_user", func() error {
+			_, err := client.SaveReaction(ctx, &model.Reaction{UserId: "bad", PostId: mmID("p1"), EmojiName: "+1"})
+			return err
+		}},
+		{"SaveReaction_bad_post", func() error {
+			_, err := client.SaveReaction(ctx, &model.Reaction{UserId: mmID("u1"), PostId: "../p", EmojiName: "+1"})
+			return err
+		}},
+		{"SaveReaction_bad_emoji", func() error {
+			_, err := client.SaveReaction(ctx, &model.Reaction{UserId: mmID("u1"), PostId: mmID("p1"), EmojiName: "../evil"})
+			return err
+		}},
+		{"DeleteReaction_bad_emoji", func() error {
+			return client.DeleteReaction(ctx, &model.Reaction{UserId: mmID("u1"), PostId: mmID("p1"), EmojiName: ":::"})
+		}},
+		{"DownloadFile_bad_id", func() error {
+			_, _, _, _, err := client.DownloadFile(ctx, "../etc/passwd", false)
+			return err
+		}},
 		{"CreatePost_bad_channel", func() error {
 			_, err := client.CreatePost(ctx, &model.Post{ChannelId: "../admin", Message: "hi"})
 			return err
@@ -1640,5 +1683,212 @@ func TestDialWebSocketForcesHTTP11ALPNOverHTTP2TLSServer(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for hello event on client2")
+	}
+}
+
+func TestClientDrawerEndpointsWriteSafetyAndDownloadFile(t *testing.T) {
+	chID := mmID("chctx")
+	postID := mmID("postctx")
+	beforeID := mmID("postbefore")
+	afterID := mmID("postafter")
+	userID := mmID("userctx")
+	fileID := mmID("filectx")
+	file429 := mmID("file429")
+	file403 := mmID("file403")
+	file401 := mmID("file401")
+
+	var (
+		saveHits   atomic.Int32
+		deleteHits atomic.Int32
+		lastSaved  model.Reaction
+		lastDelURL string
+		saveMode   atomic.Int32 // 0=ok, 1=429
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v4/channels/"+chID+"/posts":
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("before") == postID {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"order": []string{beforeID},
+					"posts": map[string]any{beforeID: map[string]any{"id": beforeID, "channel_id": chID, "message": "before msg", "create_at": 1000}},
+				})
+				return
+			}
+			if r.URL.Query().Get("after") == postID {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"order": []string{afterID},
+					"posts": map[string]any{afterID: map[string]any{"id": afterID, "channel_id": chID, "message": "after msg", "create_at": 3000}},
+				})
+				return
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v4/posts/"+postID+"/files/info":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": fileID, "name": "trace.png", "extension": "png", "mime_type": "image/png", "size": 1234, "width": 640, "height": 360, "has_preview_image": true},
+			})
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v4/posts/"+postID+"/reactions":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"user_id": userID, "post_id": postID, "emoji_name": "eyes"},
+			})
+			return
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v4/reactions":
+			saveHits.Add(1)
+			if saveMode.Load() == 1 {
+				w.Header().Set("Retry-After", "2")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "slow down", "status_code": 429})
+				return
+			}
+			_ = json.NewDecoder(r.Body).Decode(&lastSaved)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(lastSaved)
+			return
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v4/users/"+userID+"/posts/"+postID+"/reactions/"):
+			deleteHits.Add(1)
+			lastDelURL = r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"OK"}`))
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v4/files/"+fileID:
+			if r.Header.Get("Authorization") != "Bearer pat-drawer" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("Content-Disposition", `attachment; filename="latency.png"`)
+			_, _ = w.Write([]byte("PNGDATA123"))
+			return
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v4/files/"+fileID+"/thumbnail":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("Content-Disposition", `inline; filename="latency_thumb.jpg"`)
+			_, _ = w.Write([]byte("THUMBDATA"))
+			return
+		case r.URL.Path == "/api/v4/files/"+file401:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"expired Bearer secret-xyz"}`))
+			return
+		case r.URL.Path == "/api/v4/files/"+file403:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"channel forbidden"}`))
+			return
+		case r.URL.Path == "/api/v4/files/"+file429:
+			w.Header().Set("Retry-After", "3")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"message":"rate limit hit"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, "pat-drawer", true, WithHTTPClient(srv.Client()), WithJitterFunc(zeroJitter))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := context.Background()
+
+	// GetPostsBefore & GetPostsAfter.
+	beforePL, err := client.GetPostsBefore(ctx, chID, postID, 0, 5)
+	if err != nil || len(beforePL.Posts) != 1 || beforePL.Posts[beforeID].Message != "before msg" {
+		t.Fatalf("GetPostsBefore = (%+v, %v)", beforePL, err)
+	}
+	afterPL, err := client.GetPostsAfter(ctx, chID, postID, 0, 5)
+	if err != nil || len(afterPL.Posts) != 1 || afterPL.Posts[afterID].Message != "after msg" {
+		t.Fatalf("GetPostsAfter = (%+v, %v)", afterPL, err)
+	}
+
+	// GetFileInfosForPost & GetReactions.
+	infos, err := client.GetFileInfosForPost(ctx, postID)
+	if err != nil || len(infos) != 1 || infos[0].Id != fileID || infos[0].Name != "trace.png" {
+		t.Fatalf("GetFileInfosForPost = (%+v, %v)", infos, err)
+	}
+	rxs, err := client.GetReactions(ctx, postID)
+	if err != nil || len(rxs) != 1 || rxs[0].EmojiName != "eyes" {
+		t.Fatalf("GetReactions = (%+v, %v)", rxs, err)
+	}
+
+	// SaveReaction normalizes emoji name.
+	saved, err := client.SaveReaction(ctx, &model.Reaction{UserId: userID, PostId: postID, EmojiName: " :+1: "})
+	if err != nil || saved.EmojiName != "+1" || lastSaved.EmojiName != "+1" {
+		t.Fatalf("SaveReaction = (%+v, %v) lastSaved=%+v", saved, err, lastSaved)
+	}
+
+	// SaveReaction has ZERO automatic retries on 429!
+	saveMode.Store(1)
+	beforeSaveHits := saveHits.Load()
+	_, err = client.SaveReaction(ctx, &model.Reaction{UserId: userID, PostId: postID, EmojiName: "eyes"})
+	var rlErr *RateLimitError
+	if !errors.As(err, &rlErr) || saveHits.Load()-beforeSaveHits != 1 {
+		t.Fatalf("SaveReaction 429 must not retry: hits=%d err=%v", saveHits.Load()-beforeSaveHits, err)
+	}
+	saveMode.Store(0)
+
+	// DeleteReaction normalizes emoji and hits exact DELETE endpoint.
+	if err := client.DeleteReaction(ctx, &model.Reaction{UserId: userID, PostId: postID, EmojiName: ":EYES:"}); err != nil {
+		t.Fatalf("DeleteReaction: %v", err)
+	}
+	if deleteHits.Load() != 1 || !strings.HasSuffix(lastDelURL, "/reactions/eyes") {
+		t.Fatalf("unexpected DeleteReaction call: hits=%d path=%q", deleteHits.Load(), lastDelURL)
+	}
+
+	// SaveReaction post-write transport EOF -> *OutcomeUnknownError with ZERO retries!
+	var rtHits atomic.Int32
+	eofClient, err := NewClient("http://mm.local", "pat-eof", true, WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rtHits.Add(1)
+			return nil, io.ErrUnexpectedEOF
+		}),
+	}))
+	if err != nil {
+		t.Fatalf("NewClient eof: %v", err)
+	}
+	_, err = eofClient.SaveReaction(ctx, &model.Reaction{UserId: userID, PostId: postID, EmojiName: "pushpin"})
+	var unkErr *OutcomeUnknownError
+	if !errors.As(err, &unkErr) || rtHits.Load() != 1 {
+		t.Fatalf("SaveReaction post-write EOF expected *OutcomeUnknownError with 1 attempt, got hits=%d err=%T:%v", rtHits.Load(), err, err)
+	}
+
+	// DownloadFile streaming full & thumbnail.
+	body, ct, fn, sz, err := client.DownloadFile(ctx, fileID, false)
+	if err != nil {
+		t.Fatalf("DownloadFile full: %v", err)
+	}
+	rawBytes, _ := io.ReadAll(body)
+	_ = body.Close()
+	if string(rawBytes) != "PNGDATA123" || ct != "image/png" || fn != "latency.png" || sz != 10 {
+		t.Fatalf("unexpected full DownloadFile: data=%q ct=%q fn=%q sz=%d", string(rawBytes), ct, fn, sz)
+	}
+
+	tbody, tct, tfn, tsz, err := client.DownloadFile(ctx, fileID, true)
+	if err != nil {
+		t.Fatalf("DownloadFile thumb: %v", err)
+	}
+	thumbBytes, _ := io.ReadAll(tbody)
+	_ = tbody.Close()
+	if string(thumbBytes) != "THUMBDATA" || tct != "image/jpeg" || tfn != "latency_thumb.jpg" || tsz != 9 {
+		t.Fatalf("unexpected thumb DownloadFile: data=%q ct=%q fn=%q sz=%d", string(thumbBytes), tct, tfn, tsz)
+	}
+
+	// DownloadFile error mapping & secret redaction.
+	_, _, _, _, err = client.DownloadFile(ctx, file401, false)
+	var authErr *AuthError
+	if !errors.As(err, &authErr) || authErr.StatusCode != 401 || strings.Contains(err.Error(), "secret-xyz") {
+		t.Fatalf("DownloadFile 401 expected redacted *AuthError, got %T: %v", err, err)
+	}
+
+	_, _, _, _, err = client.DownloadFile(ctx, file403, false)
+	var permErr *PermissionError
+	if !errors.As(err, &permErr) || permErr.StatusCode != 403 {
+		t.Fatalf("DownloadFile 403 expected *PermissionError, got %T: %v", err, err)
+	}
+
+	_, _, _, _, err = client.DownloadFile(ctx, file429, false)
+	var mmErr *MattermostError
+	if !errors.As(err, &mmErr) || mmErr.StatusCode != 429 || !errors.As(err, &rlErr) {
+		t.Fatalf("DownloadFile 429 expected *MattermostError(429) & *RateLimitError, got %T: %v", err, err)
 	}
 }

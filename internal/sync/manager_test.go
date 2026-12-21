@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/png"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -118,24 +121,37 @@ type mockAPI struct {
 	getTeamChFn      func(context.Context, string) ([]*model.Channel, error)
 	getChannelFn     func(context.Context, string) (*model.Channel, error)
 	getUserFn        func(context.Context, string) (*model.User, error)
-	getPostsSinceFn  func(context.Context, string, int64) (*model.PostList, error)
-	getPostFn        func(context.Context, string) (*model.Post, error)
-	createPostFn     func(context.Context, *model.Post) (*model.Post, error)
-	getPostThreadFn  func(context.Context, string) (*model.PostList, error)
-	getUserThreadsFn func(context.Context, string, int64) ([]*model.ThreadResponse, error)
-	searchPostsFn    func(context.Context, string, string) (*model.PostList, error)
-	getReactionsFn   func(context.Context, string) ([]*model.Reaction, error)
-	dialWSFn         func(context.Context, string, int64) (mm.WSConn, error)
+	getPostsSinceFn     func(context.Context, string, int64) (*model.PostList, error)
+	getPostsBeforeFn    func(context.Context, string, string, int, int) (*model.PostList, error)
+	getPostsAfterFn     func(context.Context, string, string, int, int) (*model.PostList, error)
+	getPostFn           func(context.Context, string) (*model.Post, error)
+	createPostFn        func(context.Context, *model.Post) (*model.Post, error)
+	getPostThreadFn     func(context.Context, string) (*model.PostList, error)
+	getUserThreadsFn    func(context.Context, string, int64) ([]*model.ThreadResponse, error)
+	searchPostsFn       func(context.Context, string, string) (*model.PostList, error)
+	getFileInfosFn      func(context.Context, string) ([]*model.FileInfo, error)
+	getReactionsFn      func(context.Context, string) ([]*model.Reaction, error)
+	saveReactionFn      func(context.Context, *model.Reaction) (*model.Reaction, error)
+	deleteReactionFn    func(context.Context, *model.Reaction) error
+	downloadFileFn      func(context.Context, string, bool) (io.ReadCloser, string, string, int64, error)
+	dialWSFn            func(context.Context, string, int64) (mm.WSConn, error)
 
-	getMeCalls       atomic.Int32
-	getTeamsCalls    atomic.Int32
-	getChannelsCalls atomic.Int32
-	getPostsCalls    atomic.Int32
-	getPostCalls     atomic.Int32
-	createPostCalls  atomic.Int32
-	getUserCalls     atomic.Int32
-	searchCalls      atomic.Int32
-	dialCalls        []wsDialCall
+	getMeCalls          atomic.Int32
+	getTeamsCalls       atomic.Int32
+	getChannelsCalls    atomic.Int32
+	getPostsCalls       atomic.Int32
+	getPostsBeforeCalls atomic.Int32
+	getPostsAfterCalls  atomic.Int32
+	getPostCalls        atomic.Int32
+	createPostCalls     atomic.Int32
+	getUserCalls        atomic.Int32
+	searchCalls         atomic.Int32
+	getFileInfosCalls   atomic.Int32
+	getReactionsCalls   atomic.Int32
+	saveReactionCalls   atomic.Int32
+	deleteReactionCalls atomic.Int32
+	downloadFileCalls   atomic.Int32
+	dialCalls           []wsDialCall
 }
 
 func newDefaultMockAPI() *mockAPI {
@@ -217,7 +233,21 @@ func newDefaultMockAPI() *mockAPI {
 		}, nil
 	}
 	m.getPostThreadFn = func(context.Context, string) (*model.PostList, error) { return model.NewPostList(), nil }
+	m.getPostsBeforeFn = func(context.Context, string, string, int, int) (*model.PostList, error) { return model.NewPostList(), nil }
+	m.getPostsAfterFn = func(context.Context, string, string, int, int) (*model.PostList, error) { return model.NewPostList(), nil }
+	m.getFileInfosFn = func(context.Context, string) ([]*model.FileInfo, error) { return nil, nil }
 	m.getReactionsFn = func(context.Context, string) ([]*model.Reaction, error) { return nil, nil }
+	m.saveReactionFn = func(_ context.Context, rx *model.Reaction) (*model.Reaction, error) {
+		if rx == nil {
+			return nil, nil
+		}
+		cp := *rx
+		return &cp, nil
+	}
+	m.deleteReactionFn = func(context.Context, *model.Reaction) error { return nil }
+	m.downloadFileFn = func(context.Context, string, bool) (io.ReadCloser, string, string, int64, error) {
+		return nil, "", "", 0, &mm.MattermostError{StatusCode: http.StatusNotFound, Message: "not found"}
+	}
 	m.dialWSFn = func(ctx context.Context, _ string, _ int64) (mm.WSConn, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -251,6 +281,14 @@ func (m *mockAPI) GetChannelPostsSince(ctx context.Context, channelID string, si
 	m.getPostsCalls.Add(1)
 	return m.getPostsSinceFn(ctx, channelID, sinceMs)
 }
+func (m *mockAPI) GetPostsBefore(ctx context.Context, channelID, postID string, page, perPage int) (*model.PostList, error) {
+	m.getPostsBeforeCalls.Add(1)
+	return m.getPostsBeforeFn(ctx, channelID, postID, page, perPage)
+}
+func (m *mockAPI) GetPostsAfter(ctx context.Context, channelID, postID string, page, perPage int) (*model.PostList, error) {
+	m.getPostsAfterCalls.Add(1)
+	return m.getPostsAfterFn(ctx, channelID, postID, page, perPage)
+}
 func (m *mockAPI) GetPost(ctx context.Context, postID string) (*model.Post, error) {
 	m.getPostCalls.Add(1)
 	return m.getPostFn(ctx, postID)
@@ -269,8 +307,28 @@ func (m *mockAPI) SearchPosts(ctx context.Context, teamID, terms string) (*model
 	m.searchCalls.Add(1)
 	return m.searchPostsFn(ctx, teamID, terms)
 }
+func (m *mockAPI) GetFileInfosForPost(ctx context.Context, postID string) ([]*model.FileInfo, error) {
+	m.getFileInfosCalls.Add(1)
+	return m.getFileInfosFn(ctx, postID)
+}
 func (m *mockAPI) GetPostReactions(ctx context.Context, postID string) ([]*model.Reaction, error) {
+	return m.GetReactions(ctx, postID)
+}
+func (m *mockAPI) GetReactions(ctx context.Context, postID string) ([]*model.Reaction, error) {
+	m.getReactionsCalls.Add(1)
 	return m.getReactionsFn(ctx, postID)
+}
+func (m *mockAPI) SaveReaction(ctx context.Context, reaction *model.Reaction) (*model.Reaction, error) {
+	m.saveReactionCalls.Add(1)
+	return m.saveReactionFn(ctx, reaction)
+}
+func (m *mockAPI) DeleteReaction(ctx context.Context, reaction *model.Reaction) error {
+	m.deleteReactionCalls.Add(1)
+	return m.deleteReactionFn(ctx, reaction)
+}
+func (m *mockAPI) DownloadFile(ctx context.Context, fileID string, thumbnail bool) (io.ReadCloser, string, string, int64, error) {
+	m.downloadFileCalls.Add(1)
+	return m.downloadFileFn(ctx, fileID, thumbnail)
 }
 func (m *mockAPI) DialWebSocket(ctx context.Context, connID string, seq int64) (mm.WSConn, error) {
 	m.mu.Lock()
@@ -2676,5 +2734,430 @@ func TestLiveWSNotificationEventHook(t *testing.T) {
 	}
 	if notifs[3].UnitKey != "dm:ch-dm" || notifs[3].Body != "Any ETA on this task?" {
 		t.Fatalf("unexpected notif[3]: %+v", notifs[3])
+	}
+}
+
+func TestLoadContextThreadChannelAndDemo(t *testing.T) {
+	t.Run("live_standalone_auto_channel_context_without_db_pollution", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		chID := mmID("chctx")
+		focalID := mmID("pfocal")
+		beforeID := mmID("pbefore1")
+		afterID := mmID("pafter1")
+		sysID := mmID("psysctx")
+		delID := mmID("pdelctx")
+		fileID := mmID("ffile1")
+		aliceID := mmID("ualice")
+
+		unitKey := "thread:" + focalID
+		_, _ = db.UpsertItem(store.Item{
+			UnitKey:        unitKey,
+			State:          "reply",
+			TriggerKind:    "mention",
+			ChannelID:      chID,
+			RootID:         "",
+			LatestPostID:   focalID,
+			TriggerAt:      2000,
+			LastActivityAt: 2000,
+		})
+
+		api.getPostThreadFn = func(_ context.Context, postID string) (*model.PostList, error) {
+			pl := model.NewPostList()
+			pl.AddPost(&model.Post{
+				Id:        focalID,
+				UserId:    aliceID,
+				ChannelId: chID,
+				Message:   "@elvin check this screenshot",
+				CreateAt:  2000,
+				FileIds:   model.StringArray{fileID},
+				// Nil metadata -> triggers GetFileInfosForPost + GetReactions enrichment!
+			})
+			return pl, nil
+		}
+		api.getFileInfosFn = func(_ context.Context, postID string) ([]*model.FileInfo, error) {
+			if postID == focalID {
+				return []*model.FileInfo{{Id: fileID, Name: "snap.png", Extension: "png", MimeType: "image/png", Size: 2048, HasPreviewImage: true}}, nil
+			}
+			return nil, nil
+		}
+		api.getReactionsFn = func(_ context.Context, postID string) ([]*model.Reaction, error) {
+			if postID == focalID {
+				return []*model.Reaction{{UserId: "u-me", PostId: focalID, EmojiName: "eyes"}}, nil
+			}
+			return nil, nil
+		}
+		api.getPostsBeforeFn = func(_ context.Context, c, p string, page, perPage int) (*model.PostList, error) {
+			if c != chID || p != focalID || perPage != 5 {
+				t.Fatalf("unexpected GetPostsBefore args: ch=%s post=%s page=%d perPage=%d", c, p, page, perPage)
+			}
+			pl := model.NewPostList()
+			pl.AddPost(&model.Post{
+				Id: beforeID, UserId: aliceID, ChannelId: chID, Message: "preceding context", CreateAt: 1000,
+				Metadata: &model.PostMetadata{Reactions: []*model.Reaction{{UserId: aliceID, EmojiName: "+1"}}},
+			})
+			pl.AddPost(&model.Post{Id: sysID, UserId: aliceID, ChannelId: chID, Type: "system_join_channel", Message: "sys", CreateAt: 900})
+			return pl, nil
+		}
+		api.getPostsAfterFn = func(_ context.Context, c, p string, page, perPage int) (*model.PostList, error) {
+			pl := model.NewPostList()
+			pl.AddPost(&model.Post{Id: afterID, UserId: "u-me", ChannelId: chID, Message: "following context", CreateAt: 3000, Metadata: &model.PostMetadata{}})
+			pl.AddPost(&model.Post{Id: delID, UserId: aliceID, ChannelId: chID, DeleteAt: 3100, Message: "deleted", CreateAt: 3050})
+			return pl, nil
+		}
+
+		conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-live", VerifySSL: true, Source: "env"}
+		mgr := NewManager(false, conn, db, ss, nil, WithClient(api))
+		ctx := context.Background()
+		if res := mgr.SyncNow(ctx); !res.OK {
+			t.Fatalf("SyncNow failed: %+v", res)
+		}
+
+		// Auto mode on standalone post -> channel context!
+		res, err := mgr.LoadContext(ctx, unitKey, "")
+		if err != nil {
+			t.Fatalf("LoadContext auto: %v", err)
+		}
+		if res.Mode != "channel" || res.FocalPostID != focalID || res.Count != 3 || len(res.Messages) != 3 {
+			t.Fatalf("unexpected ContextResult: %+v", res)
+		}
+		if res.Messages[0].PostID != beforeID || !res.Messages[0].IsContext || len(res.Messages[0].Reactions) != 1 {
+			t.Fatalf("unexpected before message: %+v", res.Messages[0])
+		}
+		if res.Messages[1].PostID != focalID || res.Messages[1].IsContext || len(res.Messages[1].Files) != 1 || len(res.Messages[1].Reactions) != 1 || !res.Messages[1].Reactions[0].Me {
+			t.Fatalf("unexpected focal message: %+v", res.Messages[1])
+		}
+		if res.Messages[2].PostID != afterID || !res.Messages[2].IsContext || !res.Messages[2].IsMe {
+			t.Fatalf("unexpected after message: %+v", res.Messages[2])
+		}
+
+		// Surrounding context posts must NOT pollute SQLite messages table!
+		stored, _ := db.ListMessages(unitKey, 50)
+		if len(stored) != 1 || stored[0].PostID != focalID {
+			t.Fatalf("SQLite messages polluted by channel context: %+v", stored)
+		}
+
+		// Explicit "thread" mode does NOT call GetPostsBefore/After.
+		beforeCalls := api.getPostsBeforeCalls.Load()
+		threadRes, err := mgr.LoadContext(ctx, unitKey, "thread")
+		if err != nil || threadRes.Mode != "thread" || len(threadRes.Messages) != 1 || api.getPostsBeforeCalls.Load() != beforeCalls {
+			t.Fatalf("explicit thread mode failed: res=%+v err=%v", threadRes, err)
+		}
+
+		// Invalid mode rejected.
+		if _, err := mgr.LoadContext(ctx, unitKey, "bogus"); err == nil {
+			t.Fatalf("expected error on invalid mode")
+		}
+	})
+
+	t.Run("demo_mode_auto_and_explicit_channel", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		mgr := NewManager(true, config.ResolvedConnection{}, db, ss, nil, WithMaintenanceInterval(time.Hour))
+		mgr.Start(context.Background())
+		defer mgr.Stop()
+
+		// Standalone demo item (demo-p-801 has RootID="" and 1 msg) -> auto switches to channel mode!
+		resStandalone, err := mgr.LoadContext(context.Background(), "thread:demo-p-801", "auto")
+		if err != nil || resStandalone.Mode != "channel" || len(resStandalone.Messages) != 4 ||
+			!resStandalone.Messages[0].IsContext || !resStandalone.Messages[1].IsContext ||
+			resStandalone.Messages[2].IsContext || !resStandalone.Messages[3].IsContext {
+			t.Fatalf("demo standalone auto LoadContext = (%+v, %v)", resStandalone, err)
+		}
+		// Ensure demo SQLite was not polluted with synthetic context rows.
+		stored, _ := db.ListMessages("thread:demo-p-801", 20)
+		if len(stored) != 1 {
+			t.Fatalf("demo context polluted SQLite: %d rows", len(stored))
+		}
+
+		// Multi-message thread (demo-p-201) -> auto stays thread, explicit channel adds context.
+		resThread, err := mgr.LoadContext(context.Background(), "thread:demo-p-201", "auto")
+		if err != nil || resThread.Mode != "thread" || len(resThread.Messages) != 3 {
+			t.Fatalf("demo thread auto LoadContext = (%+v, %v)", resThread, err)
+		}
+		resCh, err := mgr.LoadContext(context.Background(), "thread:demo-p-201", "channel")
+		if err != nil || resCh.Mode != "channel" || len(resCh.Messages) != 6 {
+			t.Fatalf("demo thread channel LoadContext = (%+v, %v)", resCh, err)
+		}
+	})
+}
+
+func TestToggleReactionLiveDemoRulesAndWSEcho(t *testing.T) {
+	t.Run("demo_mode_add_trigger_rule_and_remove", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		var mu sync.Mutex
+		var events []map[string]any
+		mgr := NewManager(true, config.ResolvedConnection{}, db, ss, func(ev map[string]any) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}, WithMaintenanceInterval(time.Hour))
+		mgr.Start(context.Background())
+		defer mgr.Stop()
+
+		// Invalid emoji rejected.
+		if _, err := mgr.ToggleReaction(context.Background(), "dm:demo-ch-elena", "demo-p-102", "bad emoji!", true); err == nil {
+			t.Fatalf("expected error for invalid emoji")
+		}
+		// Missing item -> ErrNotFound.
+		if _, err := mgr.ToggleReaction(context.Background(), "thread:missing", "", "+1", true); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+
+		// Add pushpin on demo reply item -> transitions to task via Trigger Rule!
+		res, err := mgr.ToggleReaction(context.Background(), "dm:demo-ch-elena", "demo-p-102", ":pushpin:", true)
+		if err != nil {
+			t.Fatalf("demo ToggleReaction add pushpin: %v", err)
+		}
+		if res.PostID != "demo-p-102" || res.EmojiName != "pushpin" || !res.Added || res.MatchedAction != "task" || res.Item == nil || res.Item.State != "task" {
+			t.Fatalf("unexpected demo ToggleReaction result: %+v", res)
+		}
+		hasPin := false
+		for _, r := range res.Reactions {
+			if r.EmojiName == "pushpin" && r.Count == 1 && r.Me {
+				hasPin = true
+			}
+		}
+		if !hasPin {
+			t.Fatalf("expected pushpin in reactions, got %+v", res.Reactions)
+		}
+
+		// Remove pushpin -> removed cleanly.
+		rem, err := mgr.ToggleReaction(context.Background(), "dm:demo-ch-elena", "demo-p-102", "pushpin", false)
+		if err != nil || rem.Added || rem.MatchedAction != "" {
+			t.Fatalf("demo ToggleReaction remove: %+v err=%v", rem, err)
+		}
+		for _, r := range rem.Reactions {
+			if r.EmojiName == "pushpin" {
+				t.Fatalf("pushpin should have been removed: %+v", rem.Reactions)
+			}
+		}
+	})
+
+	t.Run("live_mode_save_delete_rules_and_ws_echo_idempotency", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		chID := mmID("chrx")
+		postID := mmID("prx1")
+		aliceID := mmID("ualice")
+		unitKey := "thread:" + postID
+
+		_, _ = db.UpsertItem(store.Item{
+			UnitKey:        unitKey,
+			State:          "reply",
+			TriggerKind:    "mention",
+			ChannelID:      chID,
+			ChannelType:    "O",
+			ChannelName:    "backend",
+			TeamName:       "engineering",
+			LatestPostID:   postID,
+			SenderID:       aliceID,
+			SenderName:     "Alice Chen",
+			Preview:        "@elvin review this",
+			TriggerAt:      2000,
+			LastActivityAt: 2000,
+		})
+		_ = db.AddMessage(store.Message{
+			PostID:     postID,
+			UnitKey:    unitKey,
+			SenderID:   aliceID,
+			SenderName: "Alice Chen",
+			Text:       "@elvin review this",
+			CreateAt:   2000,
+		})
+
+		var mu sync.Mutex
+		var events []map[string]any
+		conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-live", VerifySSL: true, Source: "env"}
+		mgr := NewManager(false, conn, db, ss, func(ev map[string]any) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		}, WithClient(api))
+		ctx := context.Background()
+		if res := mgr.SyncNow(ctx); !res.OK {
+			t.Fatalf("SyncNow: %+v", res)
+		}
+
+		// 1. ToggleReaction add pushpin -> SaveReaction + local delta + task rule!
+		res, err := mgr.ToggleReaction(ctx, unitKey, "", "pushpin", true)
+		if err != nil {
+			t.Fatalf("live ToggleReaction add: %v", err)
+		}
+		if api.saveReactionCalls.Load() != 1 || res.MatchedAction != "task" || res.Item.State != "task" || len(res.Reactions) != 1 || res.Reactions[0].Count != 1 {
+			t.Fatalf("unexpected live ToggleReaction: calls=%d res=%+v", api.saveReactionCalls.Load(), res)
+		}
+
+		// 2. WS self-echo of the same pushpin reaction MUST NOT double-count!
+		selfEcho, _ := json.Marshal(map[string]any{"user_id": "u-me", "post_id": postID, "emoji_name": "pushpin"})
+		if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventReactionAdded, 1, map[string]any{"reaction": string(selfEcho)})); err != nil {
+			t.Fatalf("WS self-echo: %v", err)
+		}
+		msg, _ := db.GetMessage(postID)
+		if len(msg.Reactions) != 1 || msg.Reactions[0].Count != 1 || !msg.Reactions[0].Me {
+			t.Fatalf("WS self-echo double-counted reaction: %+v", msg.Reactions)
+		}
+
+		// 3. WS reaction from ANOTHER user on stored message -> updates DB with ZERO REST calls & emits SSE!
+		getPostBefore := api.getPostCalls.Load()
+		otherRx, _ := json.Marshal(map[string]any{"user_id": aliceID, "post_id": postID, "emoji_name": "tada"})
+		if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventReactionAdded, 2, map[string]any{"reaction": string(otherRx)})); err != nil {
+			t.Fatalf("WS other user reaction: %v", err)
+		}
+		if api.getPostCalls.Load() != getPostBefore {
+			t.Fatalf("other user WS reaction must make zero REST GetPost calls")
+		}
+		msg, _ = db.GetMessage(postID)
+		if len(msg.Reactions) != 2 || msg.Reactions[1].EmojiName != "tada" || msg.Reactions[1].Count != 1 || msg.Reactions[1].Me {
+			t.Fatalf("expected other user tada reaction stored, got %+v", msg.Reactions)
+		}
+
+		// 4. WS unconfigured emoji from ME on stored message -> updates DB with ZERO REST calls!
+		unconfRx, _ := json.Marshal(map[string]any{"user_id": "u-me", "post_id": postID, "emoji_name": "tada"})
+		if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventReactionAdded, 3, map[string]any{"reaction": string(unconfRx)})); err != nil {
+			t.Fatalf("WS unconfigured self reaction: %v", err)
+		}
+		if api.getPostCalls.Load() != getPostBefore {
+			t.Fatalf("unconfigured emoji WS reaction must make zero REST GetPost calls")
+		}
+		msg, _ = db.GetMessage(postID)
+		if msg.Reactions[1].Count != 2 || !msg.Reactions[1].Me {
+			t.Fatalf("expected tada count=2 Me=true, got %+v", msg.Reactions)
+		}
+
+		// 5. ToggleReaction remove pushpin -> calls DeleteReaction, removes pushpin; WS remove echo is idempotent.
+		rem, err := mgr.ToggleReaction(ctx, unitKey, postID, "pushpin", false)
+		if err != nil || api.deleteReactionCalls.Load() != 1 || len(rem.Reactions) != 1 || rem.Reactions[0].EmojiName != "tada" {
+			t.Fatalf("live ToggleReaction remove failed: calls=%d rem=%+v err=%v", api.deleteReactionCalls.Load(), rem, err)
+		}
+		if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventReactionRemoved, 4, map[string]any{"reaction": string(selfEcho)})); err != nil {
+			t.Fatalf("WS self-remove echo: %v", err)
+		}
+		msg, _ = db.GetMessage(postID)
+		if len(msg.Reactions) != 1 || msg.Reactions[0].EmojiName != "tada" {
+			t.Fatalf("WS remove echo corrupted reactions: %+v", msg.Reactions)
+		}
+	})
+}
+
+func TestProxyFileLiveFallbackAndDemo(t *testing.T) {
+	t.Run("demo_mode_png_txt_and_404", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		mgr := NewManager(true, config.ResolvedConnection{}, db, ss, nil)
+
+		imgStream, err := mgr.ProxyFile(context.Background(), "demo-file-img-01", true)
+		if err != nil {
+			t.Fatalf("demo ProxyFile img: %v", err)
+		}
+		defer imgStream.Body.Close()
+		imgBytes, _ := io.ReadAll(imgStream.Body)
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(imgBytes))
+		if err != nil || format != "png" || cfg.Width != 640 || cfg.Height != 360 || imgStream.ContentType != "image/png" || imgStream.Filename != "latency-spike.png" {
+			t.Fatalf("unexpected demo PNG: format=%q %dx%d ct=%q fn=%q err=%v", format, cfg.Width, cfg.Height, imgStream.ContentType, imgStream.Filename, err)
+		}
+
+		docStream, err := mgr.ProxyFile(context.Background(), "demo-file-doc-01", false)
+		if err != nil {
+			t.Fatalf("demo ProxyFile doc: %v", err)
+		}
+		defer docStream.Body.Close()
+		docBytes, _ := io.ReadAll(docStream.Body)
+		if !strings.Contains(string(docBytes), "Checklist") || docStream.Filename != "deploy-checklist.txt" {
+			t.Fatalf("unexpected demo doc: ct=%q fn=%q body=%q", docStream.ContentType, docStream.Filename, string(docBytes))
+		}
+
+		if _, err := mgr.ProxyFile(context.Background(), "demo-file-missing", false); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+	})
+
+	t.Run("live_mode_validation_and_thumbnail_fallback", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		fileID := mmID("fproxy1")
+
+		var calls []bool
+		api.downloadFileFn = func(_ context.Context, id string, thumb bool) (io.ReadCloser, string, string, int64, error) {
+			calls = append(calls, thumb)
+			if thumb {
+				return nil, "", "", 0, &mm.MattermostError{StatusCode: http.StatusNotFound, Message: "no thumbnail"}
+			}
+			return io.NopCloser(strings.NewReader("FULLIMAGE")), "image/png", "orig.png", 9, nil
+		}
+
+		conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-live", VerifySSL: true, Source: "env"}
+		mgr := NewManager(false, conn, db, ss, nil, WithClient(api))
+
+		// Invalid fileID rejected before hitting client.
+		if _, err := mgr.ProxyFile(context.Background(), "demo-file-img-01", false); err == nil || len(calls) != 0 {
+			t.Fatalf("expected ValidateID error in live mode with 0 calls, got calls=%v err=%v", calls, err)
+		}
+
+		stream, err := mgr.ProxyFile(context.Background(), fileID, true)
+		if err != nil {
+			t.Fatalf("ProxyFile thumbnail fallback: %v", err)
+		}
+		defer stream.Body.Close()
+		data, _ := io.ReadAll(stream.Body)
+		if string(data) != "FULLIMAGE" || len(calls) != 2 || !calls[0] || calls[1] {
+			t.Fatalf("expected thumbnail->full fallback, calls=%v data=%q", calls, string(data))
+		}
+	})
+}
+
+func TestFileInfoEnrichmentOnWSAndSyncNow(t *testing.T) {
+	db, ss := setupSyncEnv(t)
+	api := newDefaultMockAPI()
+	chID := mmID("chfiles")
+	syncPostID := mmID("psyncfile")
+	wsPostID := mmID("pwsfile")
+	f1 := mmID("fileone")
+	f2 := mmID("filetwo")
+	aliceID := mmID("ualice")
+
+	api.getChannelsFn = func(context.Context) ([]*model.Channel, error) {
+		return []*model.Channel{{Id: chID, TeamId: "t-eng", Type: model.ChannelTypeDirect, Name: aliceID + "__u-me", DisplayName: "alice", LastPostAt: 2000}}, nil
+	}
+	api.getPostsSinceFn = func(context.Context, string, int64) (*model.PostList, error) {
+		pl := model.NewPostList()
+		pl.AddOrder(syncPostID)
+		pl.AddPost(&model.Post{Id: syncPostID, UserId: aliceID, ChannelId: chID, Message: "", CreateAt: 2000, FileIds: model.StringArray{f1}})
+		return pl, nil
+	}
+	api.getFileInfosFn = func(_ context.Context, pid string) ([]*model.FileInfo, error) {
+		switch pid {
+		case syncPostID:
+			return []*model.FileInfo{{Id: f1, Name: "sync-chart.png", Extension: "png", MimeType: "image/png", Size: 1024, HasPreviewImage: true}}, nil
+		case wsPostID:
+			return []*model.FileInfo{{Id: f2, Name: "ws-log.txt", Extension: "txt", MimeType: "text/plain", Size: 256}}, nil
+		default:
+			return nil, nil
+		}
+	}
+
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-live", VerifySSL: true, Source: "env"}
+	mgr := NewManager(false, conn, db, ss, nil, WithClient(api))
+	ctx := context.Background()
+
+	if res := mgr.SyncNow(ctx); !res.OK {
+		t.Fatalf("SyncNow: %+v", res)
+	}
+	m1, _ := db.GetMessage(syncPostID)
+	it1, _ := db.GetItem("dm:" + chID)
+	if m1 == nil || len(m1.Files) != 1 || m1.Files[0].Name != "sync-chart.png" || it1 == nil || it1.Preview != "[📎 sync-chart.png]" {
+		t.Fatalf("SyncNow file enrichment failed: msg=%+v item=%+v", m1, it1)
+	}
+
+	// WS posted with file_ids and no metadata enriches via GetFileInfosForPost.
+	wsPostJSON, _ := json.Marshal(map[string]any{
+		"id": wsPostID, "user_id": aliceID, "channel_id": chID,
+		"message": "", "create_at": 3000, "file_ids": []string{f2},
+	})
+	if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPosted, 1, map[string]any{"post": string(wsPostJSON)})); err != nil {
+		t.Fatalf("WS posted file enrichment: %v", err)
+	}
+	m2, _ := db.GetMessage(wsPostID)
+	it2, _ := db.GetItem("dm:" + chID)
+	if m2 == nil || len(m2.Files) != 1 || m2.Files[0].Name != "ws-log.txt" || it2 == nil || it2.Preview != "[📎 ws-log.txt]" {
+		t.Fatalf("WS file enrichment failed: msg=%+v item=%+v", m2, it2)
 	}
 }

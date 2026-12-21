@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ const (
 	maxReplyRunes       = 16000
 	maxBulkRestoreItems = 500
 	maxBackfillHours    = 720
+	maxProxyFileBytes   = 50 << 20 // 50 MiB
 )
 
 var (
@@ -45,6 +47,18 @@ var (
 	ErrInvalidBackfillHours = syncmgr.ErrInvalidBackfillHours
 
 	errUnsupportedMediaType = errors.New("Content-Type must be application/json")
+
+	validEmojiNameRe  = regexp.MustCompile(`^[a-z0-9_+-]{1,64}$`)
+	validDemoFileIDRe = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
+
+	safeInlineImageMIME = map[string]bool{
+		"image/png":  true,
+		"image/jpeg": true,
+		"image/gif":  true,
+		"image/webp": true,
+		"image/bmp":  true,
+		"image/avif": true,
+	}
 )
 
 // ReplyResult describes the outcome of posting a direct reply via SyncController.
@@ -55,6 +69,33 @@ type ReplyResult struct {
 	MatchedToken  string      `json:"matched_token"`
 }
 
+// ContextResult describes thread or surrounding channel messages loaded via SyncController.
+type ContextResult struct {
+	Messages    []store.Message `json:"messages"`
+	Mode        string          `json:"mode"`
+	FocalPostID string          `json:"focal_post_id"`
+	Count       int             `json:"count"`
+}
+
+// ReactionResult describes the outcome of toggling an emoji reaction via SyncController.
+type ReactionResult struct {
+	Item          *store.Item             `json:"item"`
+	PostID        string                  `json:"post_id"`
+	EmojiName     string                  `json:"emoji_name"`
+	Added         bool                    `json:"added"`
+	Reactions     []store.MessageReaction `json:"reactions"`
+	MatchedAction string                  `json:"matched_action,omitempty"`
+	MatchedToken  string                  `json:"matched_token,omitempty"`
+}
+
+// FileStream wraps a proxied Mattermost file or thumbnail stream.
+type FileStream struct {
+	Body        io.ReadCloser
+	ContentType string
+	Filename    string
+	Size        int64
+}
+
 // SyncController abstracts internal/sync.Manager for HTTP handlers and tests.
 type SyncController interface {
 	SyncNow(ctx context.Context) (any, error)
@@ -63,6 +104,9 @@ type SyncController interface {
 	Status() any
 	ReplyToItem(ctx context.Context, unitKey, text string) (*ReplyResult, error)
 	LoadFullThread(ctx context.Context, unitKey string) ([]store.Message, error)
+	LoadContext(ctx context.Context, unitKey, mode string) (*ContextResult, error)
+	ToggleReaction(ctx context.Context, unitKey, postID, emojiName string, add bool) (*ReactionResult, error)
+	ProxyFile(ctx context.Context, fileID string, thumbnail bool) (*FileStream, error)
 }
 
 // Broadcaster fans out SSE JSON events to connected clients without blocking publishers.
@@ -252,6 +296,16 @@ type itemReplyPayload struct {
 	Message string `json:"message"`
 }
 
+type loadThreadPayload struct {
+	Mode string `json:"mode"`
+}
+
+type itemReactionPayload struct {
+	PostID string `json:"post_id"`
+	Emoji  string `json:"emoji"`
+	Action string `json:"action"`
+}
+
 type itemRestoreEntry struct {
 	UnitKey        string        `json:"unit_key"`
 	State          *string       `json:"state"`
@@ -392,6 +446,15 @@ func writeSyncActionError(c *gin.Context, err error) {
 			"error":  unknownErr.Error(),
 			"detail": unknownErr.Error(),
 			"code":   "outcome_unknown",
+		})
+		return
+	}
+	var authErr *mm.AuthError
+	if errors.As(err, &authErr) {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error":  authErr.Error(),
+			"detail": authErr.Error(),
+			"code":   "auth_error",
 		})
 		return
 	}
@@ -1081,10 +1144,27 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	})
 
 	api.POST("/items/:unit_key/load-thread", func(c *gin.Context) {
-		if ctErr := checkJSONContentType(c.GetHeader("Content-Type")); ctErr != nil {
-			writeDecodeError(c, ctErr)
+		var payload loadThreadPayload
+		if decErr := decodeOptionalJSONBody(c.Request, &payload); decErr != nil {
+			writeDecodeError(c, decErr)
 			return
 		}
+		mode := strings.ToLower(strings.TrimSpace(payload.Mode))
+		if mode == "" {
+			mode = "auto"
+		}
+		switch mode {
+		case "auto", "thread", "channel":
+		default:
+			msg := fmt.Sprintf("invalid context mode: %s", mode)
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error":  msg,
+				"detail": msg,
+				"code":   "invalid_mode",
+			})
+			return
+		}
+
 		unitKey := unescapeParam(c.Param("unit_key"))
 		if cfg.Sync == nil {
 			c.JSON(http.StatusConflict, gin.H{
@@ -1094,19 +1174,195 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			})
 			return
 		}
-		msgs, loadErr := cfg.Sync.LoadFullThread(c.Request.Context(), unitKey)
+		res, loadErr := cfg.Sync.LoadContext(c.Request.Context(), unitKey, mode)
 		if loadErr != nil {
 			writeSyncActionError(c, loadErr)
 			return
+		}
+		var (
+			msgs        []store.Message
+			resMode     = mode
+			focalPostID string
+		)
+		if res != nil {
+			msgs = res.Messages
+			if res.Mode != "" {
+				resMode = res.Mode
+			}
+			focalPostID = res.FocalPostID
 		}
 		if msgs == nil {
 			msgs = []store.Message{}
 		}
 		c.JSON(http.StatusOK, gin.H{
-			"messages": msgs,
-			"count":    len(msgs),
+			"messages":      msgs,
+			"mode":          resMode,
+			"focal_post_id": focalPostID,
+			"count":         len(msgs),
 		})
 	})
+
+	api.POST("/items/:unit_key/reactions", func(c *gin.Context) {
+		unitKey := unescapeParam(c.Param("unit_key"))
+		var payload itemReactionPayload
+		if decErr := decodeJSONBody(c.Request, &payload); decErr != nil {
+			writeDecodeError(c, decErr)
+			return
+		}
+		action := strings.ToLower(strings.TrimSpace(payload.Action))
+		if action != "add" && action != "remove" {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error":  "action must be add or remove",
+				"detail": "action must be add or remove",
+				"code":   "invalid_action",
+			})
+			return
+		}
+		emoji := normalizeEmojiName(payload.Emoji)
+		if !validEmojiNameRe.MatchString(emoji) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error":  "invalid emoji name",
+				"detail": "invalid emoji name",
+				"code":   "invalid_emoji",
+			})
+			return
+		}
+		if cfg.Sync == nil {
+			c.JSON(http.StatusConflict, gin.H{
+				"error":  ErrNotConnected.Error(),
+				"detail": ErrNotConnected.Error(),
+				"code":   "not_connected",
+			})
+			return
+		}
+
+		res, rxErr := cfg.Sync.ToggleReaction(c.Request.Context(), unitKey, strings.TrimSpace(payload.PostID), emoji, action == "add")
+		if rxErr != nil {
+			writeSyncActionError(c, rxErr)
+			return
+		}
+
+		counts, countErr := cfg.DB.CountsByState()
+		if countErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": countErr.Error()})
+			return
+		}
+
+		var (
+			item          *store.Item
+			resPostID     = strings.TrimSpace(payload.PostID)
+			resEmoji      = emoji
+			added         = action == "add"
+			reactions     []store.MessageReaction
+			matchedAction string
+			matchedToken  string
+		)
+		if res != nil {
+			item = res.Item
+			if res.PostID != "" {
+				resPostID = res.PostID
+			}
+			if res.EmojiName != "" {
+				resEmoji = res.EmojiName
+			}
+			added = res.Added
+			reactions = res.Reactions
+			matchedAction = res.MatchedAction
+			matchedToken = res.MatchedToken
+		}
+		if reactions == nil {
+			reactions = []store.MessageReaction{}
+		}
+
+		broadcaster.Publish(map[string]any{
+			"type":     "refresh",
+			"reason":   "item_reaction",
+			"unit_key": unitKey,
+		})
+		c.JSON(http.StatusOK, gin.H{
+			"item":           item,
+			"post_id":        resPostID,
+			"emoji_name":     resEmoji,
+			"added":          added,
+			"reactions":      reactions,
+			"matched_action": matchedAction,
+			"matched_token":  matchedToken,
+			"counts":         counts,
+		})
+	})
+
+	serveProxiedFile := func(isThumbnail bool) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			fileID := strings.TrimSpace(c.Param("file_id"))
+			if !isValidProxyFileID(fileID) {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"error":  "invalid file_id",
+					"detail": "invalid file_id",
+					"code":   "invalid_file_id",
+				})
+				return
+			}
+			if cfg.Sync == nil {
+				c.JSON(http.StatusConflict, gin.H{
+					"error":  ErrNotConnected.Error(),
+					"detail": ErrNotConnected.Error(),
+					"code":   "not_connected",
+				})
+				return
+			}
+
+			stream, proxyErr := cfg.Sync.ProxyFile(c.Request.Context(), fileID, isThumbnail)
+			if proxyErr != nil {
+				writeSyncActionError(c, proxyErr)
+				return
+			}
+			if stream == nil || stream.Body == nil {
+				c.JSON(http.StatusBadGateway, gin.H{
+					"error":  "empty file stream",
+					"detail": "empty file stream",
+				})
+				return
+			}
+			defer func() { _ = stream.Body.Close() }()
+
+			mediaType := "application/octet-stream"
+			outContentType := "application/octet-stream"
+			if rawCT := strings.TrimSpace(stream.ContentType); rawCT != "" {
+				if mt, params, parseErr := mime.ParseMediaType(rawCT); parseErr == nil && strings.TrimSpace(mt) != "" {
+					mediaType = strings.ToLower(strings.TrimSpace(mt))
+					if formatted := mime.FormatMediaType(mediaType, params); formatted != "" {
+						outContentType = formatted
+					} else {
+						outContentType = mediaType
+					}
+				}
+			}
+
+			cleanName := sanitizeDownloadFilename(stream.Filename, fileID)
+			forceDownload := c.Query("download") == "1" || strings.EqualFold(c.Query("download"), "true")
+			dispType := "attachment"
+			if !forceDownload && safeInlineImageMIME[mediaType] {
+				dispType = "inline"
+			}
+			disposition := mime.FormatMediaType(dispType, map[string]string{"filename": cleanName})
+			if disposition == "" {
+				disposition = fmt.Sprintf("%s; filename=%q", dispType, fileID)
+			}
+
+			c.Header("X-Content-Type-Options", "nosniff")
+			c.Header("Cache-Control", "private, max-age=300")
+			c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+			c.Header("Content-Disposition", disposition)
+			c.Header("Content-Type", outContentType)
+			if stream.Size > 0 && stream.Size <= maxProxyFileBytes {
+				c.Header("Content-Length", strconv.FormatInt(stream.Size, 10))
+			}
+			c.Status(http.StatusOK)
+			_, _ = io.Copy(c.Writer, io.LimitReader(stream.Body, maxProxyFileBytes))
+		}
+	}
+	api.GET("/files/:file_id", serveProxiedFile(false))
+	api.GET("/files/:file_id/thumbnail", serveProxiedFile(true))
 
 	// Manual sync trigger
 	api.POST("/sync", func(c *gin.Context) {
@@ -1396,4 +1652,38 @@ func unescapeParam(raw string) string {
 		return unescaped
 	}
 	return raw
+}
+
+func normalizeEmojiName(raw string) string {
+	return strings.ToLower(strings.Trim(strings.TrimSpace(raw), ":"))
+}
+
+func isValidProxyFileID(fileID string) bool {
+	if mm.ValidateID(fileID) == nil {
+		return true
+	}
+	return strings.HasPrefix(fileID, "demo-file-") && len(fileID) > len("demo-file-") && validDemoFileIDRe.MatchString(fileID)
+}
+
+func sanitizeDownloadFilename(raw, fallback string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	if idx := strings.LastIndex(s, "/"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == '"' || r == '\'' || r == ';' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	clean := strings.TrimSpace(b.String())
+	clean = strings.TrimLeft(clean, ".")
+	clean = strings.TrimSpace(clean)
+	clean = truncateRunes(clean, 180)
+	if clean == "" {
+		return fallback
+	}
+	return clean
 }

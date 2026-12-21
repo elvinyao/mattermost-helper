@@ -1295,3 +1295,68 @@ func TestMutedChannelStrictEnforcementAndWebhookAttachments(t *testing.T) {
 		t.Fatalf("muted channel must still block bot @me even when IgnoreBots=false, got %+v err=%v", it, err)
 	}
 }
+
+func TestFilesAndReactionsExtractionAndAttachmentOnlyPreview(t *testing.T) {
+	db, _, eng := setupEngineEnv(t)
+
+	// 1. FilesFromModel skips nil/deleted/empty ID and normalizes extensions.
+	files := FilesFromModel([]*model.FileInfo{
+		nil,
+		{Id: "", Name: "empty.txt"},
+		{Id: "f-del", Name: "gone.png", DeleteAt: 100},
+		{Id: "f-1", Name: "latency.png", Extension: ".PNG", MimeType: "image/png", Size: 4096, Width: 640, Height: 360, HasPreviewImage: true},
+	})
+	if len(files) != 1 || files[0].ID != "f-1" || files[0].Extension != "png" || !files[0].HasPreview {
+		t.Fatalf("unexpected FilesFromModel: %+v", files)
+	}
+
+	// 2. ReactionsFromModel aggregates per normalized emoji, dedupes user, deterministic order, sets Me.
+	rx := ReactionsFromModel([]*model.Reaction{
+		nil,
+		{UserId: "u-alice", EmojiName: "eyes"},
+		{UserId: "u-bob", EmojiName: ":+1:"},
+		{UserId: testMeID, EmojiName: ":EYES:"},
+		{UserId: testMeID, EmojiName: "eyes"}, // duplicate same user+emoji ignored
+		{UserId: "u-del", EmojiName: "rocket", DeleteAt: 500},
+	}, testMeID)
+	if len(rx) != 2 ||
+		rx[0].EmojiName != "eyes" || rx[0].Count != 2 || !rx[0].Me ||
+		rx[1].EmojiName != "+1" || rx[1].Count != 1 || rx[1].Me {
+		t.Fatalf("unexpected ReactionsFromModel: %+v", rx)
+	}
+
+	// 3. Attachment-only DM with metadata files -> preview uses filename and persists Files + Reactions.
+	dmCh := &store.Channel{ID: "ch-dm-att", Type: "D", Name: "u-alice__" + testMeID, DisplayName: "alice"}
+	p1 := makePost("p-att-1", "   ", func(p *model.Post) {
+		p.ChannelId = dmCh.ID
+		p.CreateAt = 1000
+		p.FileIds = model.StringArray{"f-1"}
+		p.Metadata = &model.PostMetadata{
+			Files: []*model.FileInfo{
+				{Id: "f-1", Name: "latency.png", Extension: "png", MimeType: "image/png", Size: 4096, HasPreviewImage: true},
+			},
+			Reactions: []*model.Reaction{
+				{UserId: testMeID, EmojiName: "+1"},
+			},
+		}
+	})
+	it1, err := eng.ProcessPost(p1, dmCh, aliceSender(), nil, false)
+	if err != nil || it1 == nil || it1.Preview != "[📎 latency.png]" {
+		t.Fatalf("single attachment DM preview = (%+v, %v)", it1, err)
+	}
+	stored1, err := db.GetMessage("p-att-1")
+	if err != nil || stored1 == nil || len(stored1.Files) != 1 || stored1.Files[0].ID != "f-1" || len(stored1.Reactions) != 1 || !stored1.Reactions[0].Me {
+		t.Fatalf("stored message missing files/reactions: %+v err=%v", stored1, err)
+	}
+
+	// 4. Multi-file attachment-only DM without metadata -> preview falls back to count.
+	p2 := makePost("p-att-2", "", func(p *model.Post) {
+		p.ChannelId = dmCh.ID
+		p.CreateAt = 2000
+		p.FileIds = model.StringArray{"f-a", "f-b"}
+	})
+	it2, err := eng.ProcessPost(p2, dmCh, aliceSender(), nil, false)
+	if err != nil || it2 == nil || it2.Preview != "[📎 2 files]" {
+		t.Fatalf("multi attachment DM preview = (%+v, %v)", it2, err)
+	}
+}

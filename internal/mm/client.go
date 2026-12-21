@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	mathrand "math/rand/v2"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -42,6 +44,7 @@ const (
 
 var (
 	mmIDRe         = regexp.MustCompile(`^[a-z0-9]{26}$`)
+	emojiNameRe    = regexp.MustCompile(`^[a-z0-9_+-]{1,64}$`)
 	urlUserinfoRe  = regexp.MustCompile(`(?i)(https?|wss?)://[^/\s?#@]+@`)
 	bearerSecretRe = regexp.MustCompile(`(?i)\bBearer\s+[^\s"',;}\]]+`)
 	jsonSecretRe   = regexp.MustCompile(`(?i)"([^"]*(?:token|secret|password|passwd)[^"]*)"\s*:\s*"(?:\\.|[^"\\])*"`)
@@ -57,6 +60,19 @@ func ValidateID(id string) error {
 		}
 	}
 	return nil
+}
+
+// NormalizeEmojiName trims whitespace and surrounding colons, lowercases, and validates
+// the Mattermost emoji shortcode against ^[a-z0-9_+-]{1,64}$.
+func NormalizeEmojiName(raw string) (string, error) {
+	clean := strings.ToLower(strings.Trim(strings.TrimSpace(raw), ":"))
+	if !emojiNameRe.MatchString(clean) {
+		safe := truncateRunes(SanitizeSecret(raw), 64)
+		return "", &MattermostError{
+			Message: fmt.Sprintf("invalid emoji name %q: must match ^[a-z0-9_+-]{1,64}$", safe),
+		}
+	}
+	return clean, nil
 }
 
 // SanitizeSecret redacts Bearer tokens, URL userinfo credentials, and token/secret/password
@@ -211,12 +227,19 @@ type API interface {
 	GetChannel(ctx context.Context, channelID string) (*model.Channel, error)
 	GetUser(ctx context.Context, userID string) (*model.User, error)
 	GetChannelPostsSince(ctx context.Context, channelID string, sinceMs int64) (*model.PostList, error)
+	GetPostsBefore(ctx context.Context, channelID, postID string, page, perPage int) (*model.PostList, error)
+	GetPostsAfter(ctx context.Context, channelID, postID string, page, perPage int) (*model.PostList, error)
 	GetPost(ctx context.Context, postID string) (*model.Post, error)
 	CreatePost(ctx context.Context, post *model.Post) (*model.Post, error)
 	GetPostThread(ctx context.Context, postID string) (*model.PostList, error)
 	GetUserThreads(ctx context.Context, teamID string, sinceMs int64) ([]*model.ThreadResponse, error)
 	SearchPosts(ctx context.Context, teamID, terms string) (*model.PostList, error)
+	GetFileInfosForPost(ctx context.Context, postID string) ([]*model.FileInfo, error)
 	GetPostReactions(ctx context.Context, postID string) ([]*model.Reaction, error)
+	GetReactions(ctx context.Context, postID string) ([]*model.Reaction, error)
+	SaveReaction(ctx context.Context, reaction *model.Reaction) (*model.Reaction, error)
+	DeleteReaction(ctx context.Context, reaction *model.Reaction) error
+	DownloadFile(ctx context.Context, fileID string, thumbnail bool) (body io.ReadCloser, contentType string, filename string, size int64, err error)
 	DialWebSocket(ctx context.Context, connID string, seq int64) (WSConn, error)
 	Close() error
 }
@@ -996,16 +1019,22 @@ func (c *Client) GetUser(ctx context.Context, userID string) (*model.User, error
 	})
 }
 
-func (c *Client) getChannelPostsAfter(ctx context.Context, channelID, afterPostID string, perPage int) (*model.PostList, error) {
+func (c *Client) GetPostsBefore(ctx context.Context, channelID, postID string, page, perPage int) (*model.PostList, error) {
 	if err := ValidateID(channelID); err != nil {
 		return nil, err
 	}
-	if err := ValidateID(afterPostID); err != nil {
+	if err := ValidateID(postID); err != nil {
 		return nil, err
 	}
-	op := fmt.Sprintf("GET /channels/%s/posts?after=%s", channelID, afterPostID)
+	if page < 0 {
+		page = 0
+	}
+	if perPage <= 0 {
+		perPage = 20
+	}
+	op := fmt.Sprintf("GET /channels/%s/posts?before=%s", channelID, postID)
 	pl, err := doWithRetry(ctx, c, op, false, func() (*model.PostList, *model.Response, error) {
-		return c.api.GetPostsAfter(ctx, channelID, afterPostID, 0, perPage, "", false, false)
+		return c.api.GetPostsBefore(ctx, channelID, postID, page, perPage, "", false, false)
 	})
 	if err != nil {
 		return nil, err
@@ -1017,6 +1046,39 @@ func (c *Client) getChannelPostsAfter(ctx context.Context, channelID, afterPostI
 		pl.Posts = map[string]*model.Post{}
 	}
 	return pl, nil
+}
+
+func (c *Client) GetPostsAfter(ctx context.Context, channelID, postID string, page, perPage int) (*model.PostList, error) {
+	if err := ValidateID(channelID); err != nil {
+		return nil, err
+	}
+	if err := ValidateID(postID); err != nil {
+		return nil, err
+	}
+	if page < 0 {
+		page = 0
+	}
+	if perPage <= 0 {
+		perPage = 20
+	}
+	op := fmt.Sprintf("GET /channels/%s/posts?after=%s", channelID, postID)
+	pl, err := doWithRetry(ctx, c, op, false, func() (*model.PostList, *model.Response, error) {
+		return c.api.GetPostsAfter(ctx, channelID, postID, page, perPage, "", false, false)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if pl == nil {
+		return model.NewPostList(), nil
+	}
+	if pl.Posts == nil {
+		pl.Posts = map[string]*model.Post{}
+	}
+	return pl, nil
+}
+
+func (c *Client) getChannelPostsAfter(ctx context.Context, channelID, afterPostID string, perPage int) (*model.PostList, error) {
+	return c.GetPostsAfter(ctx, channelID, afterPostID, 0, perPage)
 }
 
 // GetChannelPostsSince fetches posts updated since sinceMs and paginates past Mattermost's
@@ -1185,7 +1247,24 @@ func (c *Client) SearchPosts(ctx context.Context, teamID, terms string) (*model.
 	return pl, nil
 }
 
-func (c *Client) GetPostReactions(ctx context.Context, postID string) ([]*model.Reaction, error) {
+func (c *Client) GetFileInfosForPost(ctx context.Context, postID string) ([]*model.FileInfo, error) {
+	if err := ValidateID(postID); err != nil {
+		return nil, err
+	}
+	op := fmt.Sprintf("GET /posts/%s/files/info", postID)
+	infos, err := doWithRetry(ctx, c, op, false, func() ([]*model.FileInfo, *model.Response, error) {
+		return c.api.GetFileInfosForPost(ctx, postID, "")
+	})
+	if err != nil {
+		return nil, err
+	}
+	if infos == nil {
+		return []*model.FileInfo{}, nil
+	}
+	return infos, nil
+}
+
+func (c *Client) GetReactions(ctx context.Context, postID string) ([]*model.Reaction, error) {
 	if err := ValidateID(postID); err != nil {
 		return nil, err
 	}
@@ -1200,6 +1279,161 @@ func (c *Client) GetPostReactions(ctx context.Context, postID string) ([]*model.
 		return []*model.Reaction{}, nil
 	}
 	return reactions, nil
+}
+
+func (c *Client) GetPostReactions(ctx context.Context, postID string) ([]*model.Reaction, error) {
+	return c.GetReactions(ctx, postID)
+}
+
+func (c *Client) SaveReaction(ctx context.Context, reaction *model.Reaction) (*model.Reaction, error) {
+	if reaction == nil {
+		return nil, &MattermostError{Message: "SaveReaction requires a non-nil reaction"}
+	}
+	if err := ValidateID(reaction.UserId); err != nil {
+		return nil, err
+	}
+	if err := ValidateID(reaction.PostId); err != nil {
+		return nil, err
+	}
+	emoji, err := NormalizeEmojiName(reaction.EmojiName)
+	if err != nil {
+		return nil, err
+	}
+	r := *reaction
+	r.EmojiName = emoji
+	return doWrite(ctx, c, "POST /reactions", func(reqCtx context.Context) (*model.Reaction, *model.Response, error) {
+		return c.api.SaveReaction(reqCtx, &r)
+	})
+}
+
+func (c *Client) DeleteReaction(ctx context.Context, reaction *model.Reaction) error {
+	if reaction == nil {
+		return &MattermostError{Message: "DeleteReaction requires a non-nil reaction"}
+	}
+	if err := ValidateID(reaction.UserId); err != nil {
+		return err
+	}
+	if err := ValidateID(reaction.PostId); err != nil {
+		return err
+	}
+	emoji, err := NormalizeEmojiName(reaction.EmojiName)
+	if err != nil {
+		return err
+	}
+	r := *reaction
+	r.EmojiName = emoji
+	op := fmt.Sprintf("DELETE /users/%s/posts/%s/reactions/%s", r.UserId, r.PostId, r.EmojiName)
+	_, err = doWrite(ctx, c, op, func(reqCtx context.Context) (struct{}, *model.Response, error) {
+		resp, delErr := c.api.DeleteReaction(reqCtx, &r)
+		return struct{}{}, resp, delErr
+	})
+	return err
+}
+
+func extractBodyErrorDetail(snippet []byte, status int) string {
+	trimmed := strings.TrimSpace(string(snippet))
+	if trimmed != "" {
+		var appErr model.AppError
+		if json.Unmarshal(snippet, &appErr) == nil {
+			if msg := strings.TrimSpace(appErr.Message); msg != "" && msg != appErr.Id {
+				return truncateRunes(SanitizeSecret(msg), maxErrorDetailRunes)
+			}
+			if det := strings.TrimSpace(appErr.DetailedError); det != "" {
+				return truncateRunes(SanitizeSecret(det), maxErrorDetailRunes)
+			}
+		}
+		return truncateRunes(SanitizeSecret(trimmed), maxErrorDetailRunes)
+	}
+	return http.StatusText(status)
+}
+
+// DownloadFile streams a Mattermost file (or its thumbnail) without buffering the body in RAM.
+// Callers must close the returned body on success.
+func (c *Client) DownloadFile(ctx context.Context, fileID string, thumbnail bool) (body io.ReadCloser, contentType string, filename string, size int64, err error) {
+	if err := ValidateID(fileID); err != nil {
+		return nil, "", "", 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", "", 0, err
+	}
+	if _, err := c.respectRateLimitWindow(ctx); err != nil {
+		return nil, "", "", 0, err
+	}
+
+	pathSuffix := "/files/" + fileID
+	if thumbnail {
+		pathSuffix += "/thumbnail"
+	}
+	op := "GET " + pathSuffix
+	reqURL := c.baseURL + model.APIURLSuffix + pathSuffix
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, "", "", 0, &MattermostError{
+			Message: fmt.Sprintf("Build request %s failed: %s", op, extractErrorDetail(err, 0)),
+			Err:     err,
+		}
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", "", 0, ctx.Err()
+		}
+		return nil, "", "", 0, &MattermostError{
+			Message: fmt.Sprintf("Request %s failed: %s", op, extractErrorDetail(err, 0)),
+			Err:     err,
+		}
+	}
+	c.updateRateLimitState(resp.Header)
+
+	if resp.StatusCode == http.StatusOK {
+		ct := strings.TrimSpace(resp.Header.Get("Content-Type"))
+		fn := ""
+		if cd := strings.TrimSpace(resp.Header.Get("Content-Disposition")); cd != "" {
+			if _, params, parseErr := mime.ParseMediaType(cd); parseErr == nil {
+				fn = strings.TrimSpace(params["filename"])
+			}
+		}
+		return resp.Body, ct, fn, resp.ContentLength, nil
+	}
+
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+
+	detail := extractBodyErrorDetail(snippet, resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		return nil, "", "", 0, &AuthError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("Mattermost authentication failed (401): %s", detail),
+		}
+	case http.StatusForbidden:
+		return nil, "", "", 0, &PermissionError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("Mattermost permission denied (403) on %s: %s", op, detail),
+		}
+	case http.StatusTooManyRequests:
+		delay, _ := parseResetDelay(resp.Header, time.Now())
+		mmErr := &MattermostError{
+			StatusCode: http.StatusTooManyRequests,
+			Message:    fmt.Sprintf("Mattermost API error 429 on %s: %s", op, detail),
+		}
+		return nil, "", "", 0, &RateLimitError{
+			StatusCode: http.StatusTooManyRequests,
+			RetryAfter: delay,
+			Message:    fmt.Sprintf("Mattermost rate limit exceeded on %s: %s", op, detail),
+			Err:        mmErr,
+		}
+	default:
+		return nil, "", "", 0, &MattermostError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("Mattermost API error %d on %s: %s", resp.StatusCode, op, detail),
+		}
+	}
 }
 
 type modelWSConn struct {
