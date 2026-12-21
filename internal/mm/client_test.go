@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1488,5 +1490,155 @@ func TestClientProactiveRateLimitWindowAndAdditionalEndpoints(t *testing.T) {
 	chs, err := client.GetTeamChannels(context.Background(), t1)
 	if err != nil || len(chs) != 1 || chs[0].Id != c1 {
 		t.Fatalf("GetTeamChannels: %+v err=%v", chs, err)
+	}
+}
+
+func TestDialWebSocketForcesHTTP11ALPNOverHTTP2TLSServer(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	userID := mmID("uh2me")
+
+	var (
+		mu             sync.Mutex
+		restProtoMajor int
+		wsProtoMajor   int
+		wsALPN         string
+		helloProtos    [][]string
+	)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4/users/me":
+			mu.Lock()
+			restProtoMajor = r.ProtoMajor
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": userID, "username": "elvin"})
+		case "/api/v4/websocket":
+			mu.Lock()
+			wsProtoMajor = r.ProtoMajor
+			if r.TLS != nil {
+				wsALPN = r.TLS.NegotiatedProtocol
+			}
+			mu.Unlock()
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			var req map[string]any
+			_ = conn.ReadJSON(&req)
+			_ = conn.WriteJSON(map[string]any{"status": "OK", "seq_reply": 1})
+			_ = conn.WriteJSON(map[string]any{
+				"event": "hello",
+				"seq":   0,
+				"data":  map[string]any{"connection_id": "conn-h11-ws"},
+			})
+			time.Sleep(150 * time.Millisecond)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		NextProtos: []string{"h2", "http/1.1"},
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			cp := append([]string(nil), hello.SupportedProtos...)
+			mu.Lock()
+			helloProtos = append(helloProtos, cp)
+			mu.Unlock()
+			return nil, nil
+		},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Case 1: Owned http.Transport with ForceAttemptHTTP2:true and verifySSL=false.
+	client, err := NewClient(srv.URL, "pat-h2-ws", false)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer client.Close()
+
+	tr, ok := client.httpClient.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil {
+		t.Fatalf("expected owned *http.Transport with cloned TLSClientConfig")
+	}
+	if tr.TLSClientConfig == client.tlsConfig {
+		t.Fatalf("http.Transport.TLSClientConfig must be cloned, not shared with Client.tlsConfig")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// REST call negotiates HTTP/2 and mutates transport's TLSClientConfig.NextProtos with "h2".
+	me, err := client.GetMe(ctx)
+	if err != nil || me.Id != userID {
+		t.Fatalf("GetMe over HTTP/2 TLS failed: me=%+v err=%v", me, err)
+	}
+	mu.Lock()
+	gotRestProto := restProtoMajor
+	mu.Unlock()
+	if gotRestProto != 2 {
+		t.Fatalf("expected REST call to use HTTP/2, got HTTP/%d", gotRestProto)
+	}
+	for _, proto := range client.tlsConfig.NextProtos {
+		if proto == "h2" {
+			t.Fatalf("Client.tlsConfig.NextProtos was unexpectedly mutated with h2: %v", client.tlsConfig.NextProtos)
+		}
+	}
+
+	// Simulate an even stronger transport mutation and verify DialWebSocket still negotiates http/1.1.
+	tr.TLSClientConfig.NextProtos = []string{"h2"}
+
+	ws, err := client.DialWebSocket(ctx, "", 0)
+	if err != nil {
+		t.Fatalf("DialWebSocket against HTTP/2 TLS server failed: %v", err)
+	}
+	defer ws.Close()
+
+	select {
+	case ev := <-ws.Events():
+		if ev == nil || ev.EventType() != model.WebsocketEventHello {
+			t.Fatalf("expected hello event, got %+v", ev)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for hello event over WSS")
+	}
+
+	mu.Lock()
+	gotWSProto, gotALPN := wsProtoMajor, wsALPN
+	var lastHello []string
+	if len(helloProtos) > 0 {
+		lastHello = helloProtos[len(helloProtos)-1]
+	}
+	mu.Unlock()
+	if gotWSProto != 1 || gotALPN != "http/1.1" {
+		t.Fatalf("expected WebSocket to negotiate HTTP/1.1 (ALPN http/1.1), got HTTP/%d ALPN=%q", gotWSProto, gotALPN)
+	}
+	if !slices.Equal(lastHello, []string{"http/1.1"}) {
+		t.Fatalf("expected WebSocket ClientHello SupportedProtos=[http/1.1], got %v", lastHello)
+	}
+
+	// Case 2: Injected http.Client whose Transport already carries NextProtos=["h2", "http/1.1"].
+	hc := srv.Client()
+	if htr, ok := hc.Transport.(*http.Transport); ok && htr.TLSClientConfig != nil {
+		htr.TLSClientConfig.NextProtos = []string{"h2", "http/1.1"}
+	}
+	client2, err := NewClient(srv.URL, "pat-h2-ws", true, WithHTTPClient(hc))
+	if err != nil {
+		t.Fatalf("NewClient with injected HTTP/2 client: %v", err)
+	}
+	ws2, err := client2.DialWebSocket(ctx, "", 0)
+	if err != nil {
+		t.Fatalf("DialWebSocket with injected HTTP/2 client failed: %v", err)
+	}
+	defer ws2.Close()
+	select {
+	case ev := <-ws2.Events():
+		if ev == nil || ev.EventType() != model.WebsocketEventHello {
+			t.Fatalf("expected hello event on client2, got %+v", ev)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for hello event on client2")
 	}
 }

@@ -7,7 +7,13 @@ E2E_NET="mattermost-helper-e2e-net"
 
 ensure_image() {
   if [[ "${AGENT_REBUILD:-}" == "1" ]] || ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
-    docker build -t "${IMAGE}" -f "${PROJECT_ROOT}/.agent/Dockerfile" "${PROJECT_ROOT}/.agent"
+    BUILD_ARGS=()
+    for var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+      if [[ -n "${!var:-}" ]]; then
+        BUILD_ARGS+=(--build-arg "${var}")
+      fi
+    done
+    docker build ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} -t "${IMAGE}" -f "${PROJECT_ROOT}/.agent/Dockerfile" "${PROJECT_ROOT}/.agent"
   fi
 }
 
@@ -15,6 +21,7 @@ case "${1:-}" in
   cleanup)
     CONTAINERS="$(
       {
+        docker ps -aq --filter "label=agent.project=mattermost-helper" 2>/dev/null || true
         docker ps -aq --filter "ancestor=mattermost-helper-agent:py3.13" 2>/dev/null || true
         docker ps -aq --filter "ancestor=${IMAGE}" 2>/dev/null || true
         docker ps -aq --filter "name=^/mm-helper-dev-" 2>/dev/null || true
@@ -127,11 +134,41 @@ ensure_image
 
 DOCKER_ARGS=(
   --rm -i --init
+  --label "agent.project=mattermost-helper"
+  --label "agent.ephemeral=true"
   -v "${PROJECT_ROOT}:/workspace"
   -v "mattermost-helper-gomod:/go/pkg/mod"
   -v "mattermost-helper-gobuild:/root/.cache/go-build"
   -w /workspace
+  -e "GIT_CONFIG_COUNT=1"
+  -e "GIT_CONFIG_KEY_0=safe.directory"
+  -e "GIT_CONFIG_VALUE_0=/workspace"
 )
+
+# Forward proxy & Go module env vars by name only (values never appear in argv).
+for var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy GOPROXY GONOSUMDB GOPRIVATE GOINSECURE; do
+  if [[ -n "${!var:-}" ]]; then
+    DOCKER_ARGS+=(-e "${var}")
+  fi
+done
+
+# Mount host CA bundle read-only when explicitly configured or present at the standard Linux/WSL2 path.
+CA_BUNDLE=""
+if [[ -n "${AGENT_CA_BUNDLE:-}" ]]; then
+  if [[ ! -r "${AGENT_CA_BUNDLE}" ]]; then
+    echo "ERROR: AGENT_CA_BUNDLE is not readable: ${AGENT_CA_BUNDLE}" >&2
+    exit 1
+  fi
+  CA_BUNDLE="${AGENT_CA_BUNDLE}"
+elif [[ -r "/etc/ssl/certs/ca-certificates.crt" ]]; then
+  CA_BUNDLE="/etc/ssl/certs/ca-certificates.crt"
+fi
+if [[ -n "${CA_BUNDLE}" ]]; then
+  DOCKER_ARGS+=(
+    -v "${CA_BUNDLE}:/etc/ssl/certs/agent-host-ca.crt:ro"
+    -e "SSL_CERT_FILE=/etc/ssl/certs/agent-host-ca.crt"
+  )
+fi
 
 if [[ -n "${AGENT_PORT:-}" ]]; then
   DOCKER_ARGS+=(-p "127.0.0.1:${AGENT_PORT}:${AGENT_PORT}")
@@ -139,6 +176,8 @@ fi
 
 if [[ -n "${AGENT_NETWORK:-}" ]]; then
   DOCKER_ARGS+=(--network "${AGENT_NETWORK}")
+elif [[ -z "${AGENT_PORT:-}" ]]; then
+  DOCKER_ARGS+=(--network host)
 fi
 
 CONTAINER_NAME="${AGENT_NAME:-}"

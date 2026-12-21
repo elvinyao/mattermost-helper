@@ -16,7 +16,12 @@ const (
 	icoHeaderSize    = 6
 	icoDirEntrySize  = 16
 	icoPayloadOffset = icoHeaderSize + icoDirEntrySize
+
+	designSize = 32.0
+	supersamp  = 4
 )
+
+var appICOSizes = []int{16, 32, 48, 256}
 
 // TrayLabels holds localized strings for the system tray menu and tooltip.
 type TrayLabels struct {
@@ -28,35 +33,94 @@ type TrayLabels struct {
 	Tooltip    string
 }
 
-// RenderICO renders a crisp 32x32 Windows .ico container embedding a 32-bit RGBA PNG.
-// When unreadCount > 0 and quietMode is false, a subtle badge dot is drawn in the top-right
-// corner (#dc2626 red for VIP items, #f59e0b warm amber for normal unread items).
+// RenderAppPNG renders the crisp 4x-supersampled Mattermost Helper application icon
+// (indigo rounded square + bold white inbox mark, no unread badge) as a 32-bit RGBA PNG.
+func RenderAppPNG(size int) []byte {
+	if size <= 0 {
+		size = 256
+	}
+	if size > 1024 {
+		size = 1024
+	}
+	img := renderSupersampledIcon(size, false, false)
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+// RenderAppICO renders a multi-resolution (16/32/48/256px) Windows .ico container
+// suitable for Explorer, taskbar, Alt+Tab, and window titlebar icons.
+func RenderAppICO() []byte {
+	return encodeMultiICO(appICOSizes, func(size int) []byte {
+		return RenderAppPNG(size)
+	})
+}
+
+// RenderICO renders a crisp 32x32 4x-supersampled Windows .ico container embedding a
+// 32-bit RGBA PNG for the system tray. When unreadCount > 0 and quietMode is false,
+// a sharp badge dot is drawn in the top-right corner (#dc2626 red for VIP items,
+// #f59e0b warm amber for normal unread items).
 func RenderICO(unreadCount int, hasVIP bool, quietMode bool) []byte {
-	img := renderIconImage(unreadCount, hasVIP, quietMode)
+	showBadge := unreadCount > 0 && !quietMode
+	img := renderSupersampledIcon(iconSize, showBadge, hasVIP)
 
 	var pngBuf bytes.Buffer
 	// Encoding an in-memory 32x32 NRGBA image to bytes.Buffer cannot fail.
 	_ = png.Encode(&pngBuf, img)
-	pngBytes := pngBuf.Bytes()
+	return encodeICOFromPNGs([]icoFrame{{size: iconSize, png: pngBuf.Bytes()}})
+}
 
-	out := make([]byte, icoPayloadOffset+len(pngBytes))
+type icoFrame struct {
+	size int
+	png  []byte
+}
+
+func encodeMultiICO(sizes []int, render func(size int) []byte) []byte {
+	frames := make([]icoFrame, 0, len(sizes))
+	for _, s := range sizes {
+		frames = append(frames, icoFrame{
+			size: s,
+			png:  render(s),
+		})
+	}
+	return encodeICOFromPNGs(frames)
+}
+
+func encodeICOFromPNGs(frames []icoFrame) []byte {
+	headerLen := icoHeaderSize + len(frames)*icoDirEntrySize
+	totalLen := headerLen
+	for _, f := range frames {
+		totalLen += len(f.png)
+	}
+
+	out := make([]byte, totalLen)
 
 	// ICONDIR (6 bytes)
-	binary.LittleEndian.PutUint16(out[0:2], 0) // Reserved (must be 0)
-	binary.LittleEndian.PutUint16(out[2:4], 1) // Type (1 = ICO)
-	binary.LittleEndian.PutUint16(out[4:6], 1) // Image count (1)
+	binary.LittleEndian.PutUint16(out[0:2], 0)                  // Reserved (must be 0)
+	binary.LittleEndian.PutUint16(out[2:4], 1)                  // Type (1 = ICO)
+	binary.LittleEndian.PutUint16(out[4:6], uint16(len(frames))) // Image count
 
-	// ICONDIRENTRY (16 bytes)
-	out[6] = iconSize // Width (32)
-	out[7] = iconSize // Height (32)
-	out[8] = 0        // Color palette count (0 = >= 8bpp)
-	out[9] = 0        // Reserved
-	binary.LittleEndian.PutUint16(out[10:12], 1)                     // Color planes
-	binary.LittleEndian.PutUint16(out[12:14], 32)                    // Bits per pixel (32-bit RGBA)
-	binary.LittleEndian.PutUint32(out[14:18], uint32(len(pngBytes))) // Image payload size
-	binary.LittleEndian.PutUint32(out[18:22], icoPayloadOffset)      // Offset to PNG payload
+	offset := headerLen
+	for i, f := range frames {
+		entry := out[icoHeaderSize+i*icoDirEntrySize:]
+		dim := byte(f.size)
+		if f.size >= 256 {
+			// Per ICO spec, 0 encodes 256 pixels.
+			dim = 0
+		}
+		entry[0] = dim                                      // Width
+		entry[1] = dim                                      // Height
+		entry[2] = 0                                        // Color palette count (0 = >= 8bpp)
+		entry[3] = 0                                        // Reserved
+		binary.LittleEndian.PutUint16(entry[4:6], 1)        // Color planes
+		binary.LittleEndian.PutUint16(entry[6:8], 32)       // Bits per pixel (32-bit RGBA)
+		binary.LittleEndian.PutUint32(entry[8:12], uint32(len(f.png)))
+		binary.LittleEndian.PutUint32(entry[12:16], uint32(offset))
 
-	copy(out[icoPayloadOffset:], pngBytes)
+		copy(out[offset:], f.png)
+		offset += len(f.png)
+	}
+
 	return out
 }
 
@@ -154,123 +218,182 @@ func normalizeLocale(raw string) string {
 	}
 }
 
-func renderIconImage(unreadCount int, hasVIP bool, quietMode bool) *image.NRGBA {
-	img := image.NewNRGBA(image.Rect(0, 0, iconSize, iconSize))
+// samplePremul holds a premultiplied linear-alpha RGBA sample in [0, 1].
+type samplePremul struct {
+	r, g, b, a float64
+}
 
-	// Base tile: rounded square centered at (15.5, 15.5) with indigo #4f5bd5 fill.
-	const (
-		cx, cy     = 15.5, 15.5
-		tileHalf   = 13.5
-		tileRadius = 6.5
-
-		// Inbox glyph inner rounded box + tray divider polyline.
-		boxHalf    = 8.2
-		boxRadius  = 2.8
-		strokeHalf = 1.05
-	)
-
-	// Inbox divider polyline points (matches the brand Inbox mark in index.html).
-	divider := [][2]float64{
-		{7.3, 17.0},
-		{11.7, 17.0},
-		{13.3, 19.6},
-		{17.7, 19.6},
-		{19.3, 17.0},
-		{23.7, 17.0},
+func overPremul(dst samplePremul, r, g, b, a float64) samplePremul {
+	if a <= 0 {
+		return dst
 	}
+	if a >= 1 {
+		return samplePremul{r: r, g: g, b: b, a: 1}
+	}
+	inv := 1.0 - a
+	return samplePremul{
+		r: r*a + dst.r*inv,
+		g: g*a + dst.g*inv,
+		b: b*a + dst.b*inv,
+		a: a + dst.a*inv,
+	}
+}
 
-	showBadge := unreadCount > 0 && !quietMode
-	const (
-		badgeCX       = 25.5
-		badgeCY       = 6.5
-		badgeR        = 4.6
-		badgeRingR    = 5.8
-	)
-	badgeCol := color.NRGBA{R: 0xf5, G: 0x9e, B: 0x0b, A: 0xff} // Warm amber for normal unread
+// Inbox divider polyline in 32x32 design coordinates (matches the brand Inbox mark).
+var inboxDivider = [][2]float64{
+	{7.6, 17.0},
+	{11.8, 17.0},
+	{13.4, 19.6},
+	{18.6, 19.6},
+	{20.2, 17.0},
+	{24.4, 17.0},
+}
+
+func renderSupersampledIcon(size int, showBadge bool, hasVIP bool) *image.NRGBA {
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+
+	// Scale factor from output pixel space to canonical 32x32 design coordinates.
+	scale := designSize / float64(size)
+	// Subpixel AA smoothing half-width (half of one subpixel in design units).
+	aaHalf := 0.5 * scale / float64(supersamp)
+	invSamples := 1.0 / float64(supersamp*supersamp)
+
+	var badgeR, badgeG, badgeB float64
 	if hasVIP {
-		badgeCol = color.NRGBA{R: 0xdc, G: 0x26, B: 0x26, A: 0xff} // Crisp red for VIP unread
+		// #dc2626 crisp red for VIP unread
+		badgeR, badgeG, badgeB = 0xdc/255.0, 0x26/255.0, 0x26/255.0
+	} else {
+		// #f59e0b warm amber for normal unread
+		badgeR, badgeG, badgeB = 0xf5/255.0, 0x9e/255.0, 0x0b/255.0
 	}
-	white := color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
-	pocketTint := color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0x38}
 
-	for y := 0; y < iconSize; y++ {
-		py := float64(y) + 0.5
-		// Subtle vertical depth around #4f5bd5 (79, 91, 213).
-		t := clamp01((py - 2.0) / 28.0)
-		tileCol := color.NRGBA{
-			R: lerpU8(0x57, 0x47, t),
-			G: lerpU8(0x63, 0x52, t),
-			B: lerpU8(0xde, 0xcc, t),
-			A: 0xff,
-		}
-
-		for x := 0; x < iconSize; x++ {
-			px := float64(x) + 0.5
-			var dst color.NRGBA
-
-			// 1. Indigo rounded-square background.
-			tileDist := sdRoundedBox(px-cx, py-cy, tileHalf, tileHalf, tileRadius)
-			if cov := clamp01(0.5 - tileDist); cov > 0 {
-				c := tileCol
-				c.A = uint8(math.Round(cov * 255))
-				dst = blendOver(dst, c)
-			}
-
-			// 2. Subtle translucent fill inside the lower inbox tray pocket.
-			boxDist := sdRoundedBox(px-cx, py-cy, boxHalf, boxHalf, boxRadius)
-			if insideCov := clamp01(0.5 - boxDist); insideCov > 0 {
-				divY := inboxDividerY(px)
-				if py >= divY {
-					pocketCov := insideCov * clamp01(py-divY+0.5)
-					c := pocketTint
-					c.A = uint8(math.Round(float64(pocketTint.A) * pocketCov))
-					dst = blendOver(dst, c)
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			var acc samplePremul
+			for sy := 0; sy < supersamp; sy++ {
+				py := (float64(y) + (float64(sy)+0.5)/float64(supersamp)) * scale
+				for sx := 0; sx < supersamp; sx++ {
+					px := (float64(x) + (float64(sx)+0.5)/float64(supersamp)) * scale
+					s := sampleIconPoint(px, py, aaHalf, showBadge, badgeR, badgeG, badgeB)
+					acc.r += s.r
+					acc.g += s.g
+					acc.b += s.b
+					acc.a += s.a
 				}
 			}
 
-			// 3. Crisp white inbox rounded-square outline + divider polyline.
-			boxOutlineDist := math.Abs(boxDist) - strokeHalf
-			lineDist := sdPolyline(px, py, divider) - strokeHalf
-			glyphDist := math.Min(boxOutlineDist, lineDist)
-			if cov := clamp01(0.5 - glyphDist); cov > 0 {
-				c := white
-				c.A = uint8(math.Round(cov * 255))
-				dst = blendOver(dst, c)
+			a := clamp01(acc.a * invSamples)
+			if a <= 0 {
+				continue
 			}
+			r := clamp01((acc.r * invSamples) / a)
+			g := clamp01((acc.g * invSamples) / a)
+			b := clamp01((acc.b * invSamples) / a)
 
-			// 4. Optional top-right unread badge dot with subtle separation ring.
-			if showBadge {
-				d := math.Hypot(px-badgeCX, py-badgeCY)
-				if ringCov := clamp01(badgeRingR + 0.5 - d); ringCov > 0 {
-					ring := white
-					ring.A = uint8(math.Round(ringCov * 255))
-					dst = blendOver(dst, ring)
-				}
-				if dotCov := clamp01(badgeR + 0.5 - d); dotCov > 0 {
-					dot := badgeCol
-					dot.A = uint8(math.Round(dotCov * 255))
-					dst = blendOver(dst, dot)
-				}
-			}
-
-			img.SetNRGBA(x, y, dst)
+			img.SetNRGBA(x, y, color.NRGBA{
+				R: uint8(math.Round(r * 255.0)),
+				G: uint8(math.Round(g * 255.0)),
+				B: uint8(math.Round(b * 255.0)),
+				A: uint8(math.Round(a * 255.0)),
+			})
 		}
 	}
 
 	return img
 }
 
+func sampleIconPoint(px, py, aaHalf float64, showBadge bool, badgeR, badgeG, badgeB float64) samplePremul {
+	const (
+		cx, cy     = 16.0, 16.0
+		tileHalf   = 14.0
+		tileRadius = 7.0
+
+		// Bold white inbox rounded-square + tray divider polyline.
+		boxHalf    = 8.4
+		boxRadius  = 2.8
+		strokeHalf = 1.2
+
+		// Top-right unread badge dot + clean white separation ring.
+		badgeCX    = 25.2
+		badgeCY    = 6.8
+		badgeRad   = 4.6
+		badgeRingR = 6.0
+	)
+
+	var dst samplePremul
+
+	// 1. Indigo rounded-square background (#4f5bd5 -> #3e4bc4 subtle diagonal/vertical gradient).
+	tileDist := sdRoundedBox(px-cx, py-cy, tileHalf, tileHalf, tileRadius)
+	if cov := edgeCoverage(tileDist, aaHalf); cov > 0 {
+		t := clamp01(((py-2.0)*0.82 + (px-2.0)*0.18) / 28.0)
+		tr := lerpF64(0x4f/255.0, 0x3e/255.0, t)
+		tg := lerpF64(0x5b/255.0, 0x4b/255.0, t)
+		tb := lerpF64(0xd5/255.0, 0xc4/255.0, t)
+		dst = overPremul(dst, tr, tg, tb, cov)
+
+		// Subtle crisp top inner sheen for polished Fluent/Win11 depth.
+		if tileDist <= 0 && tileDist > -1.35 {
+			rim := clamp01(1.0 - math.Abs(tileDist+0.55)/0.8)
+			topBias := clamp01(1.0 - (py-2.0)/16.0)
+			if sheen := rim * topBias * 0.14 * cov; sheen > 0 {
+				dst = overPremul(dst, 1.0, 1.0, 1.0, sheen)
+			}
+		}
+	}
+
+	// 2. Subtle translucent white fill inside the lower inbox tray pocket.
+	boxDist := sdRoundedBox(px-cx, py-cy, boxHalf, boxHalf, boxRadius)
+	if insideCov := edgeCoverage(boxDist, aaHalf); insideCov > 0 {
+		divY := inboxDividerY(px)
+		if belowCov := edgeCoverage(divY-py, aaHalf); belowCov > 0 {
+			dst = overPremul(dst, 1.0, 1.0, 1.0, 0.22*insideCov*belowCov)
+		}
+	}
+
+	// 3. Bold crisp white inbox rounded-square outline + divider polyline.
+	boxOutlineDist := math.Abs(boxDist) - strokeHalf
+	lineDist := sdPolyline(px, py, inboxDivider) - strokeHalf
+	glyphDist := math.Min(boxOutlineDist, lineDist)
+	if cov := edgeCoverage(glyphDist, aaHalf); cov > 0 {
+		dst = overPremul(dst, 1.0, 1.0, 1.0, cov)
+	}
+
+	// 4. Optional top-right unread badge dot with crisp white separation ring.
+	if showBadge {
+		d := math.Hypot(px-badgeCX, py-badgeCY)
+		if ringCov := edgeCoverage(d-badgeRingR, aaHalf); ringCov > 0 {
+			dst = overPremul(dst, 1.0, 1.0, 1.0, ringCov)
+		}
+		if dotCov := edgeCoverage(d-badgeRad, aaHalf); dotCov > 0 {
+			dst = overPremul(dst, badgeR, badgeG, badgeB, dotCov)
+		}
+	}
+
+	return dst
+}
+
+// edgeCoverage converts signed distance (negative inside, positive outside) into [0, 1] coverage.
+func edgeCoverage(sd, aaHalf float64) float64 {
+	if aaHalf <= 0 {
+		if sd <= 0 {
+			return 1
+		}
+		return 0
+	}
+	return clamp01(0.5 - sd/(2.0*aaHalf))
+}
+
 // inboxDividerY returns the y coordinate of the inbox tray divider polyline at x.
 func inboxDividerY(x float64) float64 {
 	switch {
-	case x <= 11.7:
+	case x <= 11.8:
 		return 17.0
-	case x < 13.3:
-		return 17.0 + (x-11.7)/(13.3-11.7)*(19.6-17.0)
-	case x <= 17.7:
+	case x < 13.4:
+		return 17.0 + (x-11.8)/(13.4-11.8)*(19.6-17.0)
+	case x <= 18.6:
 		return 19.6
-	case x < 19.3:
-		return 19.6 - (x-17.7)/(19.3-17.7)*(19.6-17.0)
+	case x < 20.2:
+		return 19.6 - (x-18.6)/(20.2-18.6)*(19.6-17.0)
 	default:
 		return 17.0
 	}
@@ -309,45 +432,16 @@ func sdSegment(px, py, ax, ay, bx, by float64) float64 {
 	return math.Hypot(pax-bax*h, pay-bay*h)
 }
 
-func blendOver(dst, src color.NRGBA) color.NRGBA {
-	if src.A == 0 {
-		return dst
-	}
-	if src.A == 255 || dst.A == 0 {
-		return src
-	}
-	sa := float64(src.A) / 255.0
-	da := float64(dst.A) / 255.0
-	outA := sa + da*(1-sa)
-	if outA <= 0 {
-		return color.NRGBA{}
-	}
-	blend := func(sc, dc uint8) uint8 {
-		v := (float64(sc)*sa + float64(dc)*da*(1-sa)) / outA
-		return uint8(math.Round(clamp(v, 0, 255)))
-	}
-	return color.NRGBA{
-		R: blend(src.R, dst.R),
-		G: blend(src.G, dst.G),
-		B: blend(src.B, dst.B),
-		A: uint8(math.Round(clamp(outA*255, 0, 255))),
-	}
-}
-
-func lerpU8(a, b uint8, t float64) uint8 {
-	return uint8(math.Round(float64(a) + (float64(b)-float64(a))*t))
+func lerpF64(a, b, t float64) float64 {
+	return a + (b-a)*t
 }
 
 func clamp01(v float64) float64 {
-	return clamp(v, 0, 1)
-}
-
-func clamp(v, lo, hi float64) float64 {
-	if v < lo {
-		return lo
+	if v < 0 {
+		return 0
 	}
-	if v > hi {
-		return hi
+	if v > 1 {
+		return 1
 	}
 	return v
 }

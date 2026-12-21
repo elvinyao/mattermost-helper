@@ -655,6 +655,29 @@ func (e *ActionEngine) ProcessPost(
 	mentions []string,
 	isEdit bool,
 ) (*store.Item, error) {
+	return e.processPost(post, channel, sender, mentions, isEdit, false)
+}
+
+// BackfillPost evaluates a historical Mattermost post during manual/window backfill.
+// To prevent replaying history from reopening done items or inflating unread_count, it skips
+// any post that is already stored in messages OR is not newer than the existing item's last_activity_at.
+func (e *ActionEngine) BackfillPost(
+	post *model.Post,
+	channel *store.Channel,
+	sender Sender,
+	mentions []string,
+) (*store.Item, error) {
+	return e.processPost(post, channel, sender, mentions, false, true)
+}
+
+func (e *ActionEngine) processPost(
+	post *model.Post,
+	channel *store.Channel,
+	sender Sender,
+	mentions []string,
+	isEdit bool,
+	isBackfill bool,
+) (*store.Item, error) {
 	if post == nil {
 		return nil, nil
 	}
@@ -691,6 +714,22 @@ func (e *ActionEngine) ProcessPost(
 	}
 
 	unitKey := UnitKeyForPost(post, channelType, channelID)
+	if isBackfill {
+		seen, err := e.db.HasMessage(postID)
+		if err != nil {
+			return nil, err
+		}
+		if seen {
+			return nil, nil
+		}
+		existing, err := e.db.GetItem(unitKey)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil && createAt <= existing.LastActivityAt {
+			return nil, nil
+		}
+	}
 	senderDisplay := senderDisplayName(&sender, userID)
 
 	// Branch A: My own message -> track thread + unified reply rules (or auto-resolve reply).
@@ -896,6 +935,30 @@ func (e *ActionEngine) ProcessPost(
 	for _, c := range settings.MutedChannels {
 		if t := strings.ToLower(strings.TrimLeft(strings.TrimSpace(c), "#")); t != "" {
 			mutedChannels[t] = struct{}{}
+		}
+	}
+	mutedUsers := make(map[string]struct{}, len(settings.MutedUsers))
+	for _, u := range settings.MutedUsers {
+		if t := strings.ToLower(strings.TrimLeft(strings.TrimSpace(u), "@")); t != "" {
+			mutedUsers[t] = struct{}{}
+		}
+	}
+
+	// Muted users suppress 1:1 DMs only; channel direct @mentions remain captured.
+	if channelType == "D" && len(mutedUsers) > 0 {
+		normSenderUser := strings.ToLower(strings.TrimLeft(strings.TrimSpace(senderUsername), "@"))
+		normUserID := strings.ToLower(strings.TrimSpace(userID))
+		normSenderID := strings.ToLower(strings.TrimSpace(sender.ID))
+		if _, muted := mutedUsers[normSenderUser]; muted {
+			return nil, nil
+		}
+		if _, muted := mutedUsers[normUserID]; muted {
+			return nil, nil
+		}
+		if normSenderID != "" {
+			if _, muted := mutedUsers[normSenderID]; muted {
+				return nil, nil
+			}
 		}
 	}
 
@@ -1448,6 +1511,15 @@ func (e *ActionEngine) RunMaintenanceTick(now int64) (int, error) {
 		return changed, err
 	}
 	changed += n
+
+	if settings.DoneRetentionDays > 0 {
+		doneCutoff := now - int64(settings.DoneRetentionDays)*msPerDay
+		n, err = e.db.PurgeOldDone(doneCutoff)
+		if err != nil {
+			return changed, err
+		}
+		changed += n
+	}
 
 	return changed, nil
 }

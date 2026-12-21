@@ -1,8 +1,9 @@
-APP_NAME   := mattermost-helper
-BIN_NAME   := mm-helper
-VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-DIST_DIR   := dist
-USE_DOCKER ?= 1
+APP_NAME         := mattermost-helper
+BIN_NAME         := mm-helper
+VERSION          ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+DIST_DIR         := dist
+USE_DOCKER       ?= 1
+BUILD_USE_DOCKER ?= 0
 
 PLATFORMS := \
 	windows/amd64 \
@@ -24,8 +25,14 @@ RUN_SH := bash .agent/run.sh sh -lc
 else
 RUN_SH := sh -lc
 endif
+ifeq ($(BUILD_USE_DOCKER),1)
+BUILD_SH := bash .agent/run.sh sh -lc
 else
-RUN_SH := sh -lc
+BUILD_SH := sh -lc
+endif
+else
+RUN_SH   := sh -lc
+BUILD_SH := sh -lc
 endif
 
 .DEFAULT_GOAL := help
@@ -33,12 +40,12 @@ endif
 .PHONY: help build build-all $(BUILD_TARGETS) package-all release $(PACKAGE_TARGETS) test vet e2e clean cleanup
 
 help:
-	@printf "mattermost-helper Makefile (VERSION=%s, USE_DOCKER=%s, IN_DOCKER=%s)\n\n" "$(VERSION)" "$(USE_DOCKER)" "$(IN_DOCKER)"
-	@printf "Build (CGO_ENABLED=0):\n"
+	@printf "mattermost-helper Makefile (VERSION=%s, USE_DOCKER=%s, BUILD_USE_DOCKER=%s, IN_DOCKER=%s)\n\n" "$(VERSION)" "$(USE_DOCKER)" "$(BUILD_USE_DOCKER)" "$(IN_DOCKER)"
+	@printf "Build (CGO_ENABLED=0; runs on host by default, set BUILD_USE_DOCKER=1 for Docker):\n"
 	@printf "  make build                   Build for current OS/arch (override with GOOS=... GOARCH=...)\n"
 	@printf "  make build-all               Build all 6 release targets\n"
-	@printf "  make build-windows-amd64     Windows x64 Wails desktop + tray (.exe + dist/mm-helper-windows-amd64.exe)\n"
-	@printf "  make build-windows-arm64     Windows arm64 Wails desktop + tray (.exe)\n"
+	@printf "  make build-windows-amd64     Windows x64 Wails desktop + tray + icon (.exe + dist/mm-helper-windows-amd64.exe)\n"
+	@printf "  make build-windows-arm64     Windows arm64 Wails desktop + tray + icon (.exe)\n"
 	@printf "  make build-darwin-arm64      macOS Apple Silicon standalone web binary\n"
 	@printf "  make build-darwin-amd64      macOS Intel standalone web binary\n"
 	@printf "  make build-linux-amd64       Linux x64 standalone web binary\n"
@@ -47,24 +54,25 @@ help:
 	@printf "  make package-<os>-<arch>     Build and create dist/%s-<ver>-<os>-<arch>.tar.gz\n" "$(APP_NAME)"
 	@printf "  make package-all             Build & package all 6 platforms + dist/SHA256SUMS.txt\n"
 	@printf "  make release                 Alias for package-all\n\n"
-	@printf "Quality & Cleanup:\n"
+	@printf "Quality & Cleanup (runs in Docker by default, set USE_DOCKER=0 for host):\n"
 	@printf "  make test                    Run unit tests with race detector\n"
-	@printf "  make vet                     Run go vet (default, e2e, and windows desktop tags)\n"
+	@printf "  make vet                     Run go vet (default, e2e, and windows amd64/arm64 desktop tags)\n"
 	@printf "  make e2e                     Run live Mattermost E2E tests (host only; auto-teardown)\n"
 	@printf "  make clean                   Remove %s/\n" "$(DIST_DIR)"
 	@printf "  make cleanup                 Remove temporary Docker containers/networks (host only)\n\n"
 	@printf "Examples:\n"
-	@printf "  make package-all VERSION=v0.2.0\n"
-	@printf "  make build GOOS=darwin GOARCH=arm64 USE_DOCKER=0\n"
+	@printf "  make build-windows-amd64\n"
+	@printf "  make package-all VERSION=v0.3.0 BUILD_USE_DOCKER=1\n"
+	@printf "  bash .agent/run.sh make package-all VERSION=v0.3.0\n"
 
 build:
-	@$(RUN_SH) 'set -e; os="$(GOOS)"; [ -n "$$os" ] || os="$$(go env GOOS)"; arch="$(GOARCH)"; [ -n "$$arch" ] || arch="$$(go env GOARCH)"; if [ "$$os" = "windows" ]; then out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME).exe"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -tags desktop,production -ldflags="-w -s -H windowsgui" -o "$$out" .; else out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME)"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -ldflags="-w -s" -o "$$out" .; fi; echo "Built $$out"'
+	@$(BUILD_SH) 'set -e; os="$(GOOS)"; [ -n "$$os" ] || os="$$(go env GOOS)"; arch="$(GOARCH)"; [ -n "$$arch" ] || arch="$$(go env GOARCH)"; if [ "$$os" = "windows" ]; then out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME).exe"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -tags desktop,production -ldflags="-w -s -H windowsgui" -o "$$out" .; else out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME)"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -ldflags="-w -s" -o "$$out" .; fi; echo "Built $$out"'
 
 build-all: $(BUILD_TARGETS)
 
 $(BUILD_TARGETS): build-%:
 	@echo "==> Building $*"
-	@$(RUN_SH) 'set -e; target="$*"; os="$${target%%-*}"; arch="$${target#*-}"; if [ "$$os" = "windows" ]; then out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME).exe"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -tags desktop,production -ldflags="-w -s -H windowsgui" -o "$$out" .; if [ "$$arch" = "amd64" ]; then cp "$$out" "$(DIST_DIR)/$(BIN_NAME)-windows-amd64.exe"; fi; else out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME)"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -ldflags="-w -s" -o "$$out" .; fi'
+	@$(BUILD_SH) 'set -e; target="$*"; os="$${target%%-*}"; arch="$${target#*-}"; if [ "$$os" = "windows" ]; then out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME).exe"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -tags desktop,production -ldflags="-w -s -H windowsgui" -o "$$out" .; if [ "$$arch" = "amd64" ]; then cp "$$out" "$(DIST_DIR)/$(BIN_NAME)-windows-amd64.exe"; fi; else out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME)"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -ldflags="-w -s" -o "$$out" .; fi'
 
 $(PACKAGE_TARGETS): package-%: build-% $(BUNDLE_FILES)
 	@echo "==> Packaging $(DIST_DIR)/$(APP_NAME)-$(VERSION)-$*.tar.gz"
@@ -80,7 +88,7 @@ test:
 	@$(RUN_SH) 'go test -count=1 -race ./...'
 
 vet:
-	@$(RUN_SH) 'set -e; go vet ./...; go vet -tags e2e ./tests/e2e/...; CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet -tags desktop,production ./...'
+	@$(RUN_SH) 'set -e; go vet ./...; go vet -tags e2e ./tests/e2e/...; CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet -tags desktop,production ./...; CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go vet -tags desktop,production ./...'
 
 e2e:
 ifeq ($(IN_DOCKER),1)

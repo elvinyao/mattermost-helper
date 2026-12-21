@@ -130,6 +130,89 @@ func TestRenderICO_ValidHeaderAndVisualStates(t *testing.T) {
 	}
 }
 
+func TestRenderAppPNG(t *testing.T) {
+	png256 := RenderAppPNG(256)
+	img, err := png.Decode(bytes.NewReader(png256))
+	if err != nil {
+		t.Fatalf("RenderAppPNG(256) failed png.Decode: %v", err)
+	}
+	if b := img.Bounds(); b.Dx() != 256 || b.Dy() != 256 {
+		t.Fatalf("RenderAppPNG(256) bounds = %dx%d, want 256x256", b.Dx(), b.Dy())
+	}
+
+	// Deterministic output.
+	if !bytes.Equal(png256, RenderAppPNG(256)) {
+		t.Fatal("RenderAppPNG is not deterministic")
+	}
+
+	// Corner is transparent, interior is indigo, inbox stroke is pure white.
+	if corner := toNRGBA(img.At(0, 0)); corner.A != 0 {
+		t.Fatalf("256px corner (0,0) alpha = %d, want 0", corner.A)
+	}
+	fill := toNRGBA(img.At(128, 92))
+	if fill.A != 255 || fill.B <= fill.R || fill.B < 180 {
+		t.Fatalf("256px interior (128,92) should be indigo, got %+v", fill)
+	}
+	stroke := toNRGBA(img.At(128, 61))
+	if stroke.A != 255 || stroke.R < 245 || stroke.G < 245 || stroke.B < 245 {
+		t.Fatalf("256px top inbox stroke (128,61) should be crisp white, got %+v", stroke)
+	}
+
+	// Non-positive size defaults safely to 256.
+	if !bytes.Equal(png256, RenderAppPNG(0)) {
+		t.Fatal("RenderAppPNG(0) should default to 256x256")
+	}
+}
+
+func TestRenderAppICO_MultiSizeContainer(t *testing.T) {
+	ico := RenderAppICO()
+	wantSizes := []int{16, 32, 48, 256}
+	minHeader := icoHeaderSize + len(wantSizes)*icoDirEntrySize
+	if len(ico) <= minHeader {
+		t.Fatalf("RenderAppICO too short: %d bytes", len(ico))
+	}
+	if got := binary.LittleEndian.Uint16(ico[0:2]); got != 0 {
+		t.Fatalf("ICONDIR.idReserved = %d, want 0", got)
+	}
+	if got := binary.LittleEndian.Uint16(ico[2:4]); got != 1 {
+		t.Fatalf("ICONDIR.idType = %d, want 1", got)
+	}
+	if got := binary.LittleEndian.Uint16(ico[4:6]); int(got) != len(wantSizes) {
+		t.Fatalf("ICONDIR.idCount = %d, want %d", got, len(wantSizes))
+	}
+
+	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	for i, wantSize := range wantSizes {
+		entry := ico[icoHeaderSize+i*icoDirEntrySize:]
+		wantDim := byte(wantSize)
+		if wantSize == 256 {
+			wantDim = 0
+		}
+		if entry[0] != wantDim || entry[1] != wantDim {
+			t.Fatalf("frame[%d] ICONDIRENTRY dim = %dx%d, want %dx%d", i, entry[0], entry[1], wantDim, wantDim)
+		}
+		if got := binary.LittleEndian.Uint16(entry[6:8]); got != 32 {
+			t.Fatalf("frame[%d] wBitCount = %d, want 32", i, got)
+		}
+		sz := binary.LittleEndian.Uint32(entry[8:12])
+		off := binary.LittleEndian.Uint32(entry[12:16])
+		if int(off+sz) > len(ico) {
+			t.Fatalf("frame[%d] out of bounds: off=%d sz=%d len=%d", i, off, sz, len(ico))
+		}
+		payload := ico[off : off+sz]
+		if !bytes.HasPrefix(payload, pngMagic) {
+			t.Fatalf("frame[%d] missing PNG signature", i)
+		}
+		img, err := png.Decode(bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("frame[%d] png.Decode failed: %v", i, err)
+		}
+		if b := img.Bounds(); b.Dx() != wantSize || b.Dy() != wantSize {
+			t.Fatalf("frame[%d] decoded size = %dx%d, want %dx%d", i, b.Dx(), b.Dy(), wantSize, wantSize)
+		}
+	}
+}
+
 func TestFormatTrayLabels(t *testing.T) {
 	tests := []struct {
 		name       string

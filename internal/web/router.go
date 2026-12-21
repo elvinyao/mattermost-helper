@@ -33,6 +33,7 @@ const (
 	maxRequestBodyBytes = 1 << 20 // 1 MiB
 	maxReplyRunes       = 16000
 	maxBulkRestoreItems = 500
+	maxBackfillHours    = 720
 )
 
 var (
@@ -40,6 +41,8 @@ var (
 	ErrNotFound = syncmgr.ErrNotFound
 	// ErrNotConnected maps to HTTP 409 in item action endpoints.
 	ErrNotConnected = syncmgr.ErrNotConnected
+	// ErrInvalidBackfillHours maps to HTTP 400 in POST /api/sync/backfill.
+	ErrInvalidBackfillHours = syncmgr.ErrInvalidBackfillHours
 
 	errUnsupportedMediaType = errors.New("Content-Type must be application/json")
 )
@@ -55,6 +58,7 @@ type ReplyResult struct {
 // SyncController abstracts internal/sync.Manager for HTTP handlers and tests.
 type SyncController interface {
 	SyncNow(ctx context.Context) (any, error)
+	Backfill(ctx context.Context, hours int) (any, error)
 	Reload(conn config.ResolvedConnection)
 	Status() any
 	ReplyToItem(ctx context.Context, unitKey, text string) (*ReplyResult, error)
@@ -275,6 +279,24 @@ type openURLPayload struct {
 	URL string `json:"url"`
 }
 
+type backfillPayload struct {
+	Hours int `json:"hours"`
+}
+
+type directoryUser struct {
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+}
+
+type directoryChannel struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+	Type        string `json:"type"`
+	TeamName    string `json:"team_name"`
+}
+
 func securityHeadersMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		h := c.Writer.Header()
@@ -447,6 +469,24 @@ func contentTypeForPath(name string, data []byte) string {
 	default:
 		return http.DetectContentType(data)
 	}
+}
+
+func decodeOptionalJSONBody(req *http.Request, dst any) error {
+	if err := checkJSONContentType(req.Header.Get("Content-Type")); err != nil {
+		return err
+	}
+	if req == nil || req.Body == nil {
+		return nil
+	}
+	limited := io.LimitReader(req.Body, maxRequestBodyBytes)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		return err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
 }
 
 func decodeJSONBody(req *http.Request, dst any) error {
@@ -624,6 +664,33 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			"cleared":       cleared,
 			"cleared_items": fyiItems,
 			"counts":        counts,
+		})
+	})
+
+	api.POST("/items/bulk-clear-done", func(c *gin.Context) {
+		if ctErr := checkJSONContentType(c.GetHeader("Content-Type")); ctErr != nil {
+			writeDecodeError(c, ctErr)
+			return
+		}
+		deleted, clearErr := cfg.DB.BulkClearDone()
+		if clearErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": clearErr.Error()})
+			return
+		}
+		if deleted > 0 {
+			broadcaster.Publish(map[string]any{
+				"type":   "refresh",
+				"reason": "bulk_clear_done",
+			})
+		}
+		counts, countErr := cfg.DB.CountsByState()
+		if countErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": countErr.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"deleted": deleted,
+			"counts":  counts,
 		})
 	})
 
@@ -1068,6 +1135,121 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			"ok":     true,
 			"result": result,
 			"sync":   status,
+		})
+	})
+
+	// Historical backfill trigger
+	api.POST("/sync/backfill", func(c *gin.Context) {
+		var payload backfillPayload
+		if decErr := decodeOptionalJSONBody(c.Request, &payload); decErr != nil {
+			writeDecodeError(c, decErr)
+			return
+		}
+		if payload.Hours < 0 || payload.Hours > maxBackfillHours {
+			msg := fmt.Sprintf("hours must be between 0 and %d", maxBackfillHours)
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error":  msg,
+				"detail": msg,
+				"code":   "invalid_backfill_hours",
+			})
+			return
+		}
+		if cfg.Sync == nil {
+			c.JSON(http.StatusConflict, gin.H{
+				"error":  ErrNotConnected.Error(),
+				"detail": ErrNotConnected.Error(),
+				"code":   "not_connected",
+			})
+			return
+		}
+
+		res, bfErr := cfg.Sync.Backfill(c.Request.Context(), payload.Hours)
+		if bfErr != nil {
+			var authErr *mm.AuthError
+			switch {
+			case errors.Is(bfErr, syncmgr.ErrInvalidBackfillHours):
+				c.JSON(http.StatusBadRequest, gin.H{
+					"error":  bfErr.Error(),
+					"detail": bfErr.Error(),
+					"code":   "invalid_backfill_hours",
+				})
+			case errors.Is(bfErr, syncmgr.ErrNotConnected):
+				c.JSON(http.StatusConflict, gin.H{
+					"error":  bfErr.Error(),
+					"detail": bfErr.Error(),
+					"code":   "not_connected",
+				})
+			case errors.As(bfErr, &authErr):
+				c.JSON(http.StatusUnauthorized, gin.H{
+					"error":  authErr.Error(),
+					"detail": authErr.Error(),
+					"code":   "auth_error",
+				})
+			default:
+				c.JSON(http.StatusBadGateway, gin.H{
+					"error":  bfErr.Error(),
+					"detail": bfErr.Error(),
+				})
+			}
+			return
+		}
+
+		status := syncStatus()
+		broadcaster.Publish(map[string]any{
+			"type":   "refresh",
+			"reason": "backfill",
+			"sync":   status,
+		})
+		c.JSON(http.StatusOK, gin.H{
+			"ok":     true,
+			"result": res,
+			"sync":   status,
+		})
+	})
+
+	// Cached users & public/private channels for Settings autocomplete
+	api.GET("/directory", func(c *gin.Context) {
+		users, uErr := cfg.DB.ListUsers()
+		if uErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": uErr.Error()})
+			return
+		}
+		channels, chErr := cfg.DB.ListChannels()
+		if chErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": chErr.Error()})
+			return
+		}
+
+		dirUsers := make([]directoryUser, 0, len(users))
+		for _, u := range users {
+			if strings.TrimSpace(u.Username) == "" {
+				continue
+			}
+			dirUsers = append(dirUsers, directoryUser{
+				ID:          u.ID,
+				Username:    u.Username,
+				DisplayName: u.DisplayName,
+			})
+		}
+
+		dirChannels := make([]directoryChannel, 0, len(channels))
+		for _, ch := range channels {
+			chType := strings.ToUpper(strings.TrimSpace(ch.Type))
+			if chType == "D" || chType == "G" {
+				continue
+			}
+			dirChannels = append(dirChannels, directoryChannel{
+				ID:          ch.ID,
+				Name:        ch.Name,
+				DisplayName: ch.DisplayName,
+				Type:        ch.Type,
+				TeamName:    ch.TeamName,
+			})
+		}
+
+		c.JSON(http.StatusOK, gin.H{
+			"users":    dirUsers,
+			"channels": dirChannels,
 		})
 	})
 

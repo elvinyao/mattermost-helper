@@ -16,15 +16,19 @@ import (
 )
 
 const (
-	DefaultHost               = "127.0.0.1"
-	DefaultPort               = 8787
-	DefaultWaitingTimeoutHrs  = 24
-	DefaultFYIAutoArchiveDays = 3
-	DefaultSnoozeHrs          = 4
+	DefaultHost                 = "127.0.0.1"
+	DefaultPort                 = 8787
+	DefaultWaitingTimeoutHrs    = 24
+	DefaultFYIAutoArchiveDays   = 3
+	DefaultSnoozeHrs            = 4
+	DefaultInitialLookbackHours = 72
+	DefaultDoneRetentionDays    = 30
 
-	maxWaitingTimeoutHrs  = 24 * 90 // 2160
-	maxFYIAutoArchiveDays = 365
-	maxSnoozeHrs          = 24 * 30 // 720
+	maxWaitingTimeoutHrs    = 24 * 90 // 2160
+	maxFYIAutoArchiveDays   = 365
+	maxSnoozeHrs            = 24 * 30 // 720
+	maxInitialLookbackHours = 720
+	maxDoneRetentionDays    = 3650
 )
 
 var (
@@ -623,12 +627,16 @@ type UserSettings struct {
 	VIPUsers             []string    `json:"vip_users"`
 	VIPChannels          []string    `json:"vip_channels"`
 	MutedChannels        []string    `json:"muted_channels"`
+	MutedUsers           []string    `json:"muted_users"`
 	IgnoreBots           bool        `json:"ignore_bots"`
 	Keywords             []string    `json:"keywords"`
 	PoliteClosings       []string    `json:"polite_closings"`
 	WaitingTimeoutHours  int         `json:"waiting_timeout_hours"`
 	FYIAutoArchiveDays   int         `json:"fyi_auto_archive_days"`
 	DefaultSnoozeHours   int         `json:"default_snooze_hours"`
+	InitialLookbackHours int         `json:"initial_lookback_hours"`
+	DoneRetentionDays    int         `json:"done_retention_days"`
+	NotificationsEnabled bool        `json:"notifications_enabled"`
 	Language             string      `json:"language"`
 }
 
@@ -642,13 +650,17 @@ func DefaultUserSettings() UserSettings {
 		VIPUsers:             []string{},
 		VIPChannels:          []string{},
 		MutedChannels:        []string{},
+		MutedUsers:           []string{},
 		IgnoreBots:           true,
 		Keywords:             []string{},
 		PoliteClosings:       closings,
 		WaitingTimeoutHours:  DefaultWaitingTimeoutHrs,
 		FYIAutoArchiveDays:   DefaultFYIAutoArchiveDays,
 		DefaultSnoozeHours:   DefaultSnoozeHrs,
-		Language:             "",
+		InitialLookbackHours: DefaultInitialLookbackHours,
+		DoneRetentionDays:    DefaultDoneRetentionDays,
+		NotificationsEnabled: true,
+		Language:             "ja",
 	}
 }
 
@@ -682,6 +694,12 @@ func (u UserSettings) Validate() (UserSettings, error) {
 	if u.DefaultSnoozeHours < 1 || u.DefaultSnoozeHours > maxSnoozeHrs {
 		return UserSettings{}, fmt.Errorf("default_snooze_hours must be between 1 and %d", maxSnoozeHrs)
 	}
+	if u.InitialLookbackHours < 1 || u.InitialLookbackHours > maxInitialLookbackHours {
+		return UserSettings{}, fmt.Errorf("initial_lookback_hours must be between 1 and %d", maxInitialLookbackHours)
+	}
+	if u.DoneRetentionDays < 0 || u.DoneRetentionDays > maxDoneRetentionDays {
+		return UserSettings{}, fmt.Errorf("done_retention_days must be between 0 and %d", maxDoneRetentionDays)
+	}
 
 	lang := strings.ToLower(strings.TrimSpace(u.Language))
 	if !slices.Contains(ValidLanguages, lang) {
@@ -694,12 +712,16 @@ func (u UserSettings) Validate() (UserSettings, error) {
 		VIPUsers:             cleanStringList(u.VIPUsers),
 		VIPChannels:          cleanStringList(u.VIPChannels),
 		MutedChannels:        cleanStringList(u.MutedChannels),
+		MutedUsers:           cleanStringList(u.MutedUsers),
 		IgnoreBots:           u.IgnoreBots,
 		Keywords:             cleanStringList(u.Keywords),
 		PoliteClosings:       cleanStringList(u.PoliteClosings),
 		WaitingTimeoutHours:  u.WaitingTimeoutHours,
 		FYIAutoArchiveDays:   u.FYIAutoArchiveDays,
 		DefaultSnoozeHours:   u.DefaultSnoozeHours,
+		InitialLookbackHours: u.InitialLookbackHours,
+		DoneRetentionDays:    u.DoneRetentionDays,
+		NotificationsEnabled: u.NotificationsEnabled,
 		Language:             lang,
 	}, nil
 }

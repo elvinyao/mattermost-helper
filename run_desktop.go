@@ -79,6 +79,9 @@ func runUI(opts uiOptions) error {
 		OnSync: opts.SyncNow,
 		OnQuit: quitApp,
 	})
+	if opts.SetDesktopHooks != nil {
+		opts.SetDesktopHooks(showWindow, tray.IsQuiet)
+	}
 
 	refreshTray := func() {
 		if opts.FetchTray == nil || !tray.Enabled() {

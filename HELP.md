@@ -1,138 +1,182 @@
-# Mattermost Helper 使用手册 (End-User Guide / ユーザーガイド)
+# Mattermost Helper ユーザーガイド (End-User Guide / 使用手册)
 
-本地优先的 Mattermost 行动收件箱：将私信、@提及、讨论串回复、广播和自定义规则统一收口为 6 个键盘驱动视图。
+ローカルファーストの Mattermost アクション受信箱。DM・`@メンション`・スレッド返信・全体通知・絵文字リアクション・返信キーワードをキーボード操作中心の **4+2 ビュー** に統合します（初期表示言語：**日本語**、`設定 → システム` から **日本語 / English / 中文** を即時切替可能）。
 
-> **Quick Start (EN):** Windows: double-click `mm-helper.exe`. macOS/Linux: run `./mm-helper` and open `http://127.0.0.1:8787`. Click the top-left status badge (or **Settings → System**) to switch language (`日本語 / EN / 中文`) and enter your Mattermost URL + PAT, or run with `--demo` to preview offline.
+> **Quick Start (EN):** Windows: double-click `mm-helper.exe`. macOS/Linux: run `./mm-helper` and open `http://127.0.0.1:8787`. Open **Settings → System** (or click the top-left status badge) to switch language (`日本語 / English / 中文`) and enter your Mattermost URL + PAT, or pass `--demo` to preview offline.
 >
-> **クイックスタート (JA):** Windows は `mm-helper.exe` をダブルクリック、macOS/Linux は `./mm-helper` を実行して `http://127.0.0.1:8787` を開きます。左上のステータスバッジ（または **設定 → システム**）から言語切替と Mattermost URL / PAT の設定ができます。`--demo` でオフライン体験も可能です。
+> **快速上手 (ZH):** Windows 直接双击 `mm-helper.exe`，macOS/Linux 运行 `./mm-helper` 后访问 `http://127.0.0.1:8787`。点击左上角状态徽章（或 **設定 → システム**）可切换语言（`日本語 / English / 中文`）并填入 Mattermost 服务器地址与 PAT；也可加 `--demo` 离线体验。
 
 ---
 
-## 1. 启动方式 / Launching
+## 1. 起動方法 / Launching / 启动方式
 
 ### Windows (`mm-helper.exe`)
 
-- 直接双击 `mm-helper.exe` 启动 **Wails v2 桌面窗口 + Windows 系统托盘**（基于系统内置 WebView2，无需安装额外运行库）。
-- 点击窗口关闭按钮会自动最小化到系统托盘，后台保持实时 WebSocket 监听：
-  - **左键托盘图标**：恢复主窗口
-  - **右键托盘图标**：立即同步 (`Sync Now` / `今すぐ同期`)、静音模式 (`Quiet Mode` / `サイレントモード`，隐藏未读红点)、退出 (`Quit` / `終了`)
-- 支持命令行参数（在 PowerShell / CMD 中运行）：
+- `mm-helper.exe` をダブルクリックすると、**Wails v2 デスクトップウィンドウ**（WebView2 標準内蔵・追加ランタイム不要）と **Windows システムトレイ** が起動します。
+- タスクバー・タイトルバー・エクスプローラー・通知エリアには高解像度アプリアイコンが組み込まれています。
+- ウィンドウの閉じるボタン（`×`）を押すとシステムトレイに格納され、バックグラウンドで WebSocket 監視を継続します：
+  - **トレイ左クリック**：メインウィンドウを復元・最前面表示
+  - **トレイ右クリック**：ステータス確認、ウィンドウを開く、今すぐ同期 (`Sync Now`)、**サイレントモード** (`Quiet Mode` — 未読バッジとデスクトップ通知を一時抑制)、終了 (`Quit`)
+- **Windows ネイティブ デスクトップ通知**：ライブ受信した要返信メッセージ（DM / `@メンション` / 注目アイテム等）を Windows 通知バナー（アクションセンター）で表示します。バナーをクリックするとメインウィンドウを復元します。`設定 → システム → デスクトップ通知` とトレイの `サイレントモード` の両方を尊重します。
+- PowerShell / CMD からの起動オプション：
 
 ```powershell
-.\mm-helper.exe --demo                  # 离线演示模式（内置多语言示例数据，零网络请求）
-.\mm-helper.exe --headless              # 无桌面窗口，仅启动本地 Web 服务
-.\mm-helper.exe --port 8787             # 指定本地监听端口（桌面模式默认自动分配空闲端口）
-.\mm-helper.exe --data-dir D:\mm-data   # 指定本地数据与配置目录
+.\mm-helper.exe --demo                  # オフラインデモ（多言語サンプルデータ・通信ゼロ）
+.\mm-helper.exe --headless              # ウィンドウなしでローカル Web サーバーのみ起動
+.\mm-helper.exe --port 8787             # 待ち受けポート指定（通常デスクトップ起動時は空きポート自動選択）
+.\mm-helper.exe --data-dir D:\mm-data   # ローカル DB・設定・ログ保存先を指定
 ```
 
 ### macOS / Linux (`./mm-helper`)
 
-解压后在终端中运行，然后在浏览器打开 `http://127.0.0.1:8787`：
+展開後、ターミナルで実行し、ブラウザで `http://127.0.0.1:8787` を開きます：
 
 ```bash
-./mm-helper                             # 默认监听 http://127.0.0.1:8787
-./mm-helper --demo                      # 离线演示模式
+./mm-helper                             # 既定: http://127.0.0.1:8787
+./mm-helper --demo                      # オフラインデモ
 ./mm-helper --port 9090 --data-dir ./my-data
 ```
 
-- **macOS Gatekeeper 提示无法打开时**，先移除隔离属性再运行：
+- **macOS Gatekeeper で開けない場合**、隔離属性を解除してから実行してください：
 
 ```bash
 xattr -d com.apple.quarantine ./mm-helper
 ```
 
-常用 CLI 参数：`--demo`、`--headless`（仅 Windows 桌面版）、`--host`（默认 `127.0.0.1`）、`--port`（默认 `8787`）、`--data-dir`（默认程序同目录 `data/`）。
+主な CLI フラグ：`--demo`、`--headless`（Windows デスクトップ版）、`--host`（既定 `127.0.0.1`）、`--port`（既定 `8787`）、`--data-dir`（既定は実行ファイル横の `data/`）。
 
 ---
 
-## 2. 配置连接与语言 / Configuration
+## 2. 接続設定と `.env` / Connection Setup
 
-### 方式 A：界面配置（推荐 / Recommended）
+### 方法 A：画面から設定（推奨 / Recommended）
 
-1. 在 Mattermost 网页/客户端中生成 **Personal Access Token (PAT)**：`Profile → Security → Personal Access Tokens → Create Token`（如未开启，请联系管理员在 System Console 启用）。
-2. 启动本程序后，点击左上角状态徽章，或打开 **设置 → 系统设置** (`Settings → System` / `設定 → システム`)：
-   - 切换界面语言：**日本語 / EN / 中文**（实时生效并自动保存）
-   - 填入 **服务器地址 (`MM_URL`)** 与 **Personal Access Token (`PAT`)** 并保存
-3. 凭据以 `0600` 权限保存在本地 `data/connection.json` 中，保存后立即热重载连接，无需重启程序。
+1. Mattermost で **Personal Access Token (PAT)** を発行：`Profile → Security → Personal Access Tokens → Create Token`（項目が無い場合は管理者に System Console での有効化を依頼してください）。
+2. アプリ左上のステータスバッジ、または **設定 → システム** (`Settings → System` / `设置 → 系统设置`) を開きます：
+   - **表示言語** ドロップダウンから `日本語` / `English` / `中文` を選択（即時反映）
+   - **サーバー URL (`MM_URL`)** と **Personal Access Token (`PAT`)** を入力して保存
+3. 認証情報は `0600` 権限で `data/connection.json` に保存され、再起動なしで即座に接続が反映されます。
 
-### 方式 B：`.env` 文件配置（适合代理 / 证书 / 固定参数）
+### 方法 B：`.env` ファイル（企業プロキシ・社内 CA 証明書向け）
 
-将压缩包内附带的 `.env.example` 复制为程序同目录下的 `.env` 并按需修改（若同时在界面「系统设置」中保存过连接，界面配置优先于 `.env`）：
+同梱の `.env.example` を実行ファイルと同じディレクトリの `.env` にコピーして編集します（画面側で保存済みの接続設定がある場合は画面側が優先されます）：
 
-| 变量 | 说明 | 示例 |
+| 環境変数 | 説明 | 例 |
 | --- | --- | --- |
-| `MM_URL` | Mattermost 服务器地址 | `https://mattermost.example.com` |
+| `MM_URL` | Mattermost サーバー URL | `https://mattermost.example.com` |
 | `MM_TOKEN` | Personal Access Token | `your-pat-token` |
-| `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | 企业代理设置（Go HTTP/WebSocket 客户端自动识别） | `http://proxy.internal:8080` |
-| `SSL_CERT_FILE` | 内网自签 CA 根证书路径（PEM） | `/etc/ssl/certs/corp-ca.pem` |
-| `MM_VERIFY_SSL` | 是否校验 TLS 证书（默认 `true`，仅最后手段设为 `false`） | `true` |
-| `MM_HOST` / `MM_PORT` | 监听地址与端口（默认 `127.0.0.1:8787`） | `8787` |
-| `MM_DATA_DIR` | 本地数据库与配置目录（默认 `./data`） | `./data` |
-| `MM_DEMO` | 设为 `1`/`true` 启动离线演示模式 | `0` |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | 企業プロキシ（HTTP/WebSocket 通信で自動利用） | `http://proxy.internal:8080` |
+| `SSL_CERT_FILE` | 社内自己署名 CA ルート証明書（PEM） | `/etc/ssl/certs/corp-ca.pem` |
+| `MM_VERIFY_SSL` | TLS 証明書検証（既定 `true`、最終手段のみ `false`） | `true` |
+| `MM_HOST` / `MM_PORT` | ローカル待ち受けアドレス・ポート（既定 `127.0.0.1:8787`） | `8787` |
+| `MM_DATA_DIR` | ローカル DB・設定・エラーログ保存ディレクトリ | `./data` |
+| `MM_DEMO` | `1` / `true` でオフラインデモ起動 | `0` |
 
 ---
 
-## 3. 核心工作流 / Core Workflows
+## 3. コアワークフロー / Core Workflows
 
-### 6 个收件箱状态 (Inbox States)
+### 4+2 受信箱ビュー (Inbox Views)
 
-| # | 中文 | English | 日本語 | 用途 |
+サイドバーは日常処理の **主要 4 ビュー** と補助の **2 ビュー** に整理されています：
+
+| # | 日本語 | English | 中文 | 役割 |
 | --- | --- | --- | --- | --- |
-| `1` | **待回复** | Reply | 要返信 | 私信、@提及、已参与讨论串的新回复 |
-| `2` | **任务** | Tasks | タスク | 需要持续处理的事项（回复消息后不会自动关闭） |
-| `3` | **等待对方** | Waiting | 返信待ち | 等待他人答复；超过设定超时时间自动标橙提醒 |
-| `4` | **仅知悉** | FYI | 共有 | `@all`/`@channel`/`@here` 广播通知，支持一键清空与自动归档 |
-| `5` | **已延后** | Snoozed | スヌーズ | 暂时隐藏（`+2h` / `+4h` / 明早 9:00），到点自动回到原列表 |
-| `6` | **已完成** | Done | 完了 | 已回复闭环或手动归档的消息 |
+| `1` | **要返信** | Reply | 待回复 | DM、`@メンション`、参加スレッドへの新着返信 |
+| `2` | **タスク** | Tasks | 任务 | 継続対応する作業（返信しても自動完了になりません） |
+| `3` | **返信待ち** | Waiting | 等待对方 | 相手の返答待ち。設定時間超過で自動ハイライト |
+| `4` | **共有** | FYI | 仅知悉 | `@all` / `@channel` / `@here` 全体通知。一括クリア・自動アーカイブ対応 |
+| — | *区切り線* | *Divider* | *分割线* | — |
+| `5` | **スヌーズ** | Snoozed | 已延后 | 一時非表示（`+2h` / `+4h` / 翌朝 9:00）。期限到達で自動復帰 |
+| `6` | **完了** | Done | 已完成 | 対応済み・アーカイブ済み。保持期間経過で自動整理、または **完了をすべて削除** で一括削除可能 |
 
-### 统一触发规则 (Trigger Rules)
+### 主な操作
 
-在 Mattermost 给消息贴 **Emoji 反应**，**或**在自己的回复中包含**关键词 / 行内 `:emoji:`**（无论在 Mattermost 还是本程序内回复），均可自动流转卡片。可在 **设置 → 触发规则** 中自定义：
+- **外部ブラウザで開く (`o`)**：詳細ドロワーや一覧行の **ブラウザで開く ↗** (`Open in browser ↗` / `网页打开 ↗`) から、Mattermost の該当メッセージパーマリンクを既定の外部ブラウザで直接開きます。
+- **直接返信 & スレッド全件読み込み**：右ドロワーで `⌘/Ctrl + Enter` を押すと Mattermost へ直接送信します（自動リトライなし・二重送信防止）。入力中はトリガールールの一致プレビューをリアルタイム表示し、**スレッド全体を読み込む** で過去履歴をオンデマンド取得できます。
+- **タスク期限・インライン絞込・5秒元に戻す (`z`)**：タスクには `今日 / 明日 / 今週`・日付指定ができ、期限切れ優先で並びます。`#チャンネル` や `タグ` チップをクリックして即座に絞り込み、単体変更や「共有」一括クリアは 5 秒間 `z` で取り消せます。
+- **完了の一括削除 (`完了をすべて削除` / `Clear done` / `清空已完成`)**：`完了` ビュー上部のボタンから確認モーダル経由でローカルの完了アイテムを全件削除します（メモ・タグ・期限付きも含めて完全に削除・元に戻せません）。
 
-| Emoji（反应或行内 `:emoji:`） | 回复关键词（满足任一即可） | 默认动作 |
+---
+
+## 4. 設定ガイド（4 タブ全項目） / Settings Reference
+
+画面左下の **設定** (`Settings` / `设置`) は 4 つのタブに分かれています。ユーザー・チャンネル入力欄は同期済みディレクトリ (`GET /api/directory`) からの **ライブ補完候補** に対応しています（`↑` / `↓` / `Enter` で選択、`Esc` で候補を閉じる、手入力も可）。
+
+### タブ 1：`トリガー` (`Triggers` / `触发规则`)
+
+Mattermost 上での **自分の絵文字リアクション**、または **自分の返信文中のキーワード／`:emoji:`** に反応してカードの状態を自動遷移します。
+
+| 項目 | 説明 | 既定例 |
 | --- | --- | --- |
-| `:pushpin:` | `我看下`、`確認します` | 转为 **任务** (`task`) |
-| `:hourglass_flowing_sand:` | `麻烦确认`、`お願いします` | 移至 **等待对方** (`waiting`) |
-| `:alarm_clock:` | `明天再看`、`明日確認` | **延后** 4 小时 (`snooze`) |
-| `:white_check_mark:` | — | 标为 **已完成** (`done`) |
+| **絵文字 (`emoji`)** | リアクションまたは返信内 `:emoji:` 名 | `pushpin`, `hourglass_flowing_sand`, `alarm_clock`, `white_check_mark` |
+| **返信キーワード (`reply_keywords`)** | 自分の返信に含まれるといずれか一致で発動 | `確認します` / `我看下` → タスク、`お願いします` / `麻烦确认` → 返信待ち、`明日確認` / `明天再看` → スヌーズ |
+| **アクション (`action`)** | 遷移先：`task` / `waiting` / `snooze` / `done` / `reply` / `fyi` / `ignore` | 各ルール参照 |
+| **タグ / 優先度 / スヌーズ時間** | 自動付与するタグ、優先度（`vip` / `normal`）、延後時間 | 任意 |
+| **自分の新規投稿も「返信待ち」で追跡 (`track_outgoing_waiting`)** | チャンネルへの新規投稿が `waiting` ルールに一致した際、自動で返信待ちカードを作成 | オン (`true`) |
 
-- **主动发帖自动追踪**：默认开启「主动发帖命中『等待对方』时自动追踪」——在频道发起新消息并命中 `Waiting` 规则时，会自动创建「等待对方」卡片。
-- **回复框实时预览**：在详情抽屉输入回复时，若内容命中规则会即时显示提示（如 `命中「我看下」→ 转为任务`）。
+### タブ 2：`注目` (`Focus` / `重点关注`)
 
-### 高效操作要点
+見逃したくない相手・チャンネル・話題を優先表示（VIP バッジ・通知強化）にします。
 
-- **直接回复与完整讨论串**：在右侧详情抽屉按 `⌘/Ctrl + Enter` 直接发送到 Mattermost 原对话（内置零重试防重复发送保护）；点击 **加载完整讨论串** (`Load full thread` / `スレッド全体を読み込む`) 可按需拉取完整历史消息。
-- **任务截止日期**：在任务详情中一键选择 **今天 / 明天 / 本周** 或自定义日期，任务列表按「已逾期优先 → 截止日期」自动排序。
-- **内联筛选与搜索**：点击列表或抽屉中的 `#频道` 或 `标签` 芯片即可即时筛选，按 `/` 快速全文搜索。
-- **5 秒一键撤销**：单条状态切换或批量清空「仅知悉」后，底部提示栏支持 5 秒内点击撤销或按 `z` 恢复。
+| 項目 | 設定キー | 説明 |
+| --- | --- | --- |
+| **注目ユーザー** | `vip_users` | 指定ユーザー（補完対応）からのメッセージを VIP 扱いで強調表示 |
+| **注目チャンネル** | `vip_channels` | 指定チャンネル（補完対応）の重要投稿を強調表示 |
+| **注目キーワード** | `keywords` | **他人のメッセージ**に一致した場合に自動キャッチ（自分の返信に反応する「トリガー」とは別） |
+
+### タブ 3：`ミュート` (`Mute` / `忽略与静音`)
+
+ノイズを減らしたいチャンネル・DM・Bot・定型あいさつを制御します。
+
+| 項目 | 設定キー | 説明 |
+| --- | --- | --- |
+| **ミュートチャンネル** | `muted_channels` | 指定チャンネル（補完対応）の全体通知・通常投稿を除外（※直接 `@メンション` は届きます） |
+| **ミュート DM（個人）** | `muted_users` | 指定ユーザー（補完対応）との **1 対 1 DM を無視**（※チャンネル内での直接 `@メンション` は届きます） |
+| **Bot メッセージを無視** | `ignore_bots` | Webhook や Bot アカウントからの自動投稿を受信箱に入れない（既定オン） |
+| **定型あいさつ（再通知しない）** | `polite_closings` | 「ありがとうございます」「了解です」「收到」「thanks」等の短い締めの挨拶で完了済みスレッドが再オープンしないようにします |
+
+### タブ 4：`システム` (`System` / `系统设置`)
+
+| 項目 | 設定キー | 説明 |
+| --- | --- | --- |
+| **表示言語** | `language` | ドロップダウンで `日本語`（既定）/ `English` / `中文` を即時切替・保存 |
+| **Mattermost 接続** | `connection.json` | サーバー URL・PAT（マスク表示／クリア可）・TLS 証明書検証・設定元表示 |
+| **デスクトップ通知** | `notifications_enabled` | Windows ネイティブ通知バナーの有効／無効（既定オン。トレイのサイレントモード時は自動で抑制） |
+| **同期範囲（時間）＋「今すぐ補完」** | `initial_lookback_hours` | 初回同期・手動補完の遡及範囲（`1–720` 時間、既定 `72` 時間）。横の **今すぐ補完** (`Backfill`) ボタンで入力中の時間ぶんの履歴を即座に再取得できます。既に保存済みの投稿や既存アイテムより古い投稿は安全にスキップするため、完了済みカードが再オープンしたり未読数が重複加算されたりしません |
+| **完了の保持日数** | `done_retention_days` | 完了カードの自動削除までの日数（`0–3650` 日、既定 `30` 日、`0` で無期限保持）。自動削除は **メモ・タグ・期限が設定されていない** 完了カードのみを対象にし、記録付きカードは保護されます |
+| **返信待ち期限（時間）** | `waiting_timeout_hours` | 返信待ちが期限超過ハイライトされるまでの時間（既定 `24` 時間） |
+| **共有自動アーカイブ（日）** | `fyi_auto_archive_days` | 共有（FYI）を自動で完了へ移す日数（既定 `3` 日） |
+| **既定スヌーズ（時間）** | `default_snooze_hours` | `s` キーや標準スヌーズの既定時間（既定 `4` 時間） |
 
 ---
 
-## 4. 键盘快捷键 / Keyboard Shortcuts
+## 5. キーボードショートカット / Keyboard Shortcuts / 快捷键
 
-| 按键 | 中文 | English | 日本語 |
+| キー | 日本語 | English | 中文 |
 | --- | --- | --- | --- |
-| `j` / `k` 或 `↑` / `↓` | 上下选择 | Navigate up / down | 上下に移動 |
-| `Enter` | 查看详情 | Open details | 詳細を開く |
-| `o` | 在 Mattermost 打开 | Open in Mattermost | Mattermost で開く |
-| `t` | 转为任务 | Move to Tasks | タスクにする |
-| `w` | 标为等待对方 | Mark as Waiting | 返信待ちにする |
-| `s` | 延后提醒（默认时长） | Snooze | スヌーズ |
-| `e` | 标为已完成 | Mark as Done | 完了にする |
-| `z` | 撤销上次操作（5 秒内） | Undo (within 5s) | 元に戻す (5秒以内) |
-| `⌘/Ctrl + Enter` | 发送回复 / 保存私密备注 | Send reply / Save note | 返信送信・メモ保存 |
-| `/` | 聚焦搜索框 | Focus search | 検索にフォーカス |
-| `1` – `6` | 切换 6 个收件箱视图 | Switch inbox views | ビューを切り替え |
-| `?` | 打开用法与快捷键弹窗 | Open guide & shortcuts | 使い方とショートカット |
-| `Esc` | 关闭弹窗、搜索或详情面板 | Close modal / drawer | パネルを閉じる |
+| `j` / `k` または `↑` / `↓` | 上下に移動 | Navigate up / down | 上下选择 |
+| `Enter` | 詳細を開く | Open details | 查看详情 |
+| `o` | ブラウザで開く | Open in browser | 网页打开 |
+| `t` | タスクにする | Move to Tasks | 转为任务 |
+| `w` | 返信待ちにする | Mark as Waiting | 标为等待对方 |
+| `s` | スヌーズ | Snooze | 延后提醒 |
+| `e` | 完了にする | Mark as Done | 标为已完成 |
+| `z` | 元に戻す（5 秒以内） | Undo (within 5s) | 撤销上次操作（5 秒内） |
+| `⌘/Ctrl + Enter` | 返信送信 / メモ保存 | Send reply / Save note | 发送回复 / 保存私密备注 |
+| `/` | 検索にフォーカス | Focus search | 聚焦搜索框 |
+| `1` – `6` | 受信箱ビュー切替 | Switch inbox views | 切换 6 个视图 |
+| `?` | 使い方とショートカット | Open guide & shortcuts | 打开用法与快捷键 |
+| `Esc` | モーダル・検索・詳細を閉じる | Close modal / drawer | 关闭弹窗、搜索或详情面板 |
 
 ---
 
-## 5. 数据与隐私安全 / Data & Privacy
+## 6. データ・プライバシー・診断ログ / Data, Privacy & Diagnostics
 
-- **纯本地运行**：服务默认仅绑定 `127.0.0.1` 并启用同源 CSRF 防护与严格 CSP；所有前端资源内嵌在单文件中，**无任何外部 CDN、字体或遥测上报**，除您配置的 Mattermost 服务器外不发起任何外网请求。
-- **本地文件位置**（默认位于程序同目录 `data/`，可通过 `--data-dir` / `MM_DATA_DIR` 修改）：
-  - `data/mm_helper.db` — SQLite 本地消息、状态、标签、截止日期与私密备注数据库
-  - `data/settings.json` — 触发规则、VIP/静音过滤、超时配置与界面语言
-  - `data/connection.json` — 界面保存的 Mattermost 服务器地址与 PAT（权限 `0600`）
-- **安全提醒**：请勿将 `.env` 或 `data/connection.json` 分享给他人或提交至代码仓库（两者包含您的个人访问令牌）。
+- **完全ローカル動作**：ローカル待ち受けは既定で `127.0.0.1` のみ。同一オリジン CSRF 防御と厳格な `default-src 'self'` CSP を適用し、静的ファイルはすべて単一バイナリに内蔵しています。外部 CDN・外部フォント・テレメトリ送信は一切なく、通信先は設定した Mattermost サーバーのみです。
+- **保存ファイル一覧**（既定：`data/`、`--data-dir` / `MM_DATA_DIR` で変更可）：
+  - `data/mm_helper.db` — メッセージ・状態・タグ・期限・私密メモを保存するローカル SQLite データベース
+  - `data/settings.json` — トリガールール・注目／ミュート・同期範囲・保持日数・通知・言語設定
+  - `data/connection.json` — 画面から保存した Mattermost URL と PAT（権限 `0600`）
+  - `data/error.log` — 警告・エラー・パニック発生時のみ自動作成される診断ログ（権限 `0600`、5 MB 超過で `error.log.1` へローテーション）。`Bearer` トークンや URL 認証情報・PAT は書き出し前に自動マスクされます。
+- **セキュリティ注意**：`.env` および `data/connection.json` には PAT が含まれるため、他者への共有や Git リポジトリへのコミットは避けてください。

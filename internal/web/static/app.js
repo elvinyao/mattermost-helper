@@ -31,6 +31,12 @@
     done: "toast.movedDone",
     fyi: "toast.movedFyi",
   };
+  const CHIP_PLACEHOLDER_KEYS = {
+    vip_users: "settings.vipUsersPlaceholder",
+    vip_channels: "settings.vipChannelsPlaceholder",
+    muted_channels: "settings.mutedChannelsPlaceholder",
+    muted_users: "settings.mutedUsersPlaceholder",
+  };
   const EMOJI_UNICODE_MAP = {
     pushpin: ["📌"],
     white_check_mark: ["✅"],
@@ -64,9 +70,12 @@
     noteExpanded: false,
     replySending: false,
     threadLoading: false,
+    backfillRunning: false,
+    clearDoneRunning: false,
     replyDrafts: new Map(),
     lastUndo: null,
     settings: null,
+    directory: { users: [], channels: [] },
     connection: { mm_url: "", has_token: false, token_hint: "", verify_ssl: true, source: "none" },
     connClearToken: false,
     localeBootSynced: false,
@@ -84,12 +93,12 @@
     syncText: document.getElementById("sync-text"),
     syncBtn: document.getElementById("sync-btn"),
     navButtons: Array.from(document.querySelectorAll(".nav-item")),
-    langButtons: Array.from(document.querySelectorAll(".lang-btn[data-lang]")),
     filterChips: document.getElementById("filter-chips"),
     searchInput: document.getElementById("search-input"),
     searchKbd: document.getElementById("search-kbd"),
     searchClear: document.getElementById("search-clear"),
     clearFyiBtn: document.getElementById("clear-fyi-btn"),
+    clearDoneBtn: document.getElementById("clear-done-btn"),
     itemList: document.getElementById("item-list"),
     emptyState: document.getElementById("empty-state"),
     drawer: document.getElementById("drawer"),
@@ -97,7 +106,6 @@
     drawerTime: document.getElementById("drawer-time"),
     drawerClose: document.getElementById("drawer-close"),
     drawerTitle: document.getElementById("drawer-title"),
-    linkApp: document.getElementById("link-app"),
     linkWeb: document.getElementById("link-web"),
     drawerActions: Array.from(document.querySelectorAll(".drawer-actions .state-btn")),
     snoozeBar: document.getElementById("snooze-bar"),
@@ -124,13 +132,19 @@
     settingsSave: document.getElementById("settings-save"),
     settingsError: document.getElementById("settings-error"),
     tabButtons: Array.from(document.querySelectorAll(".modal-tabs .tab-btn")),
-    tabEmoji: document.getElementById("tab-emoji"),
-    tabFilters: document.getElementById("tab-filters"),
+    tabTriggers: document.getElementById("tab-triggers"),
+    tabFocus: document.getElementById("tab-focus"),
+    tabMute: document.getElementById("tab-mute"),
     tabSystem: document.getElementById("tab-system"),
     emojiRulesBody: document.getElementById("emoji-rules-body"),
     addRuleBtn: document.getElementById("add-rule-btn"),
     setTrackOutgoingWaiting: document.getElementById("set-track-outgoing-waiting"),
     setIgnoreBots: document.getElementById("set-ignore-bots"),
+    setLanguage: document.getElementById("set-language"),
+    setNotificationsEnabled: document.getElementById("set-notifications-enabled"),
+    setLookbackHours: document.getElementById("set-lookback-hours"),
+    btnBackfill: document.getElementById("btn-backfill"),
+    setDoneRetentionDays: document.getElementById("set-done-retention-days"),
     setWaitingHours: document.getElementById("set-waiting-hours"),
     setFyiDays: document.getElementById("set-fyi-days"),
     setSnoozeHours: document.getElementById("set-snooze-hours"),
@@ -140,6 +154,11 @@
     btnClearToken: document.getElementById("btn-clear-token"),
     setConnVerifySSL: document.getElementById("set-conn-verify-ssl"),
     connDemoHint: document.getElementById("conn-demo-hint"),
+    confirmModal: document.getElementById("confirm-modal"),
+    confirmClose: document.getElementById("confirm-close"),
+    confirmCount: document.getElementById("confirm-count"),
+    confirmCancel: document.getElementById("confirm-cancel"),
+    confirmOk: document.getElementById("confirm-ok"),
     shortcutsBtn: document.getElementById("shortcuts-btn"),
     shortcutsModal: document.getElementById("shortcuts-modal"),
     shortcutsClose: document.getElementById("shortcuts-close"),
@@ -374,7 +393,7 @@
     if (!raw || typeof raw !== "string") return null;
     try {
       const parsed = new URL(raw.trim());
-      if (parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "mattermost:") {
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
         return parsed.href;
       }
     } catch {
@@ -443,7 +462,7 @@
     els.toast.textContent = message;
     els.toast.classList.remove("hidden");
     clearTimeout(appState.toastTimer);
-    const duration = options && Number(options.duration) > 0 ? Number(options.duration) : 2200;
+    const duration = options && Number(options.duration) > 0 ? Number(options.duration) : 2400;
     appState.toastTimer = setTimeout(() => {
       els.toast.classList.add("hidden");
       els.toast.classList.remove("toast-warning");
@@ -569,8 +588,8 @@
     return t("toast.rateLimited");
   }
 
-  /* External link opening (clean desktop OS launcher vs browser behavior) */
-  function openUrl(rawUrl, preferNewTab = true) {
+  /* External browser link opening ONLY (desktop OS browser vs new tab) */
+  function openUrl(rawUrl) {
     const clean = safeUrl(rawUrl);
     if (!clean) return;
     if (appState.desktop) {
@@ -580,22 +599,13 @@
       }).catch((err) => showToast(err.message));
       return;
     }
-    if (clean.startsWith("mattermost:") || !preferNewTab) {
-      window.location.href = clean;
-      return;
-    }
     window.open(clean, "_blank", "noopener,noreferrer");
   }
 
   function openExternalLink(item) {
-    const appUrl = safeUrl(item.desktop_url);
-    if (appUrl) {
-      openUrl(appUrl, false);
-      return;
-    }
-    const webUrl = safeUrl(item.web_url);
+    const webUrl = safeUrl(item && item.web_url);
     if (webUrl) {
-      openUrl(webUrl, true);
+      openUrl(webUrl);
     }
   }
 
@@ -662,6 +672,12 @@
     els.connDemoHint.classList.toggle("hidden", raw !== "demo");
   }
 
+  function syncTopbarBulkButtons() {
+    const hasItems = appState.items.length > 0;
+    els.clearFyiBtn.classList.toggle("hidden", !(appState.view === "fyi" && hasItems));
+    els.clearDoneBtn.classList.toggle("hidden", !(appState.view === "done" && hasItems));
+  }
+
   function renderCounts(counts) {
     appState.counts = counts || {};
     for (const state of STATES) {
@@ -670,8 +686,7 @@
       const n = Number(appState.counts[state] || 0);
       el.textContent = n > 0 ? String(n) : "";
     }
-    const showClearFyi = appState.view === "fyi" && appState.items.length > 0;
-    els.clearFyiBtn.classList.toggle("hidden", !showClearFyi);
+    syncTopbarBulkButtons();
   }
 
   /* Inline channel & tag filters */
@@ -784,7 +799,7 @@
     const empty = items.length === 0;
     els.emptyState.textContent = hasActiveFilters() ? t("list.emptySearch") : t("list.empty");
     els.emptyState.classList.toggle("hidden", !empty);
-    els.clearFyiBtn.classList.toggle("hidden", !(appState.view === "fyi" && !empty));
+    syncTopbarBulkButtons();
 
     if (empty) {
       appState.selectedKey = null;
@@ -829,12 +844,19 @@
       title.textContent = itemPrimaryLabel(item);
       top.appendChild(title);
 
+      if (item.priority === "high") {
+        const vipPill = document.createElement("span");
+        vipPill.className = "row-vip-pill";
+        vipPill.textContent = item.trigger_kind === "vip" ? t("item.vipBadge") : t("guide.highBadge");
+        top.appendChild(vipPill);
+      }
+
       const marker = channelMarker(item);
       if (marker) {
         const chVal = channelFilterValue(item);
         const ch = document.createElement("button");
         ch.type = "button";
-        ch.className = "row-channel";
+        ch.className = "row-channel" + (item.channel_type === "D" ? " is-dm" : "");
         if (appState.channelFilter && chVal.toLowerCase() === appState.channelFilter.toLowerCase()) {
           ch.classList.add("filter-active");
         }
@@ -889,7 +911,7 @@
       ];
 
       for (const spec of actionSpecs) {
-        if (spec.icon === "open" && !safeUrl(item.desktop_url) && !safeUrl(item.web_url)) continue;
+        if (spec.icon === "open" && !safeUrl(item.web_url)) continue;
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "icon-btn";
@@ -1388,15 +1410,6 @@
     els.drawerNoteToggle.setAttribute("aria-expanded", String(appState.noteExpanded));
     els.drawerNote.classList.toggle("hidden", !appState.noteExpanded);
 
-    const appHref = safeUrl(item.desktop_url);
-    if (appHref) {
-      els.linkApp.href = appHref;
-      els.linkApp.classList.remove("hidden");
-    } else {
-      els.linkApp.removeAttribute("href");
-      els.linkApp.classList.add("hidden");
-    }
-
     const webHref = safeUrl(item.web_url);
     if (webHref) {
       els.linkWeb.href = webHref;
@@ -1493,18 +1506,242 @@
     return patchItemState(unitKey, { snooze_hours: hours }, keepDrawerIfMoved);
   }
 
-  /* Chip input helper */
+  /* Clear Done Confirm Modal */
+  function refreshConfirmModalCopy() {
+    const count = Number(appState.counts.done || appState.items.length || 0);
+    els.confirmCount.textContent = count > 0 ? t("confirm.clearDoneCount", { n: count }) : "";
+    els.confirmOk.textContent = appState.clearDoneRunning ? t("confirm.deletingBtn") : t("confirm.deleteBtn");
+    els.confirmOk.disabled = appState.clearDoneRunning;
+    els.confirmCancel.disabled = appState.clearDoneRunning;
+  }
+
+  function openClearDoneConfirm() {
+    tooltipCtrl.hide(true);
+    refreshConfirmModalCopy();
+    els.confirmModal.classList.remove("hidden");
+    els.confirmCancel.focus();
+  }
+
+  function closeClearDoneConfirm() {
+    if (appState.clearDoneRunning) return;
+    els.confirmModal.classList.add("hidden");
+    tooltipCtrl.hide(true);
+  }
+
+  async function executeBulkClearDone() {
+    if (appState.clearDoneRunning) return;
+    appState.clearDoneRunning = true;
+    refreshConfirmModalCopy();
+    try {
+      const res = await api("/api/items/bulk-clear-done", { method: "POST" });
+      if (res && res.counts) renderCounts(res.counts);
+      if (appState.openItem && appState.openItem.state === "done") closeDetail();
+      appState.clearDoneRunning = false;
+      closeClearDoneConfirm();
+      await loadItems();
+      const deleted = Number(res && res.deleted) || 0;
+      showToast(t("toast.clearedDone", { n: deleted }));
+    } catch (err) {
+      appState.clearDoneRunning = false;
+      refreshConfirmModalCopy();
+      showToast(err.message);
+    }
+  }
+
+  /* Chip input helper with optional live directory autocomplete */
   const chipBoxes = {};
+
+  function normalizeChipToken(raw, acKind) {
+    let clean = String(raw || "").trim();
+    if (acKind === "users") clean = clean.replace(/^@+/, "");
+    if (acKind === "channels") clean = clean.replace(/^#+/, "");
+    return clean.toLowerCase();
+  }
 
   function createChipBox(container) {
     let values = [];
+    let acMatches = [];
+    let acIndex = -1;
+    let acOpen = false;
+
+    const fieldName = container.dataset.field || "";
+    const acKind = container.dataset.autocomplete || "";
+    const menuEl = acKind && container.parentElement ? container.parentElement.querySelector(".ac-menu") : null;
+
     const input = document.createElement("input");
     input.type = "text";
-    input.id = "input-" + container.dataset.field.replace(/_/g, "-");
+    input.id = "input-" + fieldName.replace(/_/g, "-");
     input.className = "chip-input";
-    input.placeholder = t("settings.chipPlaceholder");
     input.autocomplete = "off";
     input.spellcheck = false;
+    if (acKind) {
+      input.setAttribute("role", "combobox");
+      input.setAttribute("aria-autocomplete", "list");
+      input.setAttribute("aria-expanded", "false");
+    }
+
+    function getPlaceholder() {
+      const key = CHIP_PLACEHOLDER_KEYS[fieldName] || "settings.chipPlaceholder";
+      return t(key);
+    }
+    input.placeholder = getPlaceholder();
+
+    function hasValue(val) {
+      const norm = normalizeChipToken(val, acKind);
+      if (!norm) return true;
+      return values.some((existing) => normalizeChipToken(existing, acKind) === norm);
+    }
+
+    function closeMenu() {
+      acOpen = false;
+      acMatches = [];
+      acIndex = -1;
+      if (menuEl) {
+        menuEl.classList.add("hidden");
+        menuEl.textContent = "";
+      }
+      if (acKind) {
+        input.setAttribute("aria-expanded", "false");
+      }
+    }
+
+    function filterDirectory(rawQuery) {
+      if (!acKind) return [];
+      const q = normalizeChipToken(rawQuery, acKind);
+      const results = [];
+
+      if (acKind === "users") {
+        const users = (appState.directory && appState.directory.users) || [];
+        for (const u of users) {
+          const uname = String(u.username || "").trim();
+          const dname = String(u.display_name || "").trim();
+          if (!uname || hasValue(uname)) continue;
+          const uLow = uname.toLowerCase();
+          const dLow = dname.toLowerCase();
+          if (!q) {
+            results.push({ value: uname, primary: `@${uname}`, secondary: dname && dLow !== uLow ? dname : "", badge: "", score: 2 });
+          } else if (uLow.startsWith(q) || dLow.startsWith(q)) {
+            results.push({ value: uname, primary: `@${uname}`, secondary: dname && dLow !== uLow ? dname : "", badge: "", score: 0 });
+          } else if (uLow.includes(q) || dLow.includes(q)) {
+            results.push({ value: uname, primary: `@${uname}`, secondary: dname && dLow !== uLow ? dname : "", badge: "", score: 1 });
+          }
+        }
+      } else if (acKind === "channels") {
+        const channels = (appState.directory && appState.directory.channels) || [];
+        for (const ch of channels) {
+          const slug = String(ch.name || "").trim();
+          const dname = String(ch.display_name || "").trim();
+          const team = String(ch.team_name || "").trim();
+          const token = slug || dname;
+          if (!token || hasValue(token) || (dname && hasValue(dname))) continue;
+          const sLow = slug.toLowerCase();
+          const dLow = dname.toLowerCase();
+          const tLow = team.toLowerCase();
+          const primary = `#${dname || slug}`;
+          const secParts = [];
+          if (slug && slug.toLowerCase() !== (dname || "").toLowerCase()) secParts.push(slug);
+          if (team) secParts.push(team);
+          const secondary = secParts.join(" · ");
+          const badge = String(ch.type || "").toUpperCase() === "P" ? t("settings.acPrivateBadge") : "";
+
+          if (!q) {
+            results.push({ value: token, primary, secondary, badge, score: 2 });
+          } else if (sLow.startsWith(q) || dLow.startsWith(q)) {
+            results.push({ value: token, primary, secondary, badge, score: 0 });
+          } else if (sLow.includes(q) || dLow.includes(q) || tLow.includes(q)) {
+            results.push({ value: token, primary, secondary, badge, score: 1 });
+          }
+        }
+      }
+
+      results.sort((a, b) => (a.score !== b.score ? a.score - b.score : a.primary.localeCompare(b.primary)));
+      return results.slice(0, 10);
+    }
+
+    function renderMenu() {
+      if (!menuEl) return;
+      acMatches = filterDirectory(input.value);
+      if (acMatches.length === 0) {
+        closeMenu();
+        return;
+      }
+
+      if (acIndex >= acMatches.length) acIndex = acMatches.length - 1;
+      if (acIndex < -1) acIndex = -1;
+
+      menuEl.textContent = "";
+      const frag = document.createDocumentFragment();
+      acMatches.forEach((cand, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ac-item" + (idx === acIndex ? " active" : "");
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", String(idx === acIndex));
+
+        const main = document.createElement("span");
+        main.className = "ac-item-main";
+
+        const prim = document.createElement("span");
+        prim.className = "ac-primary";
+        prim.textContent = cand.primary;
+        main.appendChild(prim);
+
+        if (cand.secondary) {
+          const sec = document.createElement("span");
+          sec.className = "ac-secondary";
+          sec.textContent = cand.secondary;
+          main.appendChild(sec);
+        }
+
+        btn.appendChild(main);
+
+        if (cand.badge) {
+          const badge = document.createElement("span");
+          badge.className = "ac-badge";
+          badge.textContent = cand.badge;
+          btn.appendChild(badge);
+        }
+
+        btn.addEventListener("mousedown", (ev) => {
+          ev.preventDefault();
+          selectCandidate(cand.value);
+        });
+        btn.addEventListener("mouseenter", () => {
+          acIndex = idx;
+          syncMenuHighlight();
+        });
+
+        frag.appendChild(btn);
+      });
+
+      menuEl.appendChild(frag);
+      menuEl.classList.remove("hidden");
+      acOpen = true;
+      input.setAttribute("aria-expanded", "true");
+    }
+
+    function syncMenuHighlight() {
+      if (!menuEl) return;
+      const items = menuEl.querySelectorAll(".ac-item");
+      items.forEach((item, idx) => {
+        const active = idx === acIndex;
+        item.classList.toggle("active", active);
+        item.setAttribute("aria-selected", String(active));
+        if (active) item.scrollIntoView({ block: "nearest" });
+      });
+    }
+
+    function selectCandidate(val) {
+      const clean = String(val || "").trim();
+      if (clean && !hasValue(clean)) {
+        values.push(clean);
+      }
+      input.value = "";
+      acIndex = -1;
+      render();
+      input.focus();
+      renderMenu();
+    }
 
     function render() {
       container.textContent = "";
@@ -1519,10 +1756,12 @@
         del.textContent = "×";
         del.setAttribute("data-tip", t("settings.chipRemove"));
         del.setAttribute("aria-label", t("settings.chipRemoveAria", { value: values[i] }));
+        del.addEventListener("mousedown", (ev) => ev.preventDefault());
         del.addEventListener("click", (ev) => {
           ev.stopPropagation();
           values.splice(i, 1);
           render();
+          if (acOpen) renderMenu();
         });
         chip.appendChild(label);
         chip.appendChild(del);
@@ -1533,55 +1772,119 @@
 
     function commitRaw(raw) {
       const parts = raw
-        .split(",")
+        .split(/[,，]/)
         .map((s) => s.trim())
         .filter(Boolean);
       for (const part of parts) {
-        if (!values.includes(part)) values.push(part);
+        if (!hasValue(part)) values.push(part);
       }
       input.value = "";
       render();
     }
 
+    if (acKind) {
+      input.addEventListener("focus", () => {
+        acIndex = -1;
+        renderMenu();
+      });
+      input.addEventListener("input", () => {
+        acIndex = 0;
+        renderMenu();
+      });
+    }
+
     input.addEventListener("keydown", (ev) => {
       if (ev.isComposing || ev.keyCode === 229) return;
+      if (acKind && ev.key === "ArrowDown") {
+        ev.preventDefault();
+        if (!acOpen) {
+          acIndex = 0;
+          renderMenu();
+        } else if (acMatches.length > 0) {
+          acIndex = (acIndex + 1) % acMatches.length;
+          syncMenuHighlight();
+        }
+        return;
+      }
+      if (acKind && ev.key === "ArrowUp") {
+        ev.preventDefault();
+        if (!acOpen) {
+          renderMenu();
+          if (acMatches.length > 0) {
+            acIndex = acMatches.length - 1;
+            syncMenuHighlight();
+          }
+        } else if (acMatches.length > 0) {
+          acIndex = acIndex <= 0 ? acMatches.length - 1 : acIndex - 1;
+          syncMenuHighlight();
+        }
+        return;
+      }
+      if (acKind && ev.key === "Escape" && acOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeMenu();
+        return;
+      }
       if (ev.key === "Enter" || ev.key === ",") {
         ev.preventDefault();
-        if (input.value.trim()) commitRaw(input.value);
+        if (ev.key === "Enter" && acOpen && acIndex >= 0 && acMatches[acIndex]) {
+          selectCandidate(acMatches[acIndex].value);
+          return;
+        }
+        if (input.value.trim()) {
+          commitRaw(input.value);
+          if (acOpen) renderMenu();
+        }
       } else if (ev.key === "Backspace" && !input.value && values.length > 0) {
         values.pop();
         render();
+        if (acOpen) renderMenu();
       }
     });
 
     input.addEventListener("blur", () => {
+      closeMenu();
       if (input.value.trim()) commitRaw(input.value);
     });
 
     input.addEventListener("paste", (ev) => {
       const text = (ev.clipboardData || window.clipboardData).getData("text");
-      if (text && text.includes(",")) {
+      if (text && /[,，]/.test(text)) {
         ev.preventDefault();
         commitRaw(text);
       }
     });
 
     container.addEventListener("click", () => input.focus());
+    render();
 
     return {
       set(list) {
         values = Array.isArray(list) ? list.filter((s) => typeof s === "string" && s.trim()) : [];
         input.value = "";
+        closeMenu();
         render();
       },
       get() {
+        closeMenu();
         if (input.value.trim()) commitRaw(input.value);
         return [...values];
       },
       refreshLocale() {
-        input.placeholder = t("settings.chipPlaceholder");
+        input.placeholder = getPlaceholder();
         render();
+        if (acOpen) renderMenu();
       },
+      refreshAutocomplete() {
+        if (document.activeElement === input && acKind) {
+          renderMenu();
+        }
+      },
+      isMenuOpen() {
+        return acOpen;
+      },
+      closeMenu,
     };
   }
 
@@ -1589,15 +1892,27 @@
     chipBoxes[box.dataset.field] = createChipBox(box);
   }
 
+  function hasOpenAutocomplete() {
+    return Object.values(chipBoxes).some((box) => box.isMenuOpen());
+  }
+
+  function closeAllAutocompletes() {
+    for (const box of Object.values(chipBoxes)) {
+      box.closeMenu();
+    }
+  }
+
   /* Settings & System Connection Modal */
   function selectSettingsTab(target) {
+    closeAllAutocompletes();
     for (const b of els.tabButtons) {
       const active = b.dataset.tab === target;
       b.classList.toggle("active", active);
       b.setAttribute("aria-selected", String(active));
     }
-    els.tabEmoji.classList.toggle("hidden", target !== "emoji");
-    els.tabFilters.classList.toggle("hidden", target !== "filters");
+    els.tabTriggers.classList.toggle("hidden", target !== "triggers");
+    els.tabFocus.classList.toggle("hidden", target !== "focus");
+    els.tabMute.classList.toggle("hidden", target !== "mute");
     els.tabSystem.classList.toggle("hidden", target !== "system");
   }
 
@@ -1631,6 +1946,51 @@
 
     const rawSync = (appState.sync && appState.sync.state || "").toLowerCase();
     els.connDemoHint.classList.toggle("hidden", rawSync !== "demo");
+  }
+
+  function updateBackfillBtnUI() {
+    els.btnBackfill.disabled = appState.backfillRunning;
+    els.btnBackfill.textContent = appState.backfillRunning ? t("settings.backfillRunning") : t("settings.backfillNow");
+  }
+
+  async function runBackfillNow() {
+    if (appState.backfillRunning) return;
+    els.settingsError.classList.add("hidden");
+    const hours = Number.parseInt(els.setLookbackHours.value, 10);
+    if (!Number.isFinite(hours) || hours < 1 || hours > 720) {
+      const msg = t("toast.backfillInvalidHours");
+      els.settingsError.textContent = msg;
+      els.settingsError.classList.remove("hidden");
+      showToast(msg);
+      return;
+    }
+
+    appState.backfillRunning = true;
+    updateBackfillBtnUI();
+    try {
+      const res = await api("/api/sync/backfill", {
+        method: "POST",
+        body: JSON.stringify({ hours }),
+      });
+      if (res && res.sync) renderSyncStatus(res.sync);
+      await loadItems();
+      const result = (res && res.result) || {};
+      if (result.mode === "demo" || (appState.sync && String(appState.sync.state).toLowerCase() === "demo")) {
+        showToast(t("toast.backfillDemo"));
+      } else {
+        showToast(
+          t("toast.backfillDone", {
+            channels: Number(result.synced_channels || 0),
+            items: Number(result.updated_items || 0),
+          })
+        );
+      }
+    } catch (err) {
+      showToast(err.message, { duration: 4000 });
+    } finally {
+      appState.backfillRunning = false;
+      updateBackfillBtnUI();
+    }
   }
 
   function appendEmojiRuleRow(rule) {
@@ -1857,22 +2217,24 @@
     return appState.connection;
   }
 
-  async function persistLanguageToSettings(lang) {
+  async function loadDirectory() {
     try {
-      const base = appState.settings || (await loadSettings());
-      if (!base || base.language === lang) return;
-      const saved = await api("/api/settings", {
-        method: "PUT",
-        body: JSON.stringify({ ...base, language: lang }),
-      });
-      appState.settings = saved;
+      const data = await api("/api/directory");
+      appState.directory = {
+        users: Array.isArray(data && data.users) ? data.users : [],
+        channels: Array.isArray(data && data.channels) ? data.channels : [],
+      };
+      for (const box of Object.values(chipBoxes)) {
+        box.refreshAutocomplete();
+      }
     } catch {
-      // localStorage already updated; Save button will also persist language
+      appState.directory = { users: [], channels: [] };
     }
   }
 
   async function openSettingsModal(initialTab = null) {
     tooltipCtrl.hide(true);
+    closeAllAutocompletes();
     els.settingsError.classList.add("hidden");
     if (initialTab) selectSettingsTab(initialTab);
     try {
@@ -1884,13 +2246,20 @@
       els.setTrackOutgoingWaiting.checked = s.track_outgoing_waiting !== false;
       chipBoxes.vip_users.set(s.vip_users);
       chipBoxes.vip_channels.set(s.vip_channels);
-      chipBoxes.muted_channels.set(s.muted_channels);
       chipBoxes.keywords.set(s.keywords);
-      chipBoxes.polite_closings.set(s.polite_closings);
+      chipBoxes.muted_channels.set(s.muted_channels);
+      chipBoxes.muted_users.set(s.muted_users);
       els.setIgnoreBots.checked = Boolean(s.ignore_bots);
+      chipBoxes.polite_closings.set(s.polite_closings);
+
+      els.setLanguage.value = getLocale();
+      els.setNotificationsEnabled.checked = s.notifications_enabled !== false;
+      els.setLookbackHours.value = String(s.initial_lookback_hours ?? 72);
+      els.setDoneRetentionDays.value = String(s.done_retention_days ?? 30);
       els.setWaitingHours.value = String(s.waiting_timeout_hours ?? 24);
       els.setFyiDays.value = String(s.fyi_auto_archive_days ?? 3);
       els.setSnoozeHours.value = String(s.default_snooze_hours ?? 4);
+      updateBackfillBtnUI();
 
       appState.connClearToken = false;
       els.setConnUrl.value = conn.mm_url || "";
@@ -1899,12 +2268,14 @@
       renderConnectionFields();
 
       els.settingsModal.classList.remove("hidden");
+      loadDirectory();
     } catch (err) {
       showToast(err.message);
     }
   }
 
   function closeSettingsModal() {
+    closeAllAutocompletes();
     els.settingsModal.classList.add("hidden");
     tooltipCtrl.hide(true);
   }
@@ -1934,13 +2305,17 @@
       vip_users: chipBoxes.vip_users.get(),
       vip_channels: chipBoxes.vip_channels.get(),
       muted_channels: chipBoxes.muted_channels.get(),
+      muted_users: chipBoxes.muted_users.get(),
+      ignore_bots: Boolean(els.setIgnoreBots.checked),
       keywords: chipBoxes.keywords.get(),
       polite_closings: chipBoxes.polite_closings.get(),
-      ignore_bots: els.setIgnoreBots.checked,
       waiting_timeout_hours: Number.parseInt(els.setWaitingHours.value, 10),
       fyi_auto_archive_days: Number.parseInt(els.setFyiDays.value, 10),
       default_snooze_hours: Number.parseInt(els.setSnoozeHours.value, 10),
-      language: getLocale(),
+      initial_lookback_hours: Number.parseInt(els.setLookbackHours.value, 10),
+      done_retention_days: Number.parseInt(els.setDoneRetentionDays.value, 10),
+      notifications_enabled: Boolean(els.setNotificationsEnabled.checked),
+      language: els.setLanguage.value || getLocale(),
     };
   }
 
@@ -2142,17 +2517,21 @@
     }
   });
 
+  els.clearDoneBtn.addEventListener("click", () => {
+    openClearDoneConfirm();
+  });
+  els.confirmClose.addEventListener("click", closeClearDoneConfirm);
+  els.confirmCancel.addEventListener("click", closeClearDoneConfirm);
+  els.confirmOk.addEventListener("click", () => {
+    executeBulkClearDone();
+  });
+  els.confirmModal.addEventListener("click", (ev) => {
+    if (ev.target === els.confirmModal) closeClearDoneConfirm();
+  });
+
   els.drawerClose.addEventListener("click", closeDetail);
   els.drawerLoadThread.addEventListener("click", () => {
     loadFullThread();
-  });
-
-  els.linkApp.addEventListener("click", (ev) => {
-    if (!appState.desktop) return;
-    const href = els.linkApp.getAttribute("href");
-    if (!href) return;
-    ev.preventDefault();
-    openUrl(href, false);
   });
 
   els.linkWeb.addEventListener("click", (ev) => {
@@ -2160,7 +2539,7 @@
     const href = els.linkWeb.getAttribute("href");
     if (!href) return;
     ev.preventDefault();
-    openUrl(href, true);
+    openUrl(href);
   });
 
   for (const btn of els.drawerActions) {
@@ -2344,6 +2723,15 @@
     }
   });
 
+  els.btnBackfill.addEventListener("click", () => {
+    runBackfillNow();
+  });
+
+  /* Language dropdown (live preview on change, persisted on Save) */
+  els.setLanguage.addEventListener("change", () => {
+    setLocale(els.setLanguage.value);
+  });
+
   /* Guide & Shortcuts modal events */
   const toggleShortcuts = (force) => {
     const show = typeof force === "boolean" ? force : els.shortcutsModal.classList.contains("hidden");
@@ -2363,7 +2751,7 @@
   });
   els.guideOpenSettings.addEventListener("click", () => {
     toggleShortcuts(false);
-    openSettingsModal("emoji");
+    openSettingsModal("triggers");
   });
 
   /* Keyboard Navigation */
@@ -2378,8 +2766,16 @@
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 
     if (ev.key === "Escape") {
+      if (!els.confirmModal.classList.contains("hidden")) {
+        closeClearDoneConfirm();
+        return;
+      }
       if (!els.shortcutsModal.classList.contains("hidden")) {
         toggleShortcuts(false);
+        return;
+      }
+      if (hasOpenAutocomplete()) {
+        closeAllAutocompletes();
         return;
       }
       if (!els.settingsModal.classList.contains("hidden")) {
@@ -2402,6 +2798,7 @@
     }
 
     if (isEditable(ev.target)) return;
+    if (!els.confirmModal.classList.contains("hidden")) return;
     if (!els.settingsModal.classList.contains("hidden")) return;
 
     if (ev.key === "?") {
@@ -2497,14 +2894,6 @@
     }
   });
 
-  /* Language switching (inside Settings → System) */
-  for (const btn of els.langButtons) {
-    btn.addEventListener("click", () => {
-      const next = setLocale(btn.dataset.lang);
-      persistLanguageToSettings(next);
-    });
-  }
-
   onLocaleChange(() => {
     tooltipCtrl.hide(true);
     renderSyncStatus(appState.sync);
@@ -2513,6 +2902,8 @@
     if (appState.openItem) renderDrawer(false);
     renderGuideEmojiRules();
     renderConnectionFields();
+    updateBackfillBtnUI();
+    refreshConfirmModalCopy();
     for (const box of Object.values(chipBoxes)) box.refreshLocale();
     refreshEmojiRuleRowsLocale();
     updateReplyComposerUI();

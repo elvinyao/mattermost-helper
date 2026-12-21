@@ -21,13 +21,12 @@ import (
 )
 
 const (
-	recentPostCacheLimit        = 256
-	defaultMaintenanceInterval  = 30 * time.Second
-	defaultInitialLookbackHours = 72
-	maxWSBackoff                = 30 * time.Second
-	initialWSBackoff            = 1 * time.Second
-	backfillConcurrency         = 3
-	msPerHour                   = 3_600_000
+	recentPostCacheLimit       = 256
+	defaultMaintenanceInterval = 30 * time.Second
+	maxWSBackoff               = 30 * time.Second
+	initialWSBackoff           = 1 * time.Second
+	backfillConcurrency        = 3
+	msPerHour                  = 3_600_000
 )
 
 var (
@@ -35,9 +34,35 @@ var (
 	ErrNotConnected = errors.New("Mattermost is not connected")
 	// ErrNotFound is returned when the requested inbox item does not exist.
 	ErrNotFound = errors.New("item not found")
+	// ErrInvalidBackfillHours is returned when Backfill is called with hours outside [0, 720].
+	ErrInvalidBackfillHours = errors.New("backfill hours must be between 0 and 720")
 
 	errWSPingTimeout = errors.New("WebSocket ping timeout")
 )
+
+// NotificationEvent describes a live incoming inbox message suitable for desktop notifications.
+type NotificationEvent struct {
+	UnitKey     string
+	Title       string
+	Body        string
+	ChannelName string
+	SenderName  string
+	Priority    string
+	TriggerKind string
+}
+
+func effectiveLookbackHours(lookbackHours, doneRetentionDays int) int {
+	if lookbackHours <= 0 {
+		lookbackHours = config.DefaultInitialLookbackHours
+	}
+	if doneRetentionDays > 0 {
+		maxHours := doneRetentionDays * 24
+		if lookbackHours > maxHours {
+			return maxHours
+		}
+	}
+	return lookbackHours
+}
 
 const maxThreadMessages = 200
 
@@ -228,6 +253,14 @@ func WithInitialLookbackHours(hours int) Option {
 	}
 }
 
+// WithNotificationHandler registers a callback invoked on live WebSocket incoming messages
+// that create or reopen an actionable item while notifications_enabled is true.
+func WithNotificationHandler(fn func(NotificationEvent)) Option {
+	return func(m *Manager) {
+		m.onNotify = fn
+	}
+}
+
 // WithSleepFunc overrides sleeping for backoff and maintenance loops (for deterministic tests).
 func WithSleepFunc(fn SleepFunc) Option {
 	return func(m *Manager) {
@@ -244,6 +277,7 @@ type Manager struct {
 	db                   *store.DB
 	settingsStore        *config.SettingsStore
 	onChange             func(map[string]any)
+	onNotify             func(NotificationEvent)
 	clientFactory        ClientFactory
 	injectedClient       mm.API
 	maintenanceInterval  time.Duration
@@ -298,7 +332,7 @@ func NewManager(
 		onChange:             onChange,
 		clientFactory:        defaultClientFactory,
 		maintenanceInterval:  defaultMaintenanceInterval,
-		initialLookbackHours: defaultInitialLookbackHours,
+		initialLookbackHours: 0,
 		sleep:                defaultSleep,
 		conn:                 conn,
 		state:                "idle",
@@ -416,7 +450,7 @@ func (m *Manager) Start(ctx context.Context) {
 
 	if m.demoMode {
 		if err := m.db.SeedDemoData(); err != nil {
-			log.Printf("sync: seed demo data failed: %s", mm.SanitizeSecret(err.Error()))
+			log.Printf("[ERROR] sync: seed demo data failed: %s", mm.SanitizeSecret(err.Error()))
 		}
 		m.stateMu.Lock()
 		mmURL := m.conn.MMURL
@@ -644,7 +678,7 @@ func (m *Manager) runMaintenanceOnce() int {
 
 	changed, err := eng.RunMaintenanceTick(nowMs())
 	if err != nil {
-		log.Printf("sync: maintenance tick failed: %s", mm.SanitizeSecret(err.Error()))
+		log.Printf("[ERROR] sync: maintenance tick failed: %s", mm.SanitizeSecret(err.Error()))
 		return 0
 	}
 	if changed > 0 {
@@ -698,7 +732,7 @@ func (m *Manager) ensureBootstrapped(ctx context.Context, client mm.API) (*engin
 
 	if meID != "" {
 		if err := m.db.UpsertUser(meID, meUsername, meDisplay); err != nil {
-			log.Printf("sync: upsert me user failed: %s", mm.SanitizeSecret(err.Error()))
+			log.Printf("[WARN] sync: upsert me user failed: %s", mm.SanitizeSecret(err.Error()))
 		}
 	}
 
@@ -756,11 +790,11 @@ func (m *Manager) applyDefaultTeam(teamName string, eng *engine.ActionEngine) in
 		activeEng.SetDefaultTeam(clean)
 	}
 	if err := m.db.SetKV("default_team_name", clean); err != nil {
-		log.Printf("sync: persist default_team_name failed: %s", mm.SanitizeSecret(err.Error()))
+		log.Printf("[WARN] sync: persist default_team_name failed: %s", mm.SanitizeSecret(err.Error()))
 	}
 	repaired, err := m.db.RepairRedirectLinks(mmURL, clean)
 	if err != nil {
-		log.Printf("sync: repair redirect links failed: %s", mm.SanitizeSecret(err.Error()))
+		log.Printf("[WARN] sync: repair redirect links failed: %s", mm.SanitizeSecret(err.Error()))
 		return 0
 	}
 	return repaired
@@ -789,7 +823,7 @@ func (m *Manager) getSender(ctx context.Context, client mm.API, userID, fallback
 		if ctx.Err() != nil {
 			return engine.Sender{}, ctx.Err()
 		}
-		log.Printf("sync: GetUser(%s) skipped: %s", userID, mm.SanitizeSecret(err.Error()))
+		log.Printf("[WARN] sync: GetUser(%s) skipped: %s", userID, mm.SanitizeSecret(err.Error()))
 		uname := strings.TrimLeft(strings.TrimSpace(fallbackUsername), "@")
 		display := uname
 		if display == "" {
@@ -847,7 +881,7 @@ func (m *Manager) getChannel(ctx context.Context, client mm.API, channelID strin
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		log.Printf("sync: GetChannel(%s) skipped: %s", channelID, mm.SanitizeSecret(err.Error()))
+		log.Printf("[WARN] sync: GetChannel(%s) skipped: %s", channelID, mm.SanitizeSecret(err.Error()))
 		return &store.Channel{
 			ID:          channelID,
 			Type:        stringField(fallbackData, "channel_type"),
@@ -900,7 +934,7 @@ func (m *Manager) lookupTeamName(ctx context.Context, client mm.API, teamID stri
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		log.Printf("sync: GetTeams(lookup=%s) skipped: %s", teamID, mm.SanitizeSecret(err.Error()))
+		log.Printf("[WARN] sync: GetTeams(lookup=%s) skipped: %s", teamID, mm.SanitizeSecret(err.Error()))
 		return "", nil
 	}
 	m.stateMu.Lock()
@@ -951,7 +985,7 @@ func (m *Manager) seedTrackedThreads(ctx context.Context, client mm.API, teams [
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				log.Printf("sync: SearchPosts(team=%s) skipped: %s", team.Id, mm.SanitizeSecret(err.Error()))
+				log.Printf("[WARN] sync: SearchPosts(team=%s) skipped: %s", team.Id, mm.SanitizeSecret(err.Error()))
 			} else {
 				for _, post := range mm.ExtractSortedPosts(searchRes) {
 					if post.UserId == meID {
@@ -978,7 +1012,7 @@ func (m *Manager) seedTrackedThreads(ctx context.Context, client mm.API, teams [
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			log.Printf("sync: GetUserThreads(team=%s) skipped: %s", team.Id, mm.SanitizeSecret(err.Error()))
+			log.Printf("[WARN] sync: GetUserThreads(team=%s) skipped: %s", team.Id, mm.SanitizeSecret(err.Error()))
 			continue
 		}
 		for _, thread := range threads {
@@ -1036,7 +1070,7 @@ func (m *Manager) fetchAllChannels(ctx context.Context, client mm.API, teams []*
 		teamChs, tErr := client.GetTeamChannels(ctx, team.Id)
 		if tErr != nil {
 			if isSkippableResourceError(tErr) {
-				log.Printf("sync: GetTeamChannels(team=%s) skipped: %s", team.Id, mm.SanitizeSecret(tErr.Error()))
+				log.Printf("[WARN] sync: GetTeamChannels(team=%s) skipped: %s", team.Id, mm.SanitizeSecret(tErr.Error()))
 				continue
 			}
 			return nil, tErr
@@ -1141,8 +1175,15 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 		localMap[ch.ID] = ch
 	}
 
+	settings := m.settingsStore.Load()
+	lookbackHours := m.initialLookbackHours
+	if lookbackHours <= 0 {
+		lookbackHours = settings.InitialLookbackHours
+	}
+	effLookbackHours := effectiveLookbackHours(lookbackHours, settings.DoneRetentionDays)
+
 	now := nowMs()
-	defaultSince := now - int64(m.initialLookbackHours)*msPerHour
+	defaultSince := now - int64(effLookbackHours)*msPerHour
 	if defaultSince < 0 {
 		defaultSince = 0
 	}
@@ -1216,7 +1257,7 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 			postList, fetchErr := client.GetChannelPostsSince(fetchCtx, j.channel.ID, j.sinceMs)
 			if fetchErr != nil {
 				if isSkippableResourceError(fetchErr) {
-					log.Printf("sync: skipping channel %s: %s", j.channel.ID, mm.SanitizeSecret(fetchErr.Error()))
+					log.Printf("[WARN] sync: skipping channel %s: %s", j.channel.ID, mm.SanitizeSecret(fetchErr.Error()))
 					batches[idx].skipped = true
 					return
 				}
@@ -1261,7 +1302,7 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 			}
 			res, pErr := eng.ProcessPost(post, &ch, sender, nil, false)
 			if pErr != nil {
-				log.Printf("sync: process_post %s failed: %s", post.Id, mm.SanitizeSecret(pErr.Error()))
+				log.Printf("[ERROR] sync: process_post %s failed: %s", post.Id, mm.SanitizeSecret(pErr.Error()))
 				continue
 			}
 			if res != nil {
@@ -1317,12 +1358,14 @@ func (m *Manager) handleSyncError(ctx context.Context, gen uint64, err error) Sy
 	var authErr *mm.AuthError
 	if errors.As(err, &authErr) {
 		msg := mm.SanitizeSecret(authErr.Error())
+		log.Printf("[ERROR] sync: auth error: %s", msg)
 		if m.setStatusForGen(gen, "auth_error", &msg) {
 			m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 		}
 		return SyncResult{OK: false, Error: msg}
 	}
 	msg := mm.SanitizeSecret(err.Error())
+	log.Printf("[ERROR] sync: sync failed: %s", msg)
 	m.stateMu.Lock()
 	changed := m.generation == gen
 	if changed {
@@ -1333,6 +1376,265 @@ func (m *Manager) handleSyncError(ctx context.Context, gen uint64, err error) Sy
 		m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 	}
 	return SyncResult{OK: false, Error: msg}
+}
+
+// Backfill re-scans channels over the requested lookback window (capped by done_retention_days
+// when > 0) using engine.BackfillPost so historical replays never reopen done items or inflate
+// unread counts and stored channel watermarks are never lowered.
+func (m *Manager) Backfill(ctx context.Context, hours int) (*SyncResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if hours < 0 || hours > 720 {
+		return nil, ErrInvalidBackfillHours
+	}
+
+	settings := m.settingsStore.Load()
+	reqHours := hours
+	if reqHours == 0 {
+		reqHours = settings.InitialLookbackHours
+	}
+	effHours := effectiveLookbackHours(reqHours, settings.DoneRetentionDays)
+
+	if m.demoMode {
+		return &SyncResult{
+			OK:   true,
+			Mode: "backfill",
+		}, nil
+	}
+
+	m.stateMu.RLock()
+	configured := m.conn.IsConfigured()
+	client := m.client
+	gen := m.generation
+	m.stateMu.RUnlock()
+
+	if !configured || client == nil {
+		return nil, ErrNotConnected
+	}
+
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+
+	handleErr := func(err error) (*SyncResult, error) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var authErr *mm.AuthError
+		if errors.As(err, &authErr) {
+			msg := mm.SanitizeSecret(authErr.Error())
+			log.Printf("[ERROR] sync: backfill auth error: %s", msg)
+			if m.setStatusForGen(gen, "auth_error", &msg) {
+				m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+			}
+			return nil, err
+		}
+		log.Printf("[ERROR] sync: backfill failed: %s", mm.SanitizeSecret(err.Error()))
+		return nil, err
+	}
+
+	eng, err := m.ensureBootstrapped(ctx, client)
+	if err != nil {
+		return handleErr(err)
+	}
+
+	teams, err := client.GetTeams(ctx)
+	if err != nil {
+		return handleErr(err)
+	}
+
+	teamMap := make(map[string]string, len(teams))
+	for _, t := range teams {
+		if t != nil && t.Id != "" {
+			teamMap[t.Id] = t.Name
+		}
+	}
+	m.stateMu.Lock()
+	m.teamNames = teamMap
+	m.stateMu.Unlock()
+
+	if dt := firstTeamName(teams); dt != "" {
+		m.applyDefaultTeam(dt, eng)
+	}
+
+	if err := m.seedTrackedThreads(ctx, client, teams); err != nil {
+		return handleErr(err)
+	}
+
+	remoteChannels, err := m.fetchAllChannels(ctx, client, teams)
+	if err != nil {
+		return handleErr(err)
+	}
+
+	localList, err := m.db.ListChannels()
+	if err != nil {
+		return handleErr(err)
+	}
+	localMap := make(map[string]store.Channel, len(localList))
+	for _, ch := range localList {
+		localMap[ch.ID] = ch
+	}
+
+	now := nowMs()
+	windowStart := now - int64(effHours)*msPerHour
+	if windowStart < 0 {
+		windowStart = 0
+	}
+
+	type backfillJob struct {
+		channel    store.Channel
+		sinceMs    int64
+		remoteLast int64
+	}
+	jobs := make([]backfillJob, 0, len(remoteChannels))
+	for _, rch := range remoteChannels {
+		if rch == nil || rch.Id == "" {
+			continue
+		}
+		stCh := store.Channel{
+			ID:          rch.Id,
+			TeamID:      rch.TeamId,
+			TeamName:    teamMap[rch.TeamId],
+			Type:        string(rch.Type),
+			Name:        rch.Name,
+			DisplayName: rch.DisplayName,
+			LastPostAt:  rch.LastPostAt,
+		}
+		_ = m.db.UpsertChannel(stCh)
+
+		if rch.LastPostAt == 0 {
+			continue
+		}
+		localWM := localMap[rch.Id].WatermarkTS
+		since := windowStart
+		if localWM > 0 && localWM < windowStart {
+			since = localWM
+		}
+		jobs = append(jobs, backfillJob{
+			channel:    stCh,
+			sinceMs:    since,
+			remoteLast: rch.LastPostAt,
+		})
+	}
+
+	type fetchBatch struct {
+		channel    store.Channel
+		posts      []*model.Post
+		remoteLast int64
+		skipped    bool
+	}
+	batches := make([]fetchBatch, len(jobs))
+
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+
+	sem := make(chan struct{}, backfillConcurrency)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+
+	for i, job := range jobs {
+		wg.Add(1)
+		go func(idx int, j backfillJob) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-fetchCtx.Done():
+				batches[idx].skipped = true
+				return
+			}
+			defer func() { <-sem }()
+
+			postList, fetchErr := client.GetChannelPostsSince(fetchCtx, j.channel.ID, j.sinceMs)
+			if fetchErr != nil {
+				if isSkippableResourceError(fetchErr) {
+					log.Printf("[WARN] sync: backfill skipping channel %s: %s", j.channel.ID, mm.SanitizeSecret(fetchErr.Error()))
+					batches[idx].skipped = true
+					return
+				}
+				errMu.Lock()
+				var newAuth *mm.AuthError
+				var prevAuth *mm.AuthError
+				if firstErr == nil || (errors.As(fetchErr, &newAuth) && !errors.As(firstErr, &prevAuth)) {
+					firstErr = fetchErr
+				}
+				cancelFetch()
+				errMu.Unlock()
+				batches[idx].skipped = true
+				return
+			}
+			batches[idx] = fetchBatch{
+				channel:    j.channel,
+				posts:      mm.ExtractSortedPosts(postList),
+				remoteLast: j.remoteLast,
+			}
+		}(i, job)
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return handleErr(firstErr)
+	}
+
+	syncedChannels := 0
+	updatedItems := 0
+	for _, batch := range batches {
+		if batch.skipped {
+			continue
+		}
+		syncedChannels++
+		ch := batch.channel
+		maxTS := batch.remoteLast
+		for _, post := range batch.posts {
+			m.cachePost(post)
+			sender, sErr := m.getSender(ctx, client, post.UserId, "")
+			if sErr != nil {
+				return handleErr(sErr)
+			}
+			res, pErr := eng.BackfillPost(post, &ch, sender, nil)
+			if pErr != nil {
+				log.Printf("[ERROR] sync: backfill_post %s failed: %s", post.Id, mm.SanitizeSecret(pErr.Error()))
+				continue
+			}
+			if res != nil {
+				updatedItems++
+			}
+			postTS := post.CreateAt
+			if post.UpdateAt > postTS {
+				postTS = post.UpdateAt
+			}
+			if postTS > maxTS {
+				maxTS = postTS
+			}
+		}
+		// UpdateChannelWatermark uses monotonic MAX, so stored watermarks are never lowered.
+		if maxTS > 0 {
+			_ = m.db.UpdateChannelWatermark(ch.ID, maxTS)
+		}
+	}
+
+	syncTS := nowMs()
+	m.stateMu.Lock()
+	if m.generation == gen {
+		m.lastSyncAt = &syncTS
+	}
+	m.stateMu.Unlock()
+
+	result := &SyncResult{
+		OK:             true,
+		Mode:           "backfill",
+		SyncedChannels: syncedChannels,
+		UpdatedItems:   updatedItems,
+	}
+	m.emitChange(map[string]any{
+		"type":          "refresh",
+		"reason":        "backfill",
+		"updated_items": updatedItems,
+		"sync":          m.Status(),
+	})
+	return result, nil
 }
 
 func (m *Manager) cachePost(p *model.Post) {
@@ -1476,6 +1778,25 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 			return nil, err
 		}
 
+		m.stateMu.RLock()
+		meID := ""
+		if m.me != nil {
+			meID = m.me.ID
+		}
+		notifyFn := m.onNotify
+		m.stateMu.RUnlock()
+
+		var prevItem *store.Item
+		if notifyFn != nil && post.UserId != meID {
+			chType := ""
+			if ch != nil {
+				chType = ch.Type
+			}
+			if unitKey := engine.UnitKeyForPost(post, chType, channelID); unitKey != "" {
+				prevItem, _ = m.db.GetItem(unitKey)
+			}
+		}
+
 		updated, err := eng.ProcessPost(post, ch, sender, mentions, eventType == model.WebsocketEventPostEdited)
 		if err != nil {
 			return nil, err
@@ -1496,6 +1817,23 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 				"unit_key": updated.UnitKey,
 				"sync":     m.Status(),
 			})
+			if notifyFn != nil && post.UserId != meID && m.settingsStore.Load().NotificationsEnabled {
+				nowActionable := updated.State == "reply" || (updated.State == "task" && updated.NeedsReply)
+				wasActionable := prevItem != nil && (prevItem.State == "reply" || (prevItem.State == "task" && prevItem.NeedsReply))
+				createdOrReopened := prevItem == nil || !wasActionable
+				newMsgOnOpen := eventType == model.WebsocketEventPosted && prevItem != nil && post.Id != prevItem.LatestPostID
+				if nowActionable && (createdOrReopened || newMsgOnOpen) {
+					notifyFn(NotificationEvent{
+						UnitKey:     updated.UnitKey,
+						Title:       updated.Title,
+						Body:        updated.Preview,
+						ChannelName: updated.ChannelName,
+						SenderName:  updated.SenderName,
+						Priority:    updated.Priority,
+						TriggerKind: updated.TriggerKind,
+					})
+				}
+			}
 		}
 		return updated, nil
 
@@ -1567,7 +1905,7 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
-					log.Printf("sync: skipping reaction post %s: %s", reaction.PostId, mm.SanitizeSecret(err.Error()))
+					log.Printf("[WARN] sync: skipping reaction post %s: %s", reaction.PostId, mm.SanitizeSecret(err.Error()))
 					return nil, nil
 				}
 				post = fetched
@@ -1876,7 +2214,7 @@ func (m *Manager) LoadFullThread(ctx context.Context, unitKey string) ([]store.M
 	postList, err := client.GetPostThread(ctx, targetPostID)
 	if err != nil {
 		if isSkippableResourceError(err) {
-			log.Printf("sync: LoadFullThread(%s, post=%s) skipped: %s", unitKey, targetPostID, mm.SanitizeSecret(err.Error()))
+			log.Printf("[WARN] sync: LoadFullThread(%s, post=%s) skipped: %s", unitKey, targetPostID, mm.SanitizeSecret(err.Error()))
 		}
 		return nil, err
 	}
@@ -1987,6 +2325,7 @@ func (m *Manager) runLiveLoop(ctx context.Context, client mm.API, gen uint64) {
 			var authErr *mm.AuthError
 			if errors.As(err, &authErr) {
 				msg := mm.SanitizeSecret(authErr.Error())
+				log.Printf("[ERROR] sync: websocket auth error: %s", msg)
 				if m.setStatusForGen(gen, "auth_error", &msg) {
 					m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 				}
@@ -1994,6 +2333,7 @@ func (m *Manager) runLiveLoop(ctx context.Context, client mm.API, gen uint64) {
 			}
 
 			msg := mm.SanitizeSecret(err.Error())
+			log.Printf("[WARN] sync: websocket dial failed: %s", msg)
 			if m.setStatusForGen(gen, "reconnecting", &msg) {
 				m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 			}
@@ -2055,6 +2395,7 @@ func (m *Manager) consumeWS(ctx context.Context, ws mm.WSConn, gen uint64) (auth
 			}
 			if authErr := m.HandleWSResponse(resp); authErr != nil {
 				msg := mm.SanitizeSecret(authErr.Error())
+				log.Printf("[ERROR] sync: websocket auth error: %s", msg)
 				if m.setStatusForGen(gen, "auth_error", &msg) {
 					m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
 				}
@@ -2112,7 +2453,7 @@ func (m *Manager) consumeWS(ctx context.Context, ws mm.WSConn, gen uint64) (auth
 				if ev != nil {
 					evType = string(ev.EventType())
 				}
-				log.Printf("sync: handle ws event %q failed: %s", evType, mm.SanitizeSecret(err.Error()))
+				log.Printf("[ERROR] sync: handle ws event %q failed: %s", evType, mm.SanitizeSecret(err.Error()))
 			}
 
 		case _, ok := <-pingCh:

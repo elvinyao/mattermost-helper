@@ -382,9 +382,15 @@ func NewClient(baseURL, token string, verifySSL bool, opts ...Option) (*Client, 
 	c.tlsConfig = tlsCfg
 
 	if c.httpClient == nil {
+		// Clone tlsCfg before assigning to http.Transport so ForceAttemptHTTP2
+		// never mutates c.tlsConfig.NextProtos in place with "h2".
+		var transportTLS *tls.Config
+		if tlsCfg != nil {
+			transportTLS = tlsCfg.Clone()
+		}
 		tr := &http.Transport{
 			Proxy:               http.ProxyFromEnvironment,
-			TLSClientConfig:     tlsCfg,
+			TLSClientConfig:     transportTLS,
 			DialContext:         (&net.Dialer{Timeout: c.timeout, KeepAlive: 30 * time.Second}).DialContext,
 			ForceAttemptHTTP2:   true,
 			MaxIdleConns:        32,
@@ -1234,7 +1240,11 @@ func (c *Client) DialWebSocket(ctx context.Context, connID string, seq int64) (W
 	var tlsClone *tls.Config
 	if c.tlsConfig != nil {
 		tlsClone = c.tlsConfig.Clone()
+	} else {
+		tlsClone = &tls.Config{}
 	}
+	// WebSocket upgrades require HTTP/1.1; force ALPN http/1.1 even when REST uses HTTP/2.
+	tlsClone.NextProtos = []string{"http/1.1"}
 
 	// Abort an in-flight WebSocket HTTP upgrade if ctx cancels after TCP dial succeeds.
 	var (

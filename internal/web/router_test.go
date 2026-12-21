@@ -25,11 +25,13 @@ import (
 )
 
 type fakeSync struct {
-	mu          sync.Mutex
-	state       string
-	syncCalls   int
-	reloadCalls []config.ResolvedConnection
-	replyCalls  []struct {
+	mu            sync.Mutex
+	state         string
+	syncCalls     int
+	backfillCalls []int
+	backfillFn    func(ctx context.Context, hours int) (any, error)
+	reloadCalls   []config.ResolvedConnection
+	replyCalls    []struct {
 		unitKey string
 		text    string
 	}
@@ -47,6 +49,17 @@ func (f *fakeSync) SyncNow(_ context.Context) (any, error) {
 	defer f.mu.Unlock()
 	f.syncCalls++
 	return map[string]any{"synced": true, "calls": f.syncCalls}, nil
+}
+
+func (f *fakeSync) Backfill(ctx context.Context, hours int) (any, error) {
+	f.mu.Lock()
+	f.backfillCalls = append(f.backfillCalls, hours)
+	fn := f.backfillFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, hours)
+	}
+	return map[string]any{"ok": true, "mode": "backfill", "hours": hours, "synced_channels": 2, "updated_items": 1}, nil
 }
 
 func (f *fakeSync) Reload(conn config.ResolvedConnection) {
@@ -1395,31 +1408,75 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 		}
 	}
 
-	// Verify HTML structure: no native title=, no inline style=, language switcher moved out of rail-footer into Settings -> System.
+	// Verify HTML structure: Japanese default, no native title=, no inline style=, no #link-app, 4-tab Settings, Confirm modal, <select id="set-language">.
 	htmlBytes, _ := fs.ReadFile(StaticFS, "static/index.html")
 	htmlSrc := string(htmlBytes)
+	if !strings.Contains(htmlSrc, `<html lang="ja">`) {
+		t.Fatalf("expected <html lang=\"ja\"> default in index.html")
+	}
+	if !strings.Contains(htmlSrc, `<title>受信箱 — Mattermost Helper</title>`) {
+		t.Fatalf("expected Japanese default title in index.html")
+	}
 	if strings.Contains(htmlSrc, " title=") {
 		t.Fatalf("found conflicting native title= attribute in index.html")
 	}
 	if strings.Contains(htmlSrc, " style=") {
 		t.Fatalf("found inline style= attribute in index.html (violates strict CSP)")
 	}
-	if !strings.Contains(htmlSrc, `id="tooltip"`) || !strings.Contains(htmlSrc, `data-tab="system"`) ||
-		!strings.Contains(htmlSrc, `id="set-conn-url"`) || !strings.Contains(htmlSrc, `id="set-conn-token"`) ||
-		!strings.Contains(htmlSrc, `id="set-conn-verify-ssl"`) || !strings.Contains(htmlSrc, `id="filter-chips"`) ||
-		!strings.Contains(htmlSrc, `id="due-bar"`) || !strings.Contains(htmlSrc, `id="drawer-reply"`) ||
-		!strings.Contains(htmlSrc, `id="reply-rule-preview"`) || !strings.Contains(htmlSrc, `id="drawer-reply-send"`) ||
-		!strings.Contains(htmlSrc, `id="drawer-note-toggle"`) || !strings.Contains(htmlSrc, `id="set-track-outgoing-waiting"`) ||
-		!strings.Contains(htmlSrc, `id="drawer-load-thread"`) {
-		t.Fatalf("missing expected UI controls in index.html")
+	if strings.Contains(htmlSrc, `id="link-app"`) {
+		t.Fatalf("#link-app must be removed (external browser link #link-web only)")
+	}
+	if strings.Contains(htmlSrc, "lang-switcher") || strings.Contains(htmlSrc, "data-lang=") {
+		t.Fatalf("legacy 3-button .lang-switcher must be replaced by <select id=\"set-language\">")
+	}
+	for _, want := range []string{
+		`id="tooltip"`,
+		`class="nav-divider"`,
+		`id="clear-done-btn"`,
+		`id="confirm-modal"`,
+		`id="confirm-cancel"`,
+		`id="confirm-ok"`,
+		`id="link-web"`,
+		`data-tab="triggers"`,
+		`data-tab="focus"`,
+		`data-tab="mute"`,
+		`data-tab="system"`,
+		`id="chip-muted-users"`,
+		`id="set-language"`,
+		`id="set-notifications-enabled"`,
+		`id="set-lookback-hours"`,
+		`id="btn-backfill"`,
+		`id="set-done-retention-days"`,
+		`id="set-conn-url"`,
+		`id="set-conn-token"`,
+		`id="set-conn-verify-ssl"`,
+		`id="filter-chips"`,
+		`id="due-bar"`,
+		`id="drawer-reply"`,
+		`id="reply-rule-preview"`,
+		`id="drawer-reply-send"`,
+		`id="drawer-note-toggle"`,
+		`id="set-track-outgoing-waiting"`,
+		`id="drawer-load-thread"`,
+	} {
+		if !strings.Contains(htmlSrc, want) {
+			t.Fatalf("missing expected UI control %s in index.html", want)
+		}
 	}
 
-	// Verify global keydown handler guards IME composition (isComposing / keyCode === 229) BEFORE handling Escape.
+	// Verify global keydown handler guards IME composition (isComposing / keyCode === 229) BEFORE handling Escape,
+	// and app.js does not reference removed #link-app or window.confirm.
 	appBytes, err := fs.ReadFile(StaticFS, "static/app.js")
 	if err != nil {
 		t.Fatalf("read static/app.js: %v", err)
 	}
 	appSrc := string(appBytes)
+	if strings.Contains(appSrc, "link-app") || strings.Contains(appSrc, "linkApp") {
+		t.Fatalf("app.js must not reference removed #link-app")
+	}
+	if strings.Contains(appSrc, "window.confirm") {
+		t.Fatalf("app.js must use built-in #confirm-modal instead of window.confirm")
+	}
 	keydownRe := regexp.MustCompile(`(?s)document\.addEventListener\("keydown",\s*\(ev\)\s*=>\s*\{(.*?)\n  \}\);`)
 	kdMatches := keydownRe.FindAllStringSubmatch(appSrc, -1)
 	foundEscapeHandler := false
@@ -1441,14 +1498,6 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 	}
 	if strings.Index(htmlSrc, "/static/i18n.js") >= strings.Index(htmlSrc, "/static/app.js") {
 		t.Fatalf("i18n.js must load before app.js")
-	}
-	railStart := strings.Index(htmlSrc, `class="rail-footer"`)
-	railEnd := strings.Index(htmlSrc, `</aside>`)
-	if railStart < 0 || railEnd <= railStart {
-		t.Fatalf("could not locate rail-footer section")
-	}
-	if strings.Contains(htmlSrc[railStart:railEnd], "lang-switcher") || strings.Contains(htmlSrc[railStart:railEnd], "data-lang") {
-		t.Fatalf("language switcher must be inside Settings -> System, not in rail-footer")
 	}
 
 	// XSS payload returned safely as JSON without HTML reflection.
@@ -1561,9 +1610,20 @@ func TestI18nDictionaryParityAndReferences(t *testing.T) {
 	}
 
 	for _, loc := range locales {
-		if !strings.Contains(htmlSrc, `data-lang="`+loc+`"`) {
-			t.Fatalf("missing language button data-lang=%q in index.html", loc)
+		if !strings.Contains(htmlSrc, `<option value="`+loc+`">`) {
+			t.Fatalf("missing language option value=%q in <select id=\"set-language\">", loc)
 		}
+	}
+
+	// Verify i18n.js defaults explicitly to "ja" (never guesses navigator.language) and omits removed drawer.openApp keys.
+	if strings.Contains(i18nSrc, "navigator.language") {
+		t.Fatalf("i18n.js must default to \"ja\" instead of guessing navigator.language")
+	}
+	if _, hasOpenApp := enTable["drawer.openApp"]; hasOpenApp {
+		t.Fatalf("removed key drawer.openApp must not exist in i18n.js")
+	}
+	if _, hasOpenAppTip := enTable["drawer.openAppTip"]; hasOpenAppTip {
+		t.Fatalf("removed key drawer.openAppTip must not exist in i18n.js")
 	}
 
 	// Every declarative data-i18n* attribute in index.html must exist in MESSAGES.
@@ -1607,6 +1667,10 @@ type realSyncAdapter struct {
 
 func (a realSyncAdapter) SyncNow(ctx context.Context) (any, error) {
 	return a.m.SyncNow(ctx), nil
+}
+
+func (a realSyncAdapter) Backfill(ctx context.Context, hours int) (any, error) {
+	return a.m.Backfill(ctx, hours)
 }
 
 func (a realSyncAdapter) Reload(conn config.ResolvedConnection) {
@@ -1758,5 +1822,36 @@ func TestRealSyncManagerDemoModeIntegration(t *testing.T) {
 	}
 	if threadResp.Count < 1 || len(threadResp.Messages) != threadResp.Count {
 		t.Fatalf("unexpected demo load-thread response: %+v", threadResp)
+	}
+
+	// Demo mode backfill succeeds cleanly
+	bfRec := doReq(t, router, http.MethodPost, "/api/sync/backfill", map[string]any{"hours": 48})
+	if bfRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/sync/backfill in demo mode: %d (%s)", bfRec.Code, bfRec.Body.String())
+	}
+	bfBody := decodeMap(t, bfRec)
+	if bfBody["ok"] != true {
+		t.Fatalf("expected ok=true from demo backfill, got %+v", bfBody)
+	}
+
+	// Demo mode directory exposes seeded users and public/private channels
+	dirRec := doReq(t, router, http.MethodGet, "/api/directory", nil)
+	if dirRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/directory in demo mode: %d (%s)", dirRec.Code, dirRec.Body.String())
+	}
+	var dirResp struct {
+		Users    []directoryUser    `json:"users"`
+		Channels []directoryChannel `json:"channels"`
+	}
+	if err := json.Unmarshal(dirRec.Body.Bytes(), &dirResp); err != nil {
+		t.Fatalf("unmarshal demo directory: %v", err)
+	}
+	if len(dirResp.Users) < 4 || len(dirResp.Channels) < 3 {
+		t.Fatalf("expected seeded demo users & channels in /api/directory, got users=%d channels=%d", len(dirResp.Users), len(dirResp.Channels))
+	}
+	for _, ch := range dirResp.Channels {
+		if ch.Type == "D" || ch.Type == "G" {
+			t.Fatalf("directory channels must exclude DM/GM types, got %+v", ch)
+		}
 	}
 }

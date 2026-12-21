@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/mattermost/mattermost/server/public/model"
 
+	"mattermost-helper/internal/applog"
 	"mattermost-helper/internal/config"
 	"mattermost-helper/internal/store"
 	syncmgr "mattermost-helper/internal/sync"
@@ -41,6 +43,14 @@ type syncAdapter struct {
 
 func (a syncAdapter) SyncNow(ctx context.Context) (any, error) {
 	return a.m.SyncNow(ctx), nil
+}
+
+func (a syncAdapter) Backfill(ctx context.Context, hours int) (any, error) {
+	res, err := a.m.Backfill(ctx, hours)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 func (a syncAdapter) Reload(conn config.ResolvedConnection) {
@@ -295,6 +305,36 @@ type bulkClearFYIResp struct {
 	Cleared      int            `json:"cleared"`
 	ClearedItems []store.Item   `json:"cleared_items"`
 	Counts       map[string]int `json:"counts"`
+}
+
+type bulkClearDoneResp struct {
+	Deleted int            `json:"deleted"`
+	Counts  map[string]int `json:"counts"`
+}
+
+type directoryUser struct {
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+}
+
+type directoryChannel struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+	Type        string `json:"type"`
+	TeamName    string `json:"team_name"`
+}
+
+type directoryResp struct {
+	Users    []directoryUser    `json:"users"`
+	Channels []directoryChannel `json:"channels"`
+}
+
+type backfillResp struct {
+	OK     bool               `json:"ok"`
+	Result syncmgr.SyncResult `json:"result"`
+	Sync   syncmgr.Status     `json:"sync"`
 }
 
 type bulkRestoreResp struct {
@@ -1865,14 +1905,243 @@ func TestLiveMattermostEndToEnd(t *testing.T) {
 	t.Logf("PASS TC-14: CSRF 403 (code=%s), 415 text/plain guard, and real Mattermost 401 invalid PAT -> stable auth_error verified", csrfErr.Code)
 
 	// =========================================================================
+	// TC-15 — muted_users (1v1 DM ignored, channel @me preserved) + GET /api/directory
+	// =========================================================================
+	daveUsername := "dave" + mm.suffix
+	daveUser, _, err := mm.meClient.CreateUser(ctx, &model.User{
+		Username:  daveUsername,
+		Email:     daveUsername + "@acme.test",
+		Password:  e2ePassword,
+		FirstName: "Dave",
+		LastName:  "Chen",
+	})
+	if err != nil {
+		t.Fatalf("TC-15: CreateUser(%q): %v", daveUsername, err)
+	}
+	if _, _, err := mm.meClient.AddTeamMember(ctx, mm.team.Id, daveUser.Id); err != nil {
+		t.Fatalf("TC-15: AddTeamMember(dave): %v", err)
+	}
+	if _, _, err := mm.meClient.AddChannelMember(ctx, mm.chInfra.Id, daveUser.Id); err != nil {
+		t.Fatalf("TC-15: AddChannelMember(dave): %v", err)
+	}
+	daveClient := model.NewAPIv4Client(mm.mmURL)
+	if _, _, err := daveClient.Login(ctx, daveUser.Username, e2ePassword); err != nil {
+		t.Fatalf("TC-15: login dave: %v", err)
+	}
+	dmDave, _, err := mm.meClient.CreateDirectChannel(ctx, mm.meUser.Id, daveUser.Id)
+	if err != nil {
+		t.Fatalf("TC-15: CreateDirectChannel(me, dave): %v", err)
+	}
+
+	muteSettings := getSettings(t, stack2.server.URL)
+	muteSettings.MutedUsers = []string{daveUser.Username}
+	savedMuteSettings := putSettings(t, stack2.server.URL, muteSettings)
+	if len(savedMuteSettings.MutedUsers) != 1 || savedMuteSettings.MutedUsers[0] != daveUser.Username {
+		t.Fatalf("TC-15: expected muted_users=[%s], got %+v", daveUser.Username, savedMuteSettings.MutedUsers)
+	}
+
+	// Dave sends a 1v1 DM (must be ignored by muted_users) followed by a channel @me mention (must still be captured!).
+	_ = createPost(daveClient, &model.Post{
+		ChannelId: dmDave.Id,
+		Message:   "Muted 1v1 DM chatter from Dave that should be ignored",
+	})
+	daveDMKey := "dm:" + dmDave.Id
+
+	time.Sleep(150 * time.Millisecond)
+	daveMentionPost := createPost(daveClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   fmt.Sprintf("@%s urgent incident handoff in channel from muted DM user", mm.meUser.Username),
+	})
+	daveMentionKey := "thread:" + daveMentionPost.Id
+	waitForItem(t, stack2.server.URL, daveMentionKey, "TC-15 channel @me from muted_users still captured", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.TriggerKind == "mention" && it.LatestPostID == daveMentionPost.Id, "waiting for dave channel @me"
+	})
+	assertNotCaptured(t, stack2.server.URL, daveDMKey, "TC-15 muted_users 1v1 DM")
+
+	// Verify GET /api/directory returns cached users & public/private channels (excluding D/G).
+	dirCode, dirRaw := doJSON(t, http.MethodGet, stack2.server.URL+"/api/directory", nil)
+	if dirCode != http.StatusOK {
+		t.Fatalf("TC-15: GET /api/directory status=%d body=%s", dirCode, string(dirRaw))
+	}
+	var dir directoryResp
+	if err := json.Unmarshal(dirRaw, &dir); err != nil {
+		t.Fatalf("TC-15: decode GET /api/directory: %v (raw=%s)", err, string(dirRaw))
+	}
+	foundUsers := make(map[string]bool, len(dir.Users))
+	for _, u := range dir.Users {
+		if strings.TrimSpace(u.Username) == "" {
+			t.Fatalf("TC-15: directory returned user with empty username: %+v", u)
+		}
+		foundUsers[u.Username] = true
+	}
+	for _, wantUser := range []string{mm.aliceUser.Username, mm.bobUser.Username, daveUser.Username} {
+		if !foundUsers[wantUser] {
+			t.Fatalf("TC-15: directory missing expected user %q (got=%+v)", wantUser, dir.Users)
+		}
+	}
+	foundChannels := make(map[string]bool, len(dir.Channels))
+	for _, ch := range dir.Channels {
+		if ch.Type == "D" || ch.Type == "G" {
+			t.Fatalf("TC-15: directory must exclude DM/GM channels, got %+v", ch)
+		}
+		foundChannels[ch.Name] = true
+	}
+	for _, wantCh := range []string{mm.chInfra.Name, mm.chWatercooler.Name} {
+		if !foundChannels[wantCh] {
+			t.Fatalf("TC-15: directory missing expected channel %q (got=%+v)", wantCh, dir.Channels)
+		}
+	}
+	t.Logf("PASS TC-15: muted_users ignored 1v1 DM (%s) while preserving channel @me (%s); GET /api/directory returned %d users & %d channels (0 DM/GM)",
+		daveDMKey, daveMentionKey, len(dir.Users), len(dir.Channels))
+
+	// =========================================================================
+	// TC-16 — POST /api/sync/backfill Skip Rules + POST /api/items/bulk-clear-done
+	// =========================================================================
+	// Create a real @me item, wait for capture, then mark it done WITH note + tag + due_at (protected done item).
+	bfProtectedPost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   fmt.Sprintf("@%s backfill skip & protected bulk-clear-done test", mm.meUser.Username),
+	})
+	bfProtectedKey := "thread:" + bfProtectedPost.Id
+	waitForItem(t, stack2.server.URL, bfProtectedKey, "TC-16 backfill candidate captured", func(it *store.Item) (bool, string) {
+		return it.State == "reply" && it.LatestPostID == bfProtectedPost.Id, "waiting for backfill test post"
+	})
+	bfDue := time.Now().Add(48 * time.Hour).UnixMilli()
+	bfPatched := patchItem(t, stack2.server.URL, bfProtectedKey, map[string]any{
+		"state":  "done",
+		"note":   "Protected done item with note, tag, and due date",
+		"tag":    "audit",
+		"due_at": bfDue,
+	})
+	if bfPatched.Item.State != "done" || bfPatched.Item.Note == "" || bfPatched.Item.Tag != "audit" || bfPatched.Item.DueAt == nil {
+		t.Fatalf("TC-16: expected protected done item with note/tag/due_at, got %+v", bfPatched.Item)
+	}
+
+	// Capture an open reply item's unread_count before backfill so we can assert zero inflation.
+	_, dmBeforeBF := getItemDetail(t, stack2.server.URL, dmUnitKey)
+	if dmBeforeBF == nil {
+		t.Fatalf("TC-16: expected %s to exist before backfill", dmUnitKey)
+	}
+	unreadBeforeBF := dmBeforeBF.Item.UnreadCount
+
+	// Reject out-of-range backfill hours with HTTP 400.
+	if badBFCode, badBFRaw := doJSON(t, http.MethodPost, stack2.server.URL+"/api/sync/backfill", map[string]any{"hours": 721}); badBFCode != http.StatusBadRequest {
+		t.Fatalf("TC-16: expected HTTP 400 for hours=721, got status=%d body=%s", badBFCode, string(badBFRaw))
+	}
+	if badBFCode, badBFRaw := doJSON(t, http.MethodPost, stack2.server.URL+"/api/sync/backfill", map[string]any{"hours": -1}); badBFCode != http.StatusBadRequest {
+		t.Fatalf("TC-16: expected HTTP 400 for hours=-1, got status=%d body=%s", badBFCode, string(badBFRaw))
+	}
+
+	// Run POST /api/sync/backfill over the last 24h -> must skip stored/non-newer posts!
+	bfCode, bfRaw := doJSON(t, http.MethodPost, stack2.server.URL+"/api/sync/backfill", map[string]any{"hours": 24})
+	if bfCode != http.StatusOK {
+		t.Fatalf("TC-16: POST /api/sync/backfill status=%d body=%s", bfCode, string(bfRaw))
+	}
+	var bfResp backfillResp
+	if err := json.Unmarshal(bfRaw, &bfResp); err != nil {
+		t.Fatalf("TC-16: decode POST /api/sync/backfill: %v (raw=%s)", err, string(bfRaw))
+	}
+	if !bfResp.OK || !bfResp.Result.OK || bfResp.Result.Mode != "backfill" || bfResp.Result.SyncedChannels < 1 {
+		t.Fatalf("TC-16: unexpected backfill response: %+v", bfResp)
+	}
+
+	// Confirm protected done item was NOT reopened and open DM unread_count did NOT inflate.
+	_, bfProtectedAfter := getItemDetail(t, stack2.server.URL, bfProtectedKey)
+	if bfProtectedAfter == nil || bfProtectedAfter.Item.State != "done" {
+		t.Fatalf("TC-16: backfill reopened done item %s: %+v", bfProtectedKey, bfProtectedAfter)
+	}
+	_, dmAfterBF := getItemDetail(t, stack2.server.URL, dmUnitKey)
+	if dmAfterBF == nil || dmAfterBF.Item.UnreadCount != unreadBeforeBF {
+		t.Fatalf("TC-16: backfill inflated unread_count on %s: before=%d after=%+v", dmUnitKey, unreadBeforeBF, dmAfterBF)
+	}
+
+	// Verify POST /api/items/bulk-clear-done deletes ALL done items including protected ones (note/tag/due_at).
+	doneBeforeClear := listItems(t, stack2.server.URL, "done")
+	if len(doneBeforeClear.Items) < 2 {
+		t.Fatalf("TC-16: expected >=2 done items before bulk-clear-done, got %d", len(doneBeforeClear.Items))
+	}
+	replyCountBeforeClear := doneBeforeClear.Counts["reply"]
+	taskCountBeforeClear := doneBeforeClear.Counts["task"]
+
+	cdCode, cdRaw := doJSON(t, http.MethodPost, stack2.server.URL+"/api/items/bulk-clear-done", nil)
+	if cdCode != http.StatusOK {
+		t.Fatalf("TC-16: POST /api/items/bulk-clear-done status=%d body=%s", cdCode, string(cdRaw))
+	}
+	var cdResp bulkClearDoneResp
+	if err := json.Unmarshal(cdRaw, &cdResp); err != nil {
+		t.Fatalf("TC-16: decode bulk-clear-done: %v (raw=%s)", err, string(cdRaw))
+	}
+	if cdResp.Deleted != len(doneBeforeClear.Items) || cdResp.Counts["done"] != 0 {
+		t.Fatalf("TC-16: expected deleted=%d counts[done]=0, got %+v", len(doneBeforeClear.Items), cdResp)
+	}
+	if remaining := len(listItems(t, stack2.server.URL, "done").Items); remaining != 0 {
+		t.Fatalf("TC-16: expected 0 done items after bulk-clear-done, got %d", remaining)
+	}
+	assertNotCaptured(t, stack2.server.URL, bfProtectedKey, "TC-16 protected done item after bulk-clear-done")
+	if cdResp.Counts["reply"] != replyCountBeforeClear || cdResp.Counts["task"] != taskCountBeforeClear {
+		t.Fatalf("TC-16: bulk-clear-done altered non-done counts: reply %d->%d task %d->%d",
+			replyCountBeforeClear, cdResp.Counts["reply"], taskCountBeforeClear, cdResp.Counts["task"])
+	}
+	t.Logf("PASS TC-16: Backfill skipped stored/non-newer posts (done preserved, unread_count=%d unchanged); bulk-clear-done deleted %d done items including protected note/tag/due_at item",
+		unreadBeforeBF, cdResp.Deleted)
+
+	// =========================================================================
+	// TC-17 — applog Sanitized Error Log (<data_dir>/error.log, ZERO raw PAT leak)
+	// =========================================================================
+	logDir := t.TempDir()
+	logger, err := applog.Init(logDir)
+	if err != nil {
+		t.Fatalf("TC-17: applog.Init(%s): %v", logDir, err)
+	}
+	errLogPath := logger.Path()
+	if filepath.Clean(errLogPath) != filepath.Join(logDir, "error.log") {
+		t.Fatalf("TC-17: unexpected error log path %q, want %q", errLogPath, filepath.Join(logDir, "error.log"))
+	}
+
+	// Lazy creation: pure info output must not create error.log.
+	stdLogger := log.New(logger.StdLogWriter(), "", log.LstdFlags)
+	stdLogger.Printf("Mattermost Helper listening on http://127.0.0.1:8787/")
+	if _, statErr := os.Stat(errLogPath); !os.IsNotExist(statErr) {
+		t.Fatalf("TC-17: expected lazy error.log to not exist after info line, statErr=%v", statErr)
+	}
+
+	// Write error/warn/panic lines embedding the real PAT in Bearer, query, JSON, and URL userinfo forms.
+	stdLogger.Printf("[ERROR] Mattermost sync failed: Authorization: Bearer %s token=%s url=https://me:%s@mattermost:8065/api/v4/users/me", mm.pat, mm.pat, mm.pat)
+	logger.Warn(`ws auth failed {"token":"%s"}`, mm.pat)
+	logger.LogPanic("fatal panic with Bearer "+mm.pat, []byte("goroutine 1 [running]:\nmain.main()"))
+	if err := logger.Close(); err != nil {
+		t.Fatalf("TC-17: logger.Close: %v", err)
+	}
+
+	fi, err := os.Stat(errLogPath)
+	if err != nil {
+		t.Fatalf("TC-17: expected error.log to exist after errors: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("TC-17: expected error.log mode 0600, got %o", perm)
+	}
+	logBytes, err := os.ReadFile(errLogPath)
+	if err != nil {
+		t.Fatalf("TC-17: read error.log: %v", err)
+	}
+	logText := string(logBytes)
+	if strings.Contains(logText, mm.pat) {
+		t.Fatalf("TC-17: error.log leaked raw PAT!\n%s", logText)
+	}
+	if !strings.Contains(logText, "[ERROR]") || !strings.Contains(logText, "[PANIC]") || !strings.Contains(logText, "[REDACTED]") {
+		t.Fatalf("TC-17: error.log missing expected redacted error/panic entries:\n%s", logText)
+	}
+	t.Logf("PASS TC-17: applog lazily wrote 0600 %s with [ERROR]/[WARN]/[PANIC] entries and ZERO raw PAT leak", errLogPath)
+
+	// =========================================================================
 	// Browser-Showcase Prep (live connected state saved to MM_E2E_KEEP_DATA_DIR)
 	// =========================================================================
-	// 1) Set language to "zh" so live browser walkthrough opens in crisp Chinese.
+	// 1) Set language to "ja" so live browser walkthrough opens in our v0.3 Japanese default UI.
 	showcaseSettings := getSettings(t, stack2.server.URL)
-	showcaseSettings.Language = "zh"
+	showcaseSettings.Language = "ja"
 	savedShowcaseSettings := putSettings(t, stack2.server.URL, showcaseSettings)
-	if savedShowcaseSettings.Language != "zh" {
-		t.Fatalf("Showcase prep: expected language=zh, got %q", savedShowcaseSettings.Language)
+	if savedShowcaseSettings.Language != "ja" {
+		t.Fatalf("Showcase prep: expected language=ja, got %q", savedShowcaseSettings.Language)
 	}
 
 	// 2) Ensure tasks include overdue yesterday (slowKey), today (designKey), and tomorrow (shipKey).
@@ -1881,10 +2150,10 @@ func TestLiveMattermostEndToEnd(t *testing.T) {
 		t.Fatalf("Showcase prep: failed to set today due_at on %s", designKey)
 	}
 
-	// 3) Create 1 live snoozed item backed by a real Mattermost post (via reply keyword "明天再看" -> snooze).
+	// 3) Create 1 live snoozed item backed by a real Mattermost post (via reply keyword "明日確認" -> snooze).
 	snoozePost := createPost(mm.aliceClient, &model.Post{
 		ChannelId: mm.chWatercooler.Id,
-		Message:   fmt.Sprintf("@%s 下周同步一下监控告警阈值和值班轮换", mm.meUser.Username),
+		Message:   fmt.Sprintf("@%s 来週の監視アラート閾値とオンコール当番を確認しましょう", mm.meUser.Username),
 	})
 	snoozeKey := "thread:" + snoozePost.Id
 	waitForItem(t, stack2.server.URL, snoozeKey, "Showcase prep @me post for snooze", func(it *store.Item) (bool, string) {
@@ -1894,13 +2163,30 @@ func TestLiveMattermostEndToEnd(t *testing.T) {
 	_ = createPost(mm.meClient, &model.Post{
 		ChannelId: mm.chWatercooler.Id,
 		RootId:    snoozePost.Id,
-		Message:   "收到，明天再看",
+		Message:   "了解です、明日確認！",
 	})
 	waitForItem(t, stack2.server.URL, snoozeKey, "Showcase prep snoozed item", func(it *store.Item) (bool, string) {
 		return it.State == "snoozed" && it.SnoozeUntil != nil, "waiting for snoozed state"
 	})
 
-	// 4) Final audit of every item in the live showcase DB.
+	// 4) Seed 2 clean live Done items (1 unprotected, 1 noted) so the Done view & Clear Done modal are immediately inspectable.
+	doneShowcasePost := createPost(mm.aliceClient, &model.Post{
+		ChannelId: mm.chInfra.Id,
+		Message:   fmt.Sprintf("@%s 本番デプロイ手順書の最終レビューありがとうございます", mm.meUser.Username),
+	})
+	doneShowcaseKey := "thread:" + doneShowcasePost.Id
+	waitForItem(t, stack2.server.URL, doneShowcaseKey, "Showcase prep done item", func(it *store.Item) (bool, string) {
+		return it.State == "reply", "waiting for done showcase candidate"
+	})
+	patchItem(t, stack2.server.URL, doneShowcaseKey, map[string]any{
+		"state": "done",
+		"note":  "レビュー完了・リリース承認済み",
+	})
+	patchItem(t, stack2.server.URL, daveMentionKey, map[string]any{
+		"state": "done",
+	})
+
+	// 5) Final audit of every item in the live showcase DB.
 	finalAll := listItems(t, stack2.server.URL, "")
 	var (
 		hasReplyDM      bool
@@ -1945,8 +2231,8 @@ func TestLiveMattermostEndToEnd(t *testing.T) {
 		t.Fatalf("Showcase audit: expected overdue/today/tomorrow tasks, got overdue=%t today=%t tomorrow=%t",
 			hasOverdueTask, hasTodayTask, hasTomorrowTask)
 	}
-	if finalAll.Counts["waiting"] < 1 || finalAll.Counts["fyi"] < 1 || finalAll.Counts["snoozed"] < 1 {
-		t.Fatalf("Showcase audit: expected waiting>=1 fyi>=1 snoozed>=1, got counts=%v", finalAll.Counts)
+	if finalAll.Counts["waiting"] < 1 || finalAll.Counts["fyi"] < 1 || finalAll.Counts["snoozed"] < 1 || finalAll.Counts["done"] < 2 {
+		t.Fatalf("Showcase audit: expected waiting>=1 fyi>=1 snoozed>=1 done>=2, got counts=%v", finalAll.Counts)
 	}
-	t.Logf("PASS Showcase Prep: language=zh, zero /_redirect/pl/ links, counts=%v (dataDir=%s)", finalAll.Counts, dataDir)
+	t.Logf("PASS Showcase Prep: language=ja, zero /_redirect/pl/ links, counts=%v (dataDir=%s)", finalAll.Counts, dataDir)
 }

@@ -344,7 +344,10 @@ func TestUserSettingsJSONAndStore(t *testing.T) {
 	defaults := DefaultUserSettings()
 	if len(defaults.EmojiRules) != 4 || !defaults.TrackOutgoingWaiting || !defaults.IgnoreBots ||
 		defaults.WaitingTimeoutHours != 24 || defaults.FYIAutoArchiveDays != 3 ||
-		defaults.DefaultSnoozeHours != 4 || defaults.Language != "" {
+		defaults.DefaultSnoozeHours != 4 || defaults.InitialLookbackHours != 72 ||
+		defaults.DoneRetentionDays != 30 || !defaults.NotificationsEnabled ||
+		defaults.MutedUsers == nil || len(defaults.MutedUsers) != 0 ||
+		defaults.Language != "ja" {
 		t.Fatalf("unexpected defaults: %+v", defaults)
 	}
 	wantDefaultRules := []EmojiRule{
@@ -357,7 +360,7 @@ func TestUserSettingsJSONAndStore(t *testing.T) {
 		t.Fatalf("default emoji rules mismatch:\ngot:  %+v\nwant: %+v", defaults.EmojiRules, wantDefaultRules)
 	}
 
-	// Legacy v0.1 settings JSON without reply_keywords or track_outgoing_waiting loads cleanly with defaults.
+	// Legacy v0.1/v0.2 settings JSON without v0.3 fields loads cleanly with defaults.
 	var legacy UserSettings
 	if err := json.Unmarshal([]byte(`{
 		"emoji_rules": [{"emoji": "pushpin", "action": "task"}],
@@ -365,17 +368,46 @@ func TestUserSettingsJSONAndStore(t *testing.T) {
 	}`), &legacy); err != nil {
 		t.Fatalf("legacy unmarshal failed: %v", err)
 	}
-	if !legacy.TrackOutgoingWaiting || len(legacy.EmojiRules) != 1 || legacy.EmojiRules[0].ReplyKeywords == nil || len(legacy.EmojiRules[0].ReplyKeywords) != 0 {
+	if !legacy.TrackOutgoingWaiting || len(legacy.EmojiRules) != 1 || legacy.EmojiRules[0].ReplyKeywords == nil || len(legacy.EmojiRules[0].ReplyKeywords) != 0 ||
+		legacy.InitialLookbackHours != DefaultInitialLookbackHours ||
+		legacy.DoneRetentionDays != DefaultDoneRetentionDays ||
+		!legacy.NotificationsEnabled ||
+		legacy.MutedUsers == nil || len(legacy.MutedUsers) != 0 ||
+		legacy.Language != "ja" {
 		t.Fatalf("unexpected legacy unmarshal: %+v", legacy)
 	}
 
-	// Explicit track_outgoing_waiting=false is preserved.
-	var disabledOutgoing UserSettings
-	if err := json.Unmarshal([]byte(`{"track_outgoing_waiting": false}`), &disabledOutgoing); err != nil {
-		t.Fatalf("track_outgoing_waiting=false unmarshal failed: %v", err)
+	// Legacy explicit empty language "" remains accepted for backward compatibility.
+	var legacyEmptyLang UserSettings
+	if err := json.Unmarshal([]byte(`{"language": ""}`), &legacyEmptyLang); err != nil {
+		t.Fatalf("legacy empty language unmarshal failed: %v", err)
 	}
-	if disabledOutgoing.TrackOutgoingWaiting {
-		t.Fatalf("expected track_outgoing_waiting=false")
+	if legacyEmptyLang.Language != "" {
+		t.Fatalf("expected empty language preserved, got %q", legacyEmptyLang.Language)
+	}
+
+	// Explicit false booleans, 0 done_retention_days (keep forever), and boundary values are honored.
+	var disabledOutgoing UserSettings
+	if err := json.Unmarshal([]byte(`{
+		"track_outgoing_waiting": false,
+		"notifications_enabled": false,
+		"muted_users": [" @spam ", "", "noisy"],
+		"initial_lookback_hours": 720,
+		"done_retention_days": 0
+	}`), &disabledOutgoing); err != nil {
+		t.Fatalf("explicit v0.3 settings unmarshal failed: %v", err)
+	}
+	if disabledOutgoing.TrackOutgoingWaiting || disabledOutgoing.NotificationsEnabled ||
+		disabledOutgoing.InitialLookbackHours != 720 || disabledOutgoing.DoneRetentionDays != 0 ||
+		!reflect.DeepEqual(disabledOutgoing.MutedUsers, []string{"@spam", "noisy"}) {
+		t.Fatalf("unexpected v0.3 unmarshal: %+v", disabledOutgoing)
+	}
+	var minMax UserSettings
+	if err := json.Unmarshal([]byte(`{"initial_lookback_hours": 1, "done_retention_days": 3650}`), &minMax); err != nil {
+		t.Fatalf("boundary values failed: %v", err)
+	}
+	if minMax.InitialLookbackHours != 1 || minMax.DoneRetentionDays != 3650 {
+		t.Fatalf("unexpected boundary settings: %+v", minMax)
 	}
 
 	// JSON roundtrip
@@ -421,6 +453,13 @@ func TestUserSettingsJSONAndStore(t *testing.T) {
 		`{"waiting_timeout_hours": 5000}`,
 		`{"fyi_auto_archive_days": 0}`,
 		`{"default_snooze_hours": 0}`,
+		`{"initial_lookback_hours": 0}`,
+		`{"initial_lookback_hours": -5}`,
+		`{"initial_lookback_hours": 721}`,
+		`{"done_retention_days": -1}`,
+		`{"done_retention_days": 3651}`,
+		`{"notifications_enabled": "yes"}`,
+		`{"muted_users": "alice"}`,
 		`{"ignore_bots": "yes"}`,
 		`{"vip_users": "alice"}`,
 		`{"language": "fr"}`,
@@ -453,11 +492,15 @@ func TestUserSettingsJSONAndStore(t *testing.T) {
 	updated.VIPUsers = []string{"ceo"}
 	updated.VIPChannels = []string{"incidents"}
 	updated.MutedChannels = []string{"random"}
+	updated.MutedUsers = []string{"spam-bot"}
 	updated.IgnoreBots = false
 	updated.Keywords = []string{"outage", "P0"}
 	updated.WaitingTimeoutHours = 48
 	updated.FYIAutoArchiveDays = 7
 	updated.DefaultSnoozeHours = 2
+	updated.InitialLookbackHours = 168
+	updated.DoneRetentionDays = 14
+	updated.NotificationsEnabled = false
 	updated.Language = "zh"
 
 	saved, err := ss.Save(updated)

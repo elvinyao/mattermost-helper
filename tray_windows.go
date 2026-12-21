@@ -65,6 +65,12 @@ func (t *windowsTray) Enabled() bool {
 	return true
 }
 
+func (t *windowsTray) IsQuiet() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.quiet
+}
+
 func (t *windowsTray) Start() {
 	t.mu.Lock()
 	if t.started || t.stopped {
@@ -132,9 +138,16 @@ func (t *windowsTray) onReady() {
 		systray.Quit()
 		return
 	}
-	labels := trayicon.FormatTrayLabels(t.lang, t.replyCount, t.vipCount, t.quiet)
+	replyCount := t.replyCount
+	vipCount := t.vipCount
 	quiet := t.quiet
+	labels := trayicon.FormatTrayLabels(t.lang, replyCount, vipCount, quiet)
 	t.mu.Unlock()
+
+	// Set crisp tray icon and tooltip immediately on startup so Windows never
+	// flashes a blank tray slot before menu construction finishes.
+	systray.SetIcon(trayicon.RenderICO(replyCount, vipCount > 0, quiet))
+	systray.SetTooltip(labels.Tooltip)
 
 	// Left-click on Windows 11 tray icon restores & focuses the main window.
 	// Right-click keeps fyne.io/systray's native popup menu behavior.

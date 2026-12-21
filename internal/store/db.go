@@ -371,6 +371,31 @@ func (db *DB) GetUser(userID string) (*User, error) {
 	return &u, nil
 }
 
+// ListUsers returns all cached Mattermost users ordered by LOWER(username) ASC, id ASC.
+func (db *DB) ListUsers() ([]User, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	rows, err := db.sql.Query(
+		`SELECT id, username, display_name, updated_at
+		 FROM users ORDER BY LOWER(username) ASC, id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	users := make([]User, 0)
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.UpdatedAt); err != nil {
+			return nil, err
+		}
+		users = append(users, u)
+	}
+	return users, rows.Err()
+}
+
 // --- channels ---
 
 func (db *DB) UpsertChannel(ch Channel) error {
@@ -1030,6 +1055,25 @@ func (db *DB) AddMessage(msg Message) error {
 	return err
 }
 
+// HasMessage reports whether a message with the given Mattermost post_id is already stored.
+func (db *DB) HasMessage(postID string) (bool, error) {
+	if postID == "" {
+		return false, nil
+	}
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+
+	var exists int
+	err := db.sql.QueryRow("SELECT 1 FROM messages WHERE post_id = ? LIMIT 1", postID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (db *DB) ListMessages(unitKey string, limit int) ([]Message, error) {
 	if limit <= 0 {
 		limit = 30
@@ -1141,6 +1185,90 @@ func (db *DB) BulkClearFYI() (int, error) {
 	}
 	n, err := res.RowsAffected()
 	return int(n), err
+}
+
+// PurgeOldDone deletes unprotected done items updated at or before cutoffMs along with their
+// associated messages in a single transaction. Items with a non-empty note, non-empty tag, or
+// non-null due_at are protected and left untouched. tracked_threads and channels are untouched.
+func (db *DB) PurgeOldDone(cutoffMs int64) (int, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	const cond = `state = 'done'
+		AND updated_at <= ?
+		AND TRIM(COALESCE(note, ''), ' ' || char(9) || char(10) || char(13)) = ''
+		AND TRIM(COALESCE(tag, ''), ' ' || char(9) || char(10) || char(13)) = ''
+		AND due_at IS NULL`
+
+	if _, err := tx.Exec(
+		`DELETE FROM messages WHERE unit_key IN (SELECT unit_key FROM items WHERE `+cond+`)`,
+		cutoffMs,
+	); err != nil {
+		return 0, err
+	}
+
+	res, err := tx.Exec(`DELETE FROM items WHERE `+cond, cutoffMs)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	tx = nil
+	return int(n), nil
+}
+
+// BulkClearDone deletes ALL done items (including protected ones with note/tag/due_at) and
+// their associated messages in a single transaction. tracked_threads and channels are untouched.
+func (db *DB) BulkClearDone() (int, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	if _, err := tx.Exec(
+		`DELETE FROM messages WHERE unit_key IN (SELECT unit_key FROM items WHERE state = 'done')`,
+	); err != nil {
+		return 0, err
+	}
+
+	res, err := tx.Exec(`DELETE FROM items WHERE state = 'done'`)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	tx = nil
+	return int(n), nil
 }
 
 // --- demo data ---
@@ -1537,6 +1665,46 @@ func (db *DB) SeedDemoData() error {
 			if err := db.AddMessage(m); err != nil {
 				return err
 			}
+		}
+	}
+
+	demoUsers := []struct {
+		id          string
+		username    string
+		displayName string
+	}{
+		{"u-alice", "alice", "Alice Wang"},
+		{"u-bob", "bob", "Bob Smith"},
+		{"u-kenji", "kenji", "Kenji Sato"},
+		{"u-elena", "elena", "Elena Chen"},
+		{"u-lin", "lin", "林致远"},
+		{"u-maya", "maya", "Maya Patel"},
+		{"u-david", "david", "David Kim"},
+		{"u-sara", "sara", "Sara Lin"},
+		{"u-claire", "claire", "Claire Wu"},
+		{"u-alex", "alex", "Alex Rivera"},
+	}
+	for _, u := range demoUsers {
+		if err := db.UpsertUser(u.id, u.username, u.displayName); err != nil {
+			return err
+		}
+	}
+
+	demoChannels := []Channel{
+		{ID: "demo-ch-platform", TeamID: "demo-team-eng", TeamName: "engineering", Type: "O", Name: "platform-infra", DisplayName: "Platform Infra", LastPostAt: now - 6*hour},
+		{ID: "demo-ch-design", TeamID: "demo-team-prod", TeamName: "product", Type: "P", Name: "design-review", DisplayName: "Design Review", LastPostAt: now - 52*hour},
+		{ID: "demo-ch-random", TeamID: "demo-team-eng", TeamName: "engineering", Type: "O", Name: "random", DisplayName: "Random", LastPostAt: now - 12*hour},
+		{ID: "demo-ch-ci-alerts", TeamID: "demo-team-eng", TeamName: "engineering", Type: "O", Name: "ci-alerts", DisplayName: "CI Alerts", LastPostAt: now - 1*hour},
+		{ID: "demo-ch-sec", TeamID: "demo-team-eng", TeamName: "engineering", Type: "P", Name: "security-ops", DisplayName: "Security Ops", LastPostAt: now - 2*hour},
+		{ID: "demo-ch-backend", TeamID: "demo-team-eng", TeamName: "engineering", Type: "O", Name: "backend", DisplayName: "Backend", LastPostAt: now - 10*hour},
+		{ID: "demo-ch-ann", TeamID: "demo-team-eng", TeamName: "engineering", Type: "O", Name: "announcements", DisplayName: "Announcements", LastPostAt: now - 5*hour},
+		{ID: "demo-ch-town", TeamID: "demo-team-eng", TeamName: "engineering", Type: "O", Name: "town-square", DisplayName: "Town Square", LastPostAt: now - 26*hour},
+		{ID: "demo-ch-product", TeamID: "demo-team-prod", TeamName: "product", Type: "O", Name: "product-roadmap", DisplayName: "Product Roadmap", LastPostAt: now - 9*hour},
+		{ID: "demo-ch-hiring", TeamID: "demo-team-people", TeamName: "people", Type: "P", Name: "eng-hiring", DisplayName: "Eng Hiring", LastPostAt: now - 3*hour},
+	}
+	for _, ch := range demoChannels {
+		if err := db.UpsertChannel(ch); err != nil {
+			return err
 		}
 	}
 	return nil

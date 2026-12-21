@@ -2292,3 +2292,389 @@ func TestRealClientAndSyncManagerEndToEndHardening(t *testing.T) {
 	default:
 	}
 }
+
+func TestSyncNowLookbackRespectsSettingsAndRetentionCap(t *testing.T) {
+	db, ss := setupSyncEnv(t)
+	settings := ss.Load()
+	settings.InitialLookbackHours = 200
+	settings.DoneRetentionDays = 3 // cap at 72h!
+	if _, err := ss.Save(settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	var gotSince atomic.Int64
+	api := newDefaultMockAPI()
+	api.getPostsSinceFn = func(_ context.Context, _ string, sinceMs int64) (*model.PostList, error) {
+		gotSince.Store(sinceMs)
+		return model.NewPostList(), nil
+	}
+
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-123", VerifySSL: true, Source: "env"}
+	mgr := NewManager(false, conn, db, ss, nil, WithClient(api))
+
+	before := time.Now().UnixMilli()
+	res := mgr.SyncNow(context.Background())
+	after := time.Now().UnixMilli()
+	if !res.OK {
+		t.Fatalf("SyncNow failed: %+v", res)
+	}
+	wantMin := before - 72*msPerHour - 2000
+	wantMax := after - 72*msPerHour + 2000
+	if s := gotSince.Load(); s < wantMin || s > wantMax {
+		t.Fatalf("capped first-sync sinceMs=%d outside expected 72h window [%d, %d]", s, wantMin, wantMax)
+	}
+
+	// DoneRetentionDays = 0 -> uncapped (uses full 200h).
+	db2, ss2 := setupSyncEnv(t)
+	settings2 := ss2.Load()
+	settings2.InitialLookbackHours = 200
+	settings2.DoneRetentionDays = 0
+	_, _ = ss2.Save(settings2)
+	gotSince.Store(0)
+
+	mgr2 := NewManager(false, conn, db2, ss2, nil, WithClient(api))
+	before = time.Now().UnixMilli()
+	res2 := mgr2.SyncNow(context.Background())
+	after = time.Now().UnixMilli()
+	if !res2.OK {
+		t.Fatalf("SyncNow(retention=0) failed: %+v", res2)
+	}
+	wantMin = before - 200*msPerHour - 2000
+	wantMax = after - 200*msPerHour + 2000
+	if s := gotSince.Load(); s < wantMin || s > wantMax {
+		t.Fatalf("uncapped first-sync sinceMs=%d outside expected 200h window [%d, %d]", s, wantMin, wantMax)
+	}
+}
+
+func TestBackfillValidationDemoWindowCapWatermarkAndSkipRules(t *testing.T) {
+	t.Run("validation_and_demo_mode", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		api := newDefaultMockAPI()
+		var notified atomic.Int32
+		mgr := NewManager(
+			true, config.ResolvedConnection{}, db, ss, nil,
+			WithClient(api),
+			WithNotificationHandler(func(NotificationEvent) { notified.Add(1) }),
+			WithMaintenanceInterval(time.Hour),
+		)
+		mgr.Start(context.Background())
+		defer mgr.Stop()
+
+		if _, err := mgr.Backfill(context.Background(), -1); !errors.Is(err, ErrInvalidBackfillHours) {
+			t.Fatalf("hours=-1: expected ErrInvalidBackfillHours, got %v", err)
+		}
+		if _, err := mgr.Backfill(context.Background(), 721); !errors.Is(err, ErrInvalidBackfillHours) {
+			t.Fatalf("hours=721: expected ErrInvalidBackfillHours, got %v", err)
+		}
+
+		res, err := mgr.Backfill(context.Background(), 0)
+		if err != nil || res == nil || !res.OK || res.Mode != "backfill" {
+			t.Fatalf("demo Backfill failed: res=%+v err=%v", res, err)
+		}
+		if api.getChannelsCalls.Load() != 0 || notified.Load() != 0 {
+			t.Fatalf("demo Backfill made network calls or notified")
+		}
+	})
+
+	t.Run("not_connected", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		mgr := NewManager(false, config.ResolvedConnection{Source: "none"}, db, ss, nil)
+		if _, err := mgr.Backfill(context.Background(), 24); !errors.Is(err, ErrNotConnected) {
+			t.Fatalf("expected ErrNotConnected, got %v", err)
+		}
+	})
+
+	t.Run("live_window_cap_watermark_preservation_skip_403_and_no_reopen_done", func(t *testing.T) {
+		db, ss := setupSyncEnv(t)
+		settings := ss.Load()
+		settings.InitialLookbackHours = 120
+		settings.DoneRetentionDays = 2 // cap at 48h!
+		_, _ = ss.Save(settings)
+
+		now := time.Now().UnixMilli()
+		chRecentWM := mmID("chrecentwm")
+		chOldWM := mmID("choldwm")
+		ch403 := mmID("chbf403")
+		chEmpty := mmID("chbfempty")
+
+		highWM := now - 2*msPerHour
+		oldWM := now - 100*msPerHour
+
+		_ = db.UpsertChannel(store.Channel{ID: chRecentWM, Type: "O", Name: "recent", DisplayName: "Recent", WatermarkTS: highWM})
+		_ = db.UpsertChannel(store.Channel{ID: chOldWM, Type: "O", Name: "older", DisplayName: "Older", WatermarkTS: oldWM})
+
+		// Pre-seed a done item with an existing message so backfill MUST skip it and NOT reopen it.
+		donePostID := mmID("pdoneold")
+		doneTS := now - 10*msPerHour
+		_, _ = db.UpsertItem(store.Item{
+			UnitKey:        "thread:" + donePostID,
+			State:          "done",
+			TriggerKind:    "mention",
+			ChannelID:      chRecentWM,
+			RootID:         donePostID,
+			LatestPostID:   donePostID,
+			TriggerAt:      doneTS,
+			LastActivityAt: doneTS,
+			UnreadCount:    0,
+		})
+		_ = db.AddMessage(store.Message{
+			PostID: donePostID, UnitKey: "thread:" + donePostID, SenderID: "u-alice", SenderName: "Alice",
+			Text: "@elvin already done", CreateAt: doneTS,
+		})
+
+		unseenPostID := mmID("punseenbf")
+		unseenTS := now - 30*msPerHour
+
+		var (
+			mu         sync.Mutex
+			sinceByCh  = make(map[string]int64)
+			sseEvents  []map[string]any
+			notifCount atomic.Int32
+		)
+
+		api := newDefaultMockAPI()
+		api.getChannelsFn = func(context.Context) ([]*model.Channel, error) {
+			return []*model.Channel{
+				{Id: chRecentWM, TeamId: "t-eng", Type: model.ChannelTypeOpen, Name: "recent", DisplayName: "Recent", LastPostAt: highWM - msPerHour},
+				{Id: chOldWM, TeamId: "t-eng", Type: model.ChannelTypeOpen, Name: "older", DisplayName: "Older", LastPostAt: now - 1*msPerHour},
+				{Id: ch403, TeamId: "t-eng", Type: model.ChannelTypePrivate, Name: "restricted", DisplayName: "Restricted", LastPostAt: now - 1*msPerHour},
+				{Id: chEmpty, TeamId: "t-eng", Type: model.ChannelTypeOpen, Name: "empty", DisplayName: "Empty", LastPostAt: 0},
+			}, nil
+		}
+		api.getPostsSinceFn = func(_ context.Context, cid string, sinceMs int64) (*model.PostList, error) {
+			mu.Lock()
+			sinceByCh[cid] = sinceMs
+			mu.Unlock()
+
+			switch cid {
+			case ch403:
+				return nil, &mm.PermissionError{StatusCode: http.StatusForbidden, Message: "forbidden"}
+			case chRecentWM:
+				pl := model.NewPostList()
+				// Replayed done post + unseen historical post!
+				pl.AddPost(&model.Post{
+					Id: donePostID, UserId: "u-alice", ChannelId: chRecentWM,
+					Message: "@elvin already done", CreateAt: doneTS, UpdateAt: doneTS,
+				})
+				pl.AddPost(&model.Post{
+					Id: unseenPostID, UserId: "u-alice", ChannelId: chRecentWM,
+					Message: "@elvin missed historical mention", CreateAt: unseenTS, UpdateAt: unseenTS,
+				})
+				return pl, nil
+			default:
+				return model.NewPostList(), nil
+			}
+		}
+
+		conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-bf", VerifySSL: true, Source: "env"}
+		mgr := NewManager(
+			false, conn, db, ss,
+			func(ev map[string]any) {
+				mu.Lock()
+				sseEvents = append(sseEvents, ev)
+				mu.Unlock()
+			},
+			WithClient(api),
+			WithNotificationHandler(func(NotificationEvent) { notifCount.Add(1) }),
+		)
+
+		before := time.Now().UnixMilli()
+		// hours=0 -> settings.InitialLookbackHours (120h) capped by DoneRetentionDays*24 (48h)!
+		res, err := mgr.Backfill(context.Background(), 0)
+		after := time.Now().UnixMilli()
+		if err != nil {
+			t.Fatalf("Backfill failed: %v", err)
+		}
+		if !res.OK || res.Mode != "backfill" || res.SyncedChannels != 2 || res.UpdatedItems != 1 {
+			t.Fatalf("unexpected Backfill result: %+v", res)
+		}
+
+		// Verify chRecentWM used capped 48h windowStart and NEVER lowered its highWM.
+		mu.Lock()
+		gotRecentSince := sinceByCh[chRecentWM]
+		gotOldSince := sinceByCh[chOldWM]
+		_, fetchedEmpty := sinceByCh[chEmpty]
+		mu.Unlock()
+
+		wantMin := before - 48*msPerHour - 2000
+		wantMax := after - 48*msPerHour + 2000
+		if gotRecentSince < wantMin || gotRecentSince > wantMax {
+			t.Fatalf("chRecentWM since=%d outside expected 48h cap [%d, %d]", gotRecentSince, wantMin, wantMax)
+		}
+		// chOldWM had storedWatermark < windowStart -> started from oldWM so nothing is skipped!
+		if gotOldSince != oldWM {
+			t.Fatalf("chOldWM since=%d, want storedWatermark %d", gotOldSince, oldWM)
+		}
+		if fetchedEmpty {
+			t.Fatalf("empty channel (LastPostAt=0) should not be fetched")
+		}
+
+		// Watermark of chRecentWM must NOT have been lowered!
+		chRecDB, _ := db.GetChannel(chRecentWM)
+		if chRecDB == nil || chRecDB.WatermarkTS != highWM {
+			t.Fatalf("chRecentWM watermark lowered: got %+v, want %d", chRecDB, highWM)
+		}
+
+		// Done item remained done with unread_count=0!
+		doneItem, _ := db.GetItem("thread:" + donePostID)
+		if doneItem == nil || doneItem.State != "done" || doneItem.UnreadCount != 0 {
+			t.Fatalf("Backfill reopened or mutated done item: %+v", doneItem)
+		}
+		// Unseen historical post was captured!
+		unseenItem, _ := db.GetItem("thread:" + unseenPostID)
+		if unseenItem == nil || unseenItem.State != "reply" || unseenItem.UnreadCount != 1 {
+			t.Fatalf("Backfill missed unseen historical post: %+v", unseenItem)
+		}
+
+		// Backfill NEVER fires desktop notifications!
+		if notifCount.Load() != 0 {
+			t.Fatalf("Backfill must never emit NotificationEvent, got %d", notifCount.Load())
+		}
+
+		// SSE refresh with reason=backfill was broadcast.
+		mu.Lock()
+		sawBackfillSSE := false
+		for _, ev := range sseEvents {
+			if ev["type"] == "refresh" && ev["reason"] == "backfill" {
+				sawBackfillSSE = true
+			}
+		}
+		mu.Unlock()
+		if !sawBackfillSSE {
+			t.Fatalf("expected SSE refresh with reason=backfill")
+		}
+	})
+}
+
+func TestLiveWSNotificationEventHook(t *testing.T) {
+	db, ss := setupSyncEnv(t)
+	api := newDefaultMockAPI()
+	api.getChannelFn = func(_ context.Context, cid string) (*model.Channel, error) {
+		if cid == "ch-dm" {
+			return &model.Channel{Id: cid, Type: model.ChannelTypeDirect, Name: "u-alice__u-me", DisplayName: "Alice Chen"}, nil
+		}
+		return &model.Channel{Id: cid, TeamId: "t-eng", Type: model.ChannelTypeOpen, Name: "backend", DisplayName: "Backend"}, nil
+	}
+
+	var (
+		mu     sync.Mutex
+		notifs []NotificationEvent
+	)
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-notif", VerifySSL: true, Source: "env"}
+	mgr := NewManager(
+		false, conn, db, ss, nil,
+		WithClient(api),
+		WithNotificationHandler(func(ev NotificationEvent) {
+			mu.Lock()
+			notifs = append(notifs, ev)
+			mu.Unlock()
+		}),
+	)
+	ctx := context.Background()
+
+	// SyncNow must NEVER trigger notifications even when creating reply items.
+	if res := mgr.SyncNow(ctx); !res.OK || res.UpdatedItems == 0 {
+		t.Fatalf("SyncNow failed: %+v", res)
+	}
+	mu.Lock()
+	if len(notifs) != 0 {
+		t.Fatalf("SyncNow must never emit notifications, got %+v", notifs)
+	}
+	mu.Unlock()
+
+	_, _ = mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": "conn-n1"}))
+
+	// 1. Live WS posted creating DM reply -> emits notification!
+	dmPost1, _ := json.Marshal(map[string]any{
+		"id": "p-n-dm1", "user_id": "u-alice", "channel_id": "ch-dm",
+		"message": "Can you check staging?", "create_at": 5000, "update_at": 5000,
+	})
+	if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPosted, 1, map[string]any{"post": string(dmPost1)})); err != nil {
+		t.Fatalf("dm1 failed: %v", err)
+	}
+
+	// 2. Live WS posted non-VIP @all broadcast (fyi) -> NO notification!
+	fyiPost, _ := json.Marshal(map[string]any{
+		"id": "p-n-fyi", "user_id": "u-alice", "channel_id": "ch-1",
+		"message": "@all lunch menu updated", "create_at": 5100, "update_at": 5100,
+	})
+	if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPosted, 2, map[string]any{"post": string(fyiPost)})); err != nil {
+		t.Fatalf("fyi failed: %v", err)
+	}
+
+	// 3. Live WS post_edited on already-open DM -> NO duplicate notification!
+	dmPost1Edited, _ := json.Marshal(map[string]any{
+		"id": "p-n-dm1", "user_id": "u-alice", "channel_id": "ch-dm",
+		"message": "Can you check staging ASAP?", "create_at": 5000, "update_at": 5200,
+	})
+	if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPostEdited, 3, map[string]any{"post": string(dmPost1Edited)})); err != nil {
+		t.Fatalf("dm1 edit failed: %v", err)
+	}
+
+	// 4. Live WS posted by me resolving DM -> NO notification!
+	myReply, _ := json.Marshal(map[string]any{
+		"id": "p-n-me", "user_id": "u-me", "channel_id": "ch-dm",
+		"message": "Checked, looks good!", "create_at": 5300, "update_at": 5300,
+	})
+	if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPosted, 4, map[string]any{"post": string(myReply)})); err != nil {
+		t.Fatalf("my reply failed: %v", err)
+	}
+
+	// 5. Live WS posted reopening done DM -> emits notification!
+	dmPost2, _ := json.Marshal(map[string]any{
+		"id": "p-n-dm2", "user_id": "u-alice", "channel_id": "ch-dm",
+		"message": "Actually one more thing!", "create_at": 5400, "update_at": 5400,
+	})
+	if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPosted, 5, map[string]any{"post": string(dmPost2)})); err != nil {
+		t.Fatalf("dm2 failed: %v", err)
+	}
+
+	// 6. Live WS post_edited adding @elvin to previously unmentioned post -> emits notification!
+	editMention, _ := json.Marshal(map[string]any{
+		"id": "p-n-edit-new", "user_id": "u-alice", "channel_id": "ch-1",
+		"message": "@elvin please review", "create_at": 5500, "update_at": 5600,
+	})
+	if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPostEdited, 6, map[string]any{"post": string(editMention)})); err != nil {
+		t.Fatalf("editMention failed: %v", err)
+	}
+
+	// 7. Upgrade DM to task with needs_reply=false, then incoming post flips needs_reply=true -> emits notification!
+	_, _ = db.UpdateItem("dm:ch-dm", map[string]any{"state": "task", "needs_reply": false})
+	dmTaskFollow, _ := json.Marshal(map[string]any{
+		"id": "p-n-dm3", "user_id": "u-alice", "channel_id": "ch-dm",
+		"message": "Any ETA on this task?", "create_at": 5700, "update_at": 5700,
+	})
+	if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPosted, 7, map[string]any{"post": string(dmTaskFollow)})); err != nil {
+		t.Fatalf("dmTaskFollow failed: %v", err)
+	}
+
+	// 8. Disable notifications_enabled -> NO notification!
+	settings := ss.Load()
+	settings.NotificationsEnabled = false
+	_, _ = ss.Save(settings)
+	mutedNotifPost, _ := json.Marshal(map[string]any{
+		"id": "p-n-disabled", "user_id": "u-alice", "channel_id": "ch-1",
+		"message": "@elvin while disabled", "create_at": 5800, "update_at": 5800,
+	})
+	if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPosted, 8, map[string]any{"post": string(mutedNotifPost)})); err != nil {
+		t.Fatalf("disabled notif post failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(notifs) != 4 {
+		t.Fatalf("expected 4 notifications (dm1, dm2 reopen, editMention, task needs_reply), got %d: %+v", len(notifs), notifs)
+	}
+	if notifs[0].UnitKey != "dm:ch-dm" || notifs[0].SenderName != "Alice Chen" || notifs[0].TriggerKind != "dm" || notifs[0].Body != "Can you check staging?" {
+		t.Fatalf("unexpected notif[0]: %+v", notifs[0])
+	}
+	if notifs[1].UnitKey != "dm:ch-dm" || notifs[1].Body != "Actually one more thing!" {
+		t.Fatalf("unexpected notif[1]: %+v", notifs[1])
+	}
+	if notifs[2].UnitKey != "thread:p-n-edit-new" || notifs[2].ChannelName != "Backend" || notifs[2].TriggerKind != "mention" {
+		t.Fatalf("unexpected notif[2]: %+v", notifs[2])
+	}
+	if notifs[3].UnitKey != "dm:ch-dm" || notifs[3].Body != "Any ETA on this task?" {
+		t.Fatalf("unexpected notif[3]: %+v", notifs[3])
+	}
+}

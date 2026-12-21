@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Mattermost Helper</title>
+  <title>受信箱 — Mattermost Helper</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234f5bd5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='4'/%3E%3Cpath d='M3 13h5l2 3h4l2-3h5'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/i18n.js" defer></script>
@@ -11,21 +11,21 @@
 </head>
 <body>
   <div class="app-shell">
-    <aside class="rail" data-i18n-aria="aria.sidebar" aria-label="侧边栏">
+    <aside class="rail" data-i18n-aria="aria.sidebar" aria-label="サイドバー">
       <div class="rail-header">
         <div class="brand">
           <svg class="brand-mark" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="2.5" y="2.5" width="15" height="15" rx="3.5"/>
             <path d="M2.5 11.5h4.2l1.6 2.2h3.4l1.6-2.2h4.2"/>
           </svg>
-          <span class="brand-name" data-i18n="brand.inbox">收件箱</span>
+          <span class="brand-name" data-i18n="brand.inbox">受信箱</span>
         </div>
         <div class="rail-status">
-          <span id="sync-pill" class="status-pill" data-status="connecting" data-tip="正在连接 Mattermost…" data-tip-pos="bottom" tabindex="0" aria-label="连接中">
+          <span id="sync-pill" class="status-pill" data-status="connecting" data-tip="Mattermost に接続中…" data-tip-pos="bottom" tabindex="0" aria-label="接続中">
             <span id="sync-dot" class="status-dot" aria-hidden="true"></span>
-            <span id="sync-text" class="status-text">连接中</span>
+            <span id="sync-text" class="status-text">接続中</span>
           </span>
-          <button id="sync-btn" class="icon-btn" type="button" data-i18n-tip="sync.nowTip" data-i18n-aria="sync.nowTip" data-tip="立即同步 Mattermost 消息" data-tip-pos="bottom" aria-label="立即同步 Mattermost 消息">
+          <button id="sync-btn" class="icon-btn" type="button" data-i18n-tip="sync.nowTip" data-i18n-aria="sync.nowTip" data-tip="今すぐ Mattermost を同期" data-tip-pos="bottom" aria-label="今すぐ Mattermost を同期">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M13.5 8a5.5 5.5 0 0 1-9.4 3.9M2.5 8a5.5 5.5 0 0 1 9.4-3.9"/>
               <path d="M12.5 1.8v2.5H10M3.5 14.2v-2.5H6"/>
@@ -34,71 +34,74 @@
         </div>
       </div>
 
-      <nav class="nav-list" data-i18n-aria="aria.views" aria-label="消息视图">
-        <button class="nav-item active" type="button" data-state="reply" data-i18n-tip="nav.replyTip" data-tip="DM、@我、已参与 Thread 的新回复" data-tip-kbd="1" data-tip-pos="right">
+      <nav class="nav-list" data-i18n-aria="aria.views" aria-label="メッセージビュー">
+        <button class="nav-item active" type="button" data-state="reply" data-i18n-tip="nav.replyTip" data-tip="DM・@メンション・参加中スレッドの新着返信" data-tip-kbd="1" data-tip-pos="right">
           <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M6.5 4.5 2.5 8l4 3.5"/>
             <path d="M3 8h7a3.5 3.5 0 0 1 3.5 3.5V13"/>
           </svg>
-          <span class="nav-label" data-i18n="nav.reply">待回复</span>
+          <span class="nav-label" data-i18n="nav.reply">要返信</span>
           <span class="nav-count" data-count="reply"></span>
         </button>
-        <button class="nav-item" type="button" data-state="task" data-i18n-tip="nav.taskTip" data-tip="需要花时间处理的事项（回复消息不会误关）" data-tip-kbd="2" data-tip-pos="right">
+        <button class="nav-item" type="button" data-state="task" data-i18n-tip="nav.taskTip" data-tip="対応が必要なタスク（返信しても自動で完了になりません）" data-tip-kbd="2" data-tip-pos="right">
           <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="2.5" y="2.5" width="11" height="11" rx="2.5"/>
             <path d="m5.5 8 1.8 1.8 3.2-3.6"/>
           </svg>
-          <span class="nav-label" data-i18n="nav.task">任务</span>
+          <span class="nav-label" data-i18n="nav.task">タスク</span>
           <span class="nav-count" data-count="task"></span>
         </button>
-        <button class="nav-item" type="button" data-state="waiting" data-i18n-tip="nav.waitingTip" data-tip="等待对方答复，超时会标橙提醒" data-tip-kbd="3" data-tip-pos="right">
+        <button class="nav-item" type="button" data-state="waiting" data-i18n-tip="nav.waitingTip" data-tip="相手の返答待ち（期限超過でオレンジ表示）" data-tip-kbd="3" data-tip-pos="right">
           <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="8" cy="8" r="5.5"/>
             <path d="M8 5v3.2l2.2 1.3"/>
           </svg>
-          <span class="nav-label" data-i18n="nav.waiting">等待对方</span>
+          <span class="nav-label" data-i18n="nav.waiting">返信待ち</span>
           <span class="nav-count" data-count="waiting"></span>
         </button>
-        <button class="nav-item" type="button" data-state="fyi" data-i18n-tip="nav.fyiTip" data-tip="@all / @channel / @here 广播通知" data-tip-kbd="4" data-tip-pos="right">
+        <button class="nav-item" type="button" data-state="fyi" data-i18n-tip="nav.fyiTip" data-tip="@all / @channel / @here などの全体通知" data-tip-kbd="4" data-tip-pos="right">
           <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 4.5h10M3 8h10M3 11.5h6"/>
           </svg>
-          <span class="nav-label" data-i18n="nav.fyi">仅知悉</span>
+          <span class="nav-label" data-i18n="nav.fyi">共有</span>
           <span class="nav-count" data-count="fyi"></span>
         </button>
-        <button class="nav-item" type="button" data-state="snoozed" data-i18n-tip="nav.snoozedTip" data-tip="暂时隐藏，到点自动回到原列表" data-tip-kbd="5" data-tip-pos="right">
+
+        <div class="nav-divider" role="separator"></div>
+
+        <button class="nav-item nav-item-secondary" type="button" data-state="snoozed" data-i18n-tip="nav.snoozedTip" data-tip="一時非表示にし、指定時刻に元のリストへ戻す" data-tip-kbd="5" data-tip-pos="right">
           <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12.8 9.8A5.3 5.3 0 0 1 6.2 3.2a5.5 5.5 0 1 0 6.6 6.6Z"/>
           </svg>
-          <span class="nav-label" data-i18n="nav.snoozed">已延后</span>
+          <span class="nav-label" data-i18n="nav.snoozed">スヌーズ</span>
           <span class="nav-count" data-count="snoozed"></span>
         </button>
-        <button class="nav-item" type="button" data-state="done" data-i18n-tip="nav.doneTip" data-tip="已回复闭环或归档的消息" data-tip-kbd="6" data-tip-pos="right">
+        <button class="nav-item nav-item-secondary" type="button" data-state="done" data-i18n-tip="nav.doneTip" data-tip="返信済みまたはアーカイブ済みのメッセージ" data-tip-kbd="6" data-tip-pos="right">
           <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="8" cy="8" r="5.5"/>
             <path d="m5.6 8.1 1.6 1.6 3.2-3.4"/>
           </svg>
-          <span class="nav-label" data-i18n="nav.done">已完成</span>
+          <span class="nav-label" data-i18n="nav.done">完了</span>
           <span class="nav-count" data-count="done"></span>
         </button>
       </nav>
 
       <div class="rail-footer">
         <div class="rail-footer-actions">
-          <button id="settings-btn" class="rail-footer-btn" type="button" data-i18n-tip="footer.settingsTip" data-i18n-aria="footer.settings" data-tip="自定义触发规则、降噪过滤、语言与 Mattermost 连接" data-tip-pos="top" aria-label="设置">
+          <button id="settings-btn" class="rail-footer-btn" type="button" data-i18n-tip="footer.settingsTip" data-i18n-aria="footer.settings" data-tip="トリガールール・注目・ミュート・システム設定" data-tip-pos="top" aria-label="設定">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="8" cy="8" r="2.2"/>
               <path d="M13.2 8a5.2 5.2 0 0 0-.1-.9l1.3-1-.9-1.6-1.5.5a5 5 0 0 0-1.5-.9L10.2 2.5H8.3l-.3 1.6a5 5 0 0 0-1.5.9L5 4.5l-.9 1.6 1.3 1a5 5 0 0 0 0 1.8l-1.3 1 .9 1.6 1.5-.5a5 5 0 0 0 1.5.9l.3 1.6h1.9l.3-1.6a5 5 0 0 0 1.5-.9l1.5.5.9-1.6-1.3-1c.1-.3.1-.6.1-.9Z"/>
             </svg>
-            <span data-i18n="footer.settings">设置</span>
+            <span data-i18n="footer.settings">設定</span>
           </button>
-          <button id="shortcuts-btn" class="rail-footer-btn" type="button" data-i18n-tip="footer.guideTip" data-i18n-aria="guide.title" data-tip="查看快捷键与当前触发规则" data-tip-kbd="?" data-tip-pos="top" aria-label="用法与快捷键">
+          <button id="shortcuts-btn" class="rail-footer-btn" type="button" data-i18n-tip="footer.guideTip" data-i18n-aria="guide.title" data-tip="ショートカットと有効なトリガールールを表示" data-tip-kbd="?" data-tip-pos="top" aria-label="使い方とショートカット">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="8" cy="8" r="5.5"/>
               <path d="M6.4 6.3a1.7 1.7 0 0 1 3.1.9c0 1.1-1.5 1.3-1.5 2.2"/>
               <path d="M8 11.4h.01"/>
             </svg>
-            <span data-i18n="footer.guide">用法</span>
+            <span data-i18n="footer.guide">使い方</span>
           </button>
         </div>
       </div>
@@ -113,93 +116,89 @@
               <path d="m10.5 10.5 3 3"/>
             </svg>
             <div id="filter-chips" class="filter-chips hidden"></div>
-            <input id="search-input" class="search-input" type="search" data-i18n-placeholder="search.placeholder" data-i18n-aria="search.aria" placeholder="搜索发件人、频道、内容或标签…" autocomplete="off" spellcheck="false" aria-label="搜索消息">
-            <kbd id="search-kbd" class="kbd-hint" data-i18n-tip="search.focusTip" data-tip="按 / 快速聚焦搜索" data-tip-pos="bottom">/</kbd>
-            <button id="search-clear" class="icon-btn hidden" type="button" data-i18n-tip="search.clearTip" data-i18n-aria="search.clearTip" data-tip="清除搜索" data-tip-pos="bottom" aria-label="清除搜索">
+            <input id="search-input" class="search-input" type="search" data-i18n-placeholder="search.placeholder" data-i18n-aria="search.aria" placeholder="送信者・チャンネル・本文・タグを検索…" autocomplete="off" spellcheck="false" aria-label="メッセージを検索">
+            <kbd id="search-kbd" class="kbd-hint" data-i18n-tip="search.focusTip" data-tip="/ キーで検索にフォーカス" data-tip-pos="bottom">/</kbd>
+            <button id="search-clear" class="icon-btn hidden" type="button" data-i18n-tip="search.clearTip" data-i18n-aria="search.clearTip" data-tip="検索をクリア" data-tip-pos="bottom" aria-label="検索をクリア">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
                 <path d="m4.5 4.5 7 7m0-7-7 7"/>
               </svg>
             </button>
           </div>
-          <button id="clear-fyi-btn" class="quiet-btn hidden" type="button" data-i18n="list.clearFyi" data-i18n-tip="list.clearFyiTip" data-tip="将当前所有仅知悉通知一键归档" data-tip-pos="bottom">清空全部</button>
+          <div class="topbar-actions">
+            <button id="clear-fyi-btn" class="quiet-btn hidden" type="button" data-i18n="list.clearFyi" data-i18n-tip="list.clearFyiTip" data-tip="共有タブの通知をすべてアーカイブ" data-tip-pos="bottom">すべてクリア</button>
+            <button id="clear-done-btn" class="quiet-btn danger-outline-btn hidden" type="button" data-i18n="list.clearDone" data-i18n-tip="list.clearDoneTip" data-tip="完了リストの項目をすべてローカルから完全削除" data-tip-pos="bottom">完了をすべて削除</button>
+          </div>
         </header>
 
-        <div id="item-list" class="item-list" role="listbox" data-i18n-aria="aria.itemList" aria-label="消息列表"></div>
-        <div id="empty-state" class="empty-state hidden" data-i18n="list.empty">暂无待处理消息</div>
+        <div id="item-list" class="item-list" role="listbox" data-i18n-aria="aria.itemList" aria-label="メッセージ一覧"></div>
+        <div id="empty-state" class="empty-state hidden" data-i18n="list.empty">すべて完了 · 未処理のメッセージはありません</div>
       </main>
 
-      <aside id="drawer" class="drawer hidden" data-i18n-aria="aria.drawer" aria-label="消息详情">
+      <aside id="drawer" class="drawer hidden" data-i18n-aria="aria.drawer" aria-label="メッセージ詳細">
         <div class="drawer-header">
           <div class="drawer-top-row">
             <div class="drawer-meta">
-              <span id="drawer-channel" class="meta-text"></span>
+              <span id="drawer-channel" class="meta-pill"></span>
               <span id="drawer-time" class="meta-text"></span>
             </div>
-            <button id="drawer-close" class="icon-btn" type="button" data-i18n-tip="drawer.closeTip" data-i18n-aria="drawer.closeTip" data-tip="关闭详情" data-tip-kbd="Esc" data-tip-pos="bottom" aria-label="关闭详情">
+            <button id="drawer-close" class="icon-btn" type="button" data-i18n-tip="drawer.closeTip" data-i18n-aria="drawer.closeTip" data-tip="詳細を閉じる" data-tip-kbd="Esc" data-tip-pos="bottom" aria-label="詳細を閉じる">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
                 <path d="m4.5 4.5 7 7m0-7-7 7"/>
               </svg>
             </button>
           </div>
 
-          <input id="drawer-title" class="drawer-title-input" type="text" maxlength="300" data-i18n-placeholder="drawer.titlePlaceholder" data-i18n-aria="drawer.titleAria" placeholder="点击编辑事项标题…" aria-label="事项标题">
+          <input id="drawer-title" class="drawer-title-input" type="text" maxlength="300" data-i18n-placeholder="drawer.titlePlaceholder" data-i18n-aria="drawer.titleAria" placeholder="クリックしてタイトルを編集…" aria-label="タイトル">
 
           <div class="drawer-links">
-            <a id="link-app" class="link-btn hidden" rel="noopener noreferrer" data-i18n-tip="drawer.openAppTip" data-tip="用 mattermost:// 唤起桌面端定位到原消息" data-tip-pos="bottom">
-              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5"/>
-                <path d="M9 2.5h4.5V7M13.2 2.8 7.5 8.5"/>
-              </svg>
-              <span data-i18n="drawer.openApp">客户端打开</span>
-            </a>
-            <a id="link-web" class="link-btn hidden" target="_blank" rel="noopener noreferrer" data-i18n-tip="drawer.openWebTip" data-tip="在浏览器打开原消息" data-tip-pos="bottom">
+            <a id="link-web" class="link-btn hidden" target="_blank" rel="noopener noreferrer" data-i18n-tip="drawer.openWebTip" data-tip="ブラウザで元メッセージを開く" data-tip-pos="bottom">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="8" cy="8" r="5.5"/>
                 <path d="M2.8 8h10.4M8 2.5c1.6 1.5 2.4 3.4 2.4 5.5S9.6 12 8 13.5M8 2.5C6.4 4 5.6 5.9 5.6 8S6.4 12 8 13.5"/>
               </svg>
-              <span data-i18n="drawer.openWeb">网页打开</span>
+              <span data-i18n="drawer.openWeb">ブラウザで開く ↗</span>
             </a>
           </div>
 
           <div class="drawer-actions">
-            <button class="state-btn" type="button" data-action="reply" data-i18n="drawer.actionReply" data-i18n-tip="drawer.replyTip" data-tip="移回待回复列表">待回复</button>
-            <button class="state-btn" type="button" data-action="task" data-i18n="drawer.actionTask" data-i18n-tip="drawer.taskTip" data-tip="转为任务（回复消息不会误关）" data-tip-kbd="t">任务</button>
-            <button class="state-btn" type="button" data-action="waiting" data-i18n="drawer.actionWaiting" data-i18n-tip="drawer.waitingTip" data-tip="标为等待对方答复" data-tip-kbd="w">等待对方</button>
-            <button id="drawer-snooze-toggle" class="state-btn" type="button" data-action="snooze-menu" data-i18n="drawer.actionSnooze" data-i18n-tip="drawer.snoozeTip" data-tip="选择延后提醒时间" data-tip-kbd="s">延后</button>
-            <button class="state-btn" type="button" data-action="done" data-i18n="drawer.actionDone" data-i18n-tip="drawer.doneTip" data-tip="标为已完成并归档" data-tip-kbd="e">已完成</button>
+            <button class="state-btn" type="button" data-action="reply" data-i18n="drawer.actionReply" data-i18n-tip="drawer.replyTip" data-tip="要返信リストに戻す">要返信</button>
+            <button class="state-btn" type="button" data-action="task" data-i18n="drawer.actionTask" data-i18n-tip="drawer.taskTip" data-tip="タスクにする（返信しても自動で完了になりません）" data-tip-kbd="t">タスク</button>
+            <button class="state-btn" type="button" data-action="waiting" data-i18n="drawer.actionWaiting" data-i18n-tip="drawer.waitingTip" data-tip="相手の返信待ちにする" data-tip-kbd="w">返信待ち</button>
+            <button id="drawer-snooze-toggle" class="state-btn" type="button" data-action="snooze-menu" data-i18n="drawer.actionSnooze" data-i18n-tip="drawer.snoozeTip" data-tip="スヌーズ時間を選択" data-tip-kbd="s">スヌーズ</button>
+            <button class="state-btn" type="button" data-action="done" data-i18n="drawer.actionDone" data-i18n-tip="drawer.doneTip" data-tip="完了にしてアーカイブ" data-tip-kbd="e">完了</button>
           </div>
 
           <div id="snooze-bar" class="snooze-bar hidden">
-            <button class="chip-btn" type="button" data-snooze="2" data-i18n="snooze.plus2h" data-i18n-tip="snooze.plus2hTip" data-tip="2 小时后回到列表">+2 小时</button>
-            <button class="chip-btn" type="button" data-snooze="4" data-i18n="snooze.plus4h" data-i18n-tip="snooze.plus4hTip" data-tip="4 小时后回到列表">+4 小时</button>
-            <button class="chip-btn" type="button" data-snooze="tomorrow" data-i18n="snooze.tomorrow" data-i18n-tip="snooze.tomorrowTip" data-tip="明早 9:00 回到列表">明早 9:00</button>
+            <button class="chip-btn" type="button" data-snooze="2" data-i18n="snooze.plus2h" data-i18n-tip="snooze.plus2hTip" data-tip="2時間後にリストへ戻す">+2時間</button>
+            <button class="chip-btn" type="button" data-snooze="4" data-i18n="snooze.plus4h" data-i18n-tip="snooze.plus4hTip" data-tip="4時間後にリストへ戻す">+4時間</button>
+            <button class="chip-btn" type="button" data-snooze="tomorrow" data-i18n="snooze.tomorrow" data-i18n-tip="snooze.tomorrowTip" data-tip="翌朝 9:00 にリストへ戻す">明朝 9:00</button>
           </div>
 
           <div id="due-bar" class="due-bar">
-            <span class="due-icon" data-i18n-tip="due.labelTip" data-tip="设置截止日期" aria-hidden="true">
+            <span class="due-icon" data-i18n-tip="due.labelTip" data-tip="期限を設定" aria-hidden="true">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="2.5" y="3.5" width="11" height="10" rx="2"/>
                 <path d="M5.5 2v2.5M10.5 2v2.5M2.5 6.8h11"/>
               </svg>
             </span>
-            <button class="due-chip" type="button" data-due="today" data-i18n="due.today">今天</button>
-            <button class="due-chip" type="button" data-due="tomorrow" data-i18n="due.tomorrow">明天</button>
-            <button class="due-chip" type="button" data-due="week" data-i18n="due.thisWeek">本周</button>
+            <button class="due-chip" type="button" data-due="today" data-i18n="due.today">今日</button>
+            <button class="due-chip" type="button" data-due="tomorrow" data-i18n="due.tomorrow">明日</button>
+            <button class="due-chip" type="button" data-due="week" data-i18n="due.thisWeek">今週</button>
             <span class="due-custom-wrap">
-              <button id="due-custom-btn" class="due-chip" type="button" data-i18n="due.custom">日期…</button>
-              <input id="due-date-input" class="due-date-input" type="date" tabindex="-1" data-i18n-aria="due.customAria" aria-label="选择截止日期">
+              <button id="due-custom-btn" class="due-chip" type="button" data-i18n="due.custom">日付…</button>
+              <input id="due-date-input" class="due-date-input" type="date" tabindex="-1" data-i18n-aria="due.customAria" aria-label="期限日を選択">
             </span>
-            <button id="due-clear-btn" class="due-clear-btn hidden" type="button" data-i18n-tip="due.clearTip" data-i18n-aria="due.clearTip" data-tip="清除截止日期" aria-label="清除截止日期">×</button>
+            <button id="due-clear-btn" class="due-clear-btn hidden" type="button" data-i18n-tip="due.clearTip" data-i18n-aria="due.clearTip" data-tip="期限をクリア" aria-label="期限をクリア">×</button>
           </div>
         </div>
 
         <div class="drawer-thread-bar">
-          <button id="drawer-load-thread" class="thread-load-btn" type="button" data-i18n-tip="drawer.loadThreadTip" data-tip="从 Mattermost 拉取该讨论串的完整历史消息" data-tip-pos="bottom">
+          <button id="drawer-load-thread" class="thread-load-btn" type="button" data-i18n-tip="drawer.loadThreadTip" data-tip="Mattermost からこのスレッドの全メッセージ履歴を取得" data-tip-pos="bottom">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M2.5 8a5.5 5.5 0 0 1 9.5-3.8M13.5 8a5.5 5.5 0 0 1-9.5 3.8"/>
               <path d="M12.2 2v2.4H9.8M3.8 14v-2.4h2.4"/>
             </svg>
-            <span data-i18n="drawer.loadThread">加载完整讨论串</span>
+            <span data-i18n="drawer.loadThread">スレッド全体を読み込む</span>
           </button>
         </div>
 
@@ -207,23 +206,23 @@
 
         <div class="drawer-footer">
           <div class="drawer-props">
-            <input id="drawer-tag" class="prop-input" type="text" maxlength="64" data-i18n-placeholder="drawer.tagPlaceholder" data-i18n-aria="drawer.tagAria" placeholder="标签…" aria-label="标签">
-            <button id="drawer-priority" class="prop-toggle" type="button" aria-pressed="false" data-i18n-tip="drawer.highPriorityTip" data-tip="切换高优先级置顶">
+            <input id="drawer-tag" class="prop-input" type="text" maxlength="64" data-i18n-placeholder="drawer.tagPlaceholder" data-i18n-aria="drawer.tagAria" placeholder="タグ…" aria-label="タグ">
+            <button id="drawer-priority" class="prop-toggle" type="button" aria-pressed="false" data-i18n-tip="drawer.highPriorityTip" data-tip="高優先度ピン留めの切り替え">
               <span class="priority-dot" aria-hidden="true"></span>
-              <span data-i18n="drawer.highPriority">高优先级</span>
+              <span data-i18n="drawer.highPriority">高優先度</span>
             </button>
-            <button id="drawer-note-toggle" class="prop-toggle note-toggle" type="button" aria-expanded="false" data-i18n-tip="drawer.noteToggleTip" data-tip="展开 / 收起私密备注">
+            <button id="drawer-note-toggle" class="prop-toggle note-toggle" type="button" aria-expanded="false" data-i18n-tip="drawer.noteToggleTip" data-tip="プライベートメモを表示 / 非表示">
               <span class="note-dot" aria-hidden="true"></span>
-              <span data-i18n="drawer.noteToggle">备注</span>
+              <span data-i18n="drawer.noteToggle">メモ</span>
             </button>
           </div>
-          <textarea id="drawer-note" class="note-input hidden" rows="2" maxlength="10000" data-i18n-placeholder="drawer.notePlaceholder" data-i18n-aria="drawer.noteAria" placeholder="添加私密备注（⌘/Ctrl + Enter 保存）…" aria-label="私密备注"></textarea>
+          <textarea id="drawer-note" class="note-input hidden" rows="2" maxlength="10000" data-i18n-placeholder="drawer.notePlaceholder" data-i18n-aria="drawer.noteAria" placeholder="プライベートメモを追加（⌘/Ctrl + Enter で保存）…" aria-label="プライベートメモ"></textarea>
           <div class="reply-composer">
-            <textarea id="drawer-reply" class="reply-input" rows="2" maxlength="16000" data-i18n-placeholder="drawer.replyPlaceholder" data-i18n-aria="drawer.replyAria" placeholder="直接回复到原对话…" aria-label="直接回复"></textarea>
+            <textarea id="drawer-reply" class="reply-input" rows="2" maxlength="16000" data-i18n-placeholder="drawer.replyPlaceholder" data-i18n-aria="drawer.replyAria" placeholder="スレッドに直接返信…" aria-label="直接返信"></textarea>
             <div class="reply-footer">
               <div id="reply-rule-preview" class="reply-rule-preview hidden" aria-live="polite"></div>
-              <button id="drawer-reply-send" class="primary-btn reply-send-btn" type="button" disabled data-i18n-tip="drawer.replySendTip" data-tip="发送回复到 Mattermost 原对话">
-                <span data-i18n="drawer.replySend">发送</span>
+              <button id="drawer-reply-send" class="primary-btn reply-send-btn" type="button" disabled data-i18n-tip="drawer.replySendTip" data-tip="Mattermost に返信を送信">
+                <span data-i18n="drawer.replySend">送信</span>
                 <kbd id="reply-send-kbd" class="btn-kbd">⌘↵</kbd>
               </button>
             </div>
@@ -233,15 +232,16 @@
     </div>
   </div>
 
-  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" data-i18n-aria="settings.title" aria-label="设置">
-    <div class="modal">
+  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" data-i18n-aria="settings.title" aria-label="設定">
+    <div class="modal modal-settings">
       <div class="modal-header">
         <div class="modal-tabs" role="tablist">
-          <button class="tab-btn active" type="button" role="tab" data-tab="emoji" aria-selected="true" data-i18n="settings.tabEmoji">触发规则</button>
-          <button class="tab-btn" type="button" role="tab" data-tab="filters" aria-selected="false" data-i18n="settings.tabFilters">过滤与超时</button>
-          <button class="tab-btn" type="button" role="tab" data-tab="system" aria-selected="false" data-i18n="settings.tabSystem">系统设置</button>
+          <button class="tab-btn active" type="button" role="tab" data-tab="triggers" aria-selected="true" data-i18n="settings.tabTriggers">トリガー</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="focus" aria-selected="false" data-i18n="settings.tabFocus">注目</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="mute" aria-selected="false" data-i18n="settings.tabMute">ミュート</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="system" aria-selected="false" data-i18n="settings.tabSystem">システム</button>
         </div>
-        <button id="settings-close" class="icon-btn" type="button" data-i18n-tip="common.close" data-i18n-aria="settings.closeAria" data-tip="关闭" data-tip-kbd="Esc" data-tip-pos="bottom" aria-label="关闭设置">
+        <button id="settings-close" class="icon-btn" type="button" data-i18n-tip="common.close" data-i18n-aria="settings.closeAria" data-tip="閉じる" data-tip-kbd="Esc" data-tip-pos="bottom" aria-label="設定を閉じる">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
             <path d="m4.5 4.5 7 7m0-7-7 7"/>
           </svg>
@@ -249,71 +249,101 @@
       </div>
 
       <div class="modal-body">
-        <section id="tab-emoji" class="tab-panel">
+        <section id="tab-triggers" class="tab-panel">
+          <p class="tab-subtitle" data-i18n="settings.triggersDesc">あなたの絵文字リアクションや返信キーワードに応じて、カードのステータスを自動で切り替えます。</p>
           <table class="rules-table">
             <thead>
               <tr>
-                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colEmoji" data-i18n-tip="settings.colEmojiTip" data-tip="可选，不含冒号的 Mattermost 表情名（贴表情或回复内带 :emoji: 均可触发）">Emoji 名称</span></th>
-                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colKeywords" data-i18n-tip="settings.colKeywordsTip" data-tip="逗号分隔，回复消息包含任意关键词即自动触发">回复关键词（或）</span></th>
-                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colAction" data-i18n-tip="settings.colActionTip" data-tip="贴 Emoji 或回复命中关键词后自动执行的动作">触发动作</span></th>
-                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colTag" data-i18n-tip="settings.colTagTip" data-tip="可选，自动给卡片打上的标签">标签</span></th>
-                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colPriority" data-i18n-tip="settings.colPriorityTip" data-tip="可选，设为高优先级置顶">优先级</span></th>
-                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colHours" data-i18n-tip="settings.colHoursTip" data-tip="仅动作选「延后」时生效">延后(h)</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colEmoji" data-i18n-tip="settings.colEmojiTip" data-tip="任意。コロンなしの Mattermost 絵文字名（リアクション・返信内 :emoji: どちらでも有効）">Emoji 名</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colKeywords" data-i18n-tip="settings.colKeywordsTip" data-tip="カンマ区切り。自分の返信にいずれかの語句が含まれると自動発動">返信キーワード（または）</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colAction" data-i18n-tip="settings.colActionTip" data-tip="Emoji または返信キーワードが一致したときに実行するアクション">アクション</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colTag" data-i18n-tip="settings.colTagTip" data-tip="任意。カードに自動で付けるタグ">タグ</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colPriority" data-i18n-tip="settings.colPriorityTip" data-tip="任意。高優先度として上部固定">優先度</span></th>
+                <th><span class="tip-cue" tabindex="0" data-i18n="settings.colHours" data-i18n-tip="settings.colHoursTip" data-tip="アクションが「スヌーズ」のときのみ有効">スヌーズ(h)</span></th>
                 <th></th>
               </tr>
             </thead>
             <tbody id="emoji-rules-body"></tbody>
           </table>
           <div class="rules-bar">
-            <button id="add-rule-btn" class="quiet-btn" type="button" data-i18n="settings.addRule" data-i18n-tip="settings.addRuleTip" data-tip="新增一条触发规则">+ 添加规则</button>
-            <label class="checkbox-inline" for="set-track-outgoing-waiting">
+            <button id="add-rule-btn" class="quiet-btn" type="button" data-i18n="settings.addRule" data-i18n-tip="settings.addRuleTip" data-tip="新しいトリガールールを追加">+ ルールを追加</button>
+          </div>
+          <div class="switch-row switch-row-separated">
+            <div class="switch-copy">
+              <label class="field-label" for="set-track-outgoing-waiting" data-i18n="settings.trackOutgoingWaiting">新規投稿を自動追跡</label>
+              <p class="field-desc" data-i18n="settings.trackOutgoingWaitingDesc">チャンネルへの新規投稿が「返信待ち」ルールに一致したとき、自動で返信待ちカードを作成します。</p>
+            </div>
+            <label class="switch">
               <input id="set-track-outgoing-waiting" type="checkbox" checked>
-              <span class="tip-cue" tabindex="0" data-i18n="settings.trackOutgoingWaiting" data-i18n-tip="settings.trackOutgoingWaitingTip" data-tip="在频道主动发新帖时，若内容命中「等待对方」规则，自动创建等待对方卡片追踪回复">主动发帖命中「等待对方」时自动追踪</span>
+              <span class="switch-track" aria-hidden="true"></span>
             </label>
           </div>
         </section>
 
-        <section id="tab-filters" class="tab-panel hidden">
+        <section id="tab-focus" class="tab-panel hidden">
           <div class="field-stack">
             <div class="field-row">
-              <label class="field-label" for="input-vip-users"><span class="tip-cue" data-i18n="settings.vipUsers" data-i18n-tip="settings.vipUsersTip" data-tip="来自这些用户名的消息会自动标为高优先级置顶">VIP 用户</span></label>
-              <div id="chip-vip-users" class="chip-box" data-field="vip_users"></div>
+              <label class="field-label" for="input-vip-users" data-i18n="settings.vipUsers">注目ユーザー</label>
+              <div class="ac-wrap">
+                <div id="chip-vip-users" class="chip-box" data-field="vip_users" data-autocomplete="users"></div>
+                <div class="ac-menu hidden" role="listbox"></div>
+              </div>
+              <p class="field-desc" data-i18n="settings.vipUsersDesc">指定したユーザーからのメッセージを高優先度（上部固定）で表示します。</p>
             </div>
+
             <div class="field-row">
-              <label class="field-label" for="input-vip-channels"><span class="tip-cue" data-i18n="settings.vipChannels" data-i18n-tip="settings.vipChannelsTip" data-tip="这些频道中提及你的消息会自动标为高优先级">VIP 频道</span></label>
-              <div id="chip-vip-channels" class="chip-box" data-field="vip_channels"></div>
+              <label class="field-label" for="input-vip-channels" data-i18n="settings.vipChannels">注目チャンネル</label>
+              <div class="ac-wrap">
+                <div id="chip-vip-channels" class="chip-box" data-field="vip_channels" data-autocomplete="channels"></div>
+                <div class="ac-menu hidden" role="listbox"></div>
+              </div>
+              <p class="field-desc" data-i18n="settings.vipChannelsDesc">指定したチャンネルでのメンションを自動で高優先度にします。</p>
             </div>
+
             <div class="field-row">
-              <label class="field-label" for="input-muted-channels"><span class="tip-cue" data-i18n="settings.mutedChannels" data-i18n-tip="settings.mutedChannelsTip" data-tip="忽略这些频道的广播噪音（直接 @你仍会提醒）">静音频道</span></label>
-              <div id="chip-muted-channels" class="chip-box" data-field="muted_channels"></div>
-            </div>
-            <div class="field-row">
-              <label class="field-label" for="input-keywords"><span class="tip-cue" data-i18n="settings.keywords" data-i18n-tip="settings.keywordsTip" data-tip="消息包含这些关键词时自动进入待回复列表">额外关键词</span></label>
+              <label class="field-label" for="input-keywords" data-i18n="settings.keywords">注目キーワード</label>
               <div id="chip-keywords" class="chip-box" data-field="keywords"></div>
-            </div>
-            <div class="field-row">
-              <label class="field-label" for="input-polite-closings"><span class="tip-cue" data-i18n="settings.politeClosings" data-i18n-tip="settings.politeClosingsTip" data-tip="如「好的」「收到」等简短礼貌回复不会重新触发待回复">礼貌结束语</span></label>
-              <div id="chip-polite-closings" class="chip-box" data-field="polite_closings"></div>
+              <p class="field-desc" data-i18n="settings.keywordsDesc">他人のメッセージにこれらの語句が含まれると要返信に入ります（自分の返信ルールは「トリガー」で設定）。</p>
             </div>
           </div>
+        </section>
 
-          <div class="filter-controls">
-            <label class="toggle-field">
-              <span class="tip-cue" data-i18n="settings.ignoreBots" data-i18n-tip="settings.ignoreBotsTip" data-tip="过滤 Bot 账号发送的自动通知消息">忽略机器人</span>
-              <input id="set-ignore-bots" type="checkbox">
-            </label>
-            <label class="num-field">
-              <span class="tip-cue" data-i18n="settings.waitingTimeout" data-i18n-tip="settings.waitingTimeoutTip" data-tip="处于「等待对方」超过该小时数后标橙提醒跟进">等待超时 (小时)</span>
-              <input id="set-waiting-hours" type="number" min="1" max="2160">
-            </label>
-            <label class="num-field">
-              <span class="tip-cue" data-i18n="settings.fyiArchiveDays" data-i18n-tip="settings.fyiArchiveDaysTip" data-tip="「仅知悉」中的广播消息超过该天数自动归档">仅知悉归档 (天)</span>
-              <input id="set-fyi-days" type="number" min="1" max="365">
-            </label>
-            <label class="num-field">
-              <span class="tip-cue" data-i18n="settings.defaultSnooze" data-i18n-tip="settings.defaultSnoozeTip" data-tip="按 s 或点击快捷延后按钮时的默认延后小时数">默认延后 (小时)</span>
-              <input id="set-snooze-hours" type="number" min="1" max="720">
-            </label>
+        <section id="tab-mute" class="tab-panel hidden">
+          <div class="field-stack">
+            <div class="field-row">
+              <label class="field-label" for="input-muted-channels" data-i18n="settings.mutedChannels">ミュートチャンネル</label>
+              <div class="ac-wrap">
+                <div id="chip-muted-channels" class="chip-box" data-field="muted_channels" data-autocomplete="channels"></div>
+                <div class="ac-menu hidden" role="listbox"></div>
+              </div>
+              <p class="field-desc" data-i18n="settings.mutedChannelsDesc">このチャンネルの全体通知やノイズを無視します（直接 @ メンションは届きます）。</p>
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="input-muted-users" data-i18n="settings.mutedUsers">ミュート DM（個人）</label>
+              <div class="ac-wrap">
+                <div id="chip-muted-users" class="chip-box" data-field="muted_users" data-autocomplete="users"></div>
+                <div class="ac-menu hidden" role="listbox"></div>
+              </div>
+              <p class="field-desc" data-i18n="settings.mutedUsersDesc">指定ユーザーとの 1対1 DM を無視します（チャンネル内の直接 @ メンションは届きます）。</p>
+            </div>
+
+            <div class="switch-row">
+              <div class="switch-copy">
+                <label class="field-label" for="set-ignore-bots" data-i18n="settings.ignoreBots">Bot メッセージを無視</label>
+                <p class="field-desc" data-i18n="settings.ignoreBotsDesc">Bot アカウントからの自動通知・アラートを一覧から除外します。</p>
+              </div>
+              <label class="switch">
+                <input id="set-ignore-bots" type="checkbox" checked>
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="input-polite-closings" data-i18n="settings.politeClosings">定型あいさつ（再通知しない）</label>
+              <div id="chip-polite-closings" class="chip-box" data-field="polite_closings"></div>
+              <p class="field-desc" data-i18n="settings.politeClosingsDesc">「了解」「ありがとうございます」などの短い返答だけで要返信に戻さないようにします。</p>
+            </div>
           </div>
         </section>
 
@@ -321,41 +351,100 @@
           <div class="system-stack">
             <div class="system-section">
               <div class="system-row-between">
-                <span class="field-label"><span class="tip-cue" tabindex="0" data-i18n="settings.language" data-i18n-tip="settings.languageTip" data-tip="切换界面显示语言（立即生效并保存）">界面语言</span></span>
-                <div class="lang-switcher" role="group" data-i18n-aria="aria.langSwitcher" aria-label="切换语言">
-                  <button class="lang-btn" type="button" data-lang="ja" aria-pressed="false">日本語</button>
-                  <button class="lang-btn" type="button" data-lang="en" aria-pressed="false">EN</button>
-                  <button class="lang-btn" type="button" data-lang="zh" aria-pressed="false">中文</button>
+                <div class="switch-copy">
+                  <label class="field-label" for="set-language" data-i18n="settings.language">表示言語</label>
+                  <p class="field-desc" data-i18n="settings.languageDesc">画面の表示言語を切り替えます（変更すると即座に反映され、保存で確定します）。</p>
                 </div>
+                <select id="set-language" class="select-input" data-i18n-aria="aria.languageSelect" aria-label="表示言語を選択">
+                  <option value="ja">日本語</option>
+                  <option value="en">English</option>
+                  <option value="zh">中文</option>
+                </select>
               </div>
             </div>
 
             <div class="system-section">
               <div class="system-section-head">
-                <span class="system-section-title" data-i18n="settings.connHeading">Mattermost 连接</span>
-                <span id="conn-source" class="source-badge" data-source="none">未配置</span>
+                <span class="system-section-title" data-i18n="settings.connHeading">Mattermost 接続</span>
+                <span id="conn-source" class="source-badge" data-source="none">未設定</span>
               </div>
 
               <div class="field-stack">
                 <div class="field-row">
-                  <label class="field-label" for="set-conn-url"><span class="tip-cue" tabindex="0" data-i18n="settings.connUrl" data-i18n-tip="settings.connUrlTip" data-tip="Mattermost 服务器地址（支持 http 或 https）">服务器地址 (MM_URL)</span></label>
+                  <label class="field-label" for="set-conn-url" data-i18n="settings.connUrl">サーバー URL (MM_URL)</label>
                   <input id="set-conn-url" class="text-input" type="url" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.connUrlPlaceholder" placeholder="https://mattermost.example.com">
+                  <p class="field-desc" data-i18n="settings.connUrlDesc">Mattermost サーバーのベース URL（http または https）。</p>
                 </div>
 
                 <div class="field-row">
-                  <label class="field-label" for="set-conn-token"><span class="tip-cue" tabindex="0" data-i18n="settings.connToken" data-i18n-tip="settings.connTokenTip" data-tip="在 Mattermost 账号设置 → 安全 → 个人访问令牌中生成（仅本地 0600 权限保存，不会明文回显）">Personal Access Token (PAT)</span></label>
+                  <label class="field-label" for="set-conn-token" data-i18n="settings.connToken">Personal Access Token (PAT)</label>
                   <div class="token-row">
-                    <input id="set-conn-token" class="text-input" type="password" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.connTokenPlaceholder" placeholder="粘贴 Personal Access Token…">
-                    <button id="btn-clear-token" class="quiet-btn hidden" type="button" data-i18n="settings.connClearToken" data-i18n-tip="settings.connClearTokenTip" data-tip="清除本地已保存的 Personal Access Token">清除 Token</button>
+                    <input id="set-conn-token" class="text-input" type="password" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.connTokenPlaceholder" placeholder="Personal Access Token を貼り付け…">
+                    <button id="btn-clear-token" class="quiet-btn hidden" type="button" data-i18n="settings.connClearToken" data-i18n-tip="settings.connClearTokenTip" data-tip="保存済みの Personal Access Token を削除します">トークン削除</button>
                   </div>
+                  <p class="field-desc" data-i18n="settings.connTokenDesc">ローカルに 0600 権限で安全に保存され、保存後に平文は再表示されません。</p>
                 </div>
 
-                <label class="checkbox-inline">
-                  <input id="set-conn-verify-ssl" type="checkbox" checked>
-                  <span class="tip-cue" tabindex="0" data-i18n="settings.connVerifySSL" data-i18n-tip="settings.connVerifySSLTip" data-tip="仅当内网 Mattermost 使用自签名证书时关闭">校验 TLS 证书</span>
-                </label>
+                <div class="field-row">
+                  <label class="checkbox-inline" for="set-conn-verify-ssl">
+                    <input id="set-conn-verify-ssl" type="checkbox" checked>
+                    <span data-i18n="settings.connVerifySSL">TLS 証明書を検証</span>
+                  </label>
+                  <p class="field-desc" data-i18n="settings.connVerifySSLDesc">自己署名証明書を使う社内サーバーの場合のみオフにしてください。</p>
+                </div>
 
-                <p id="conn-demo-hint" class="system-hint hidden" data-i18n="settings.connDemoHint">当前处于演示模式，保存的连接配置将在正常启动时生效。</p>
+                <p id="conn-demo-hint" class="system-hint hidden" data-i18n="settings.connDemoHint">現在デモモードで起動中です。接続設定は保存され、通常起動時に使用されます。</p>
+              </div>
+            </div>
+
+            <div class="system-section">
+              <div class="switch-row">
+                <div class="switch-copy">
+                  <label class="field-label" for="set-notifications-enabled" data-i18n="settings.notifications">デスクトップ通知</label>
+                  <p class="field-desc" data-i18n="settings.notificationsDesc">新しい要返信メッセージを受信したとき、OS のデスクトップ通知を表示します。</p>
+                </div>
+                <label class="switch">
+                  <input id="set-notifications-enabled" type="checkbox" checked>
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="system-section">
+              <div class="system-section-head">
+                <span class="system-section-title" data-i18n="settings.syncCleanupHeading">同期・整理</span>
+              </div>
+
+              <div class="field-stack">
+                <div class="field-row">
+                  <label class="field-label" for="set-lookback-hours" data-i18n="settings.lookbackHours">同期範囲 (時間)</label>
+                  <div class="inline-action-row">
+                    <input id="set-lookback-hours" class="num-input" type="number" min="1" max="720" value="72">
+                    <button id="btn-backfill" class="quiet-btn" type="button" data-i18n="settings.backfillNow" data-i18n-tip="settings.backfillNowTip" data-tip="現在の入力値で過去の未取得メッセージを今すぐ補完します">今すぐ補完</button>
+                  </div>
+                  <p class="field-desc" data-i18n="settings.lookbackHoursDesc">初回同期や手動補完でさかのぼる時間（1〜720）。既存の完了アイテムは再オープンしません。</p>
+                </div>
+
+                <div class="field-row">
+                  <label class="field-label" for="set-done-retention-days" data-i18n="settings.doneRetentionDays">完了の保持日数</label>
+                  <input id="set-done-retention-days" class="num-input num-input-compact" type="number" min="0" max="3650" value="30">
+                  <p class="field-desc" data-i18n="settings.doneRetentionDaysDesc">0=無期限 · メモ/タグ/期限付きの完了アイテムは自動削除から保護されます。</p>
+                </div>
+
+                <div class="compact-num-grid">
+                  <label class="num-field">
+                    <span class="tip-cue" tabindex="0" data-i18n="settings.waitingTimeout" data-i18n-tip="settings.waitingTimeoutTip" data-tip="「返信待ち」がこの時間を超えるとオレンジで強調表示">返信待ち期限 (時間)</span>
+                    <input id="set-waiting-hours" type="number" min="1" max="2160" value="24">
+                  </label>
+                  <label class="num-field">
+                    <span class="tip-cue" tabindex="0" data-i18n="settings.fyiArchiveDays" data-i18n-tip="settings.fyiArchiveDaysTip" data-tip="「共有」の全体通知をこの日数後に自動アーカイブ">共有自動アーカイブ (日)</span>
+                    <input id="set-fyi-days" type="number" min="1" max="365" value="3">
+                  </label>
+                  <label class="num-field">
+                    <span class="tip-cue" tabindex="0" data-i18n="settings.defaultSnooze" data-i18n-tip="settings.defaultSnoozeTip" data-tip="s キーやクイックスヌーズ時の標準時間">既定スヌーズ (時間)</span>
+                    <input id="set-snooze-hours" type="number" min="1" max="720" value="4">
+                  </label>
+                </div>
               </div>
             </div>
           </div>
@@ -365,18 +454,41 @@
       <div class="modal-footer">
         <span id="settings-error" class="form-error hidden"></span>
         <div class="modal-footer-actions">
-          <button id="settings-cancel" class="quiet-btn" type="button" data-i18n="common.cancel">取消</button>
+          <button id="settings-cancel" class="quiet-btn" type="button" data-i18n="common.cancel">キャンセル</button>
           <button id="settings-save" class="primary-btn" type="button" data-i18n="common.save">保存</button>
         </div>
       </div>
     </div>
   </div>
 
-  <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" data-i18n-aria="guide.title" aria-label="用法与快捷键">
+  <div id="confirm-modal" class="modal-backdrop hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+    <div class="modal modal-confirm">
+      <div class="modal-header">
+        <span id="confirm-title" class="modal-title" data-i18n="confirm.clearDoneTitle">完了アイテムをすべて削除</span>
+        <button id="confirm-close" class="icon-btn" type="button" data-i18n-tip="common.close" data-i18n-aria="common.close" data-tip="閉じる" data-tip-kbd="Esc" data-tip-pos="bottom" aria-label="閉じる">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="m4.5 4.5 7 7m0-7-7 7"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-count" class="confirm-count"></p>
+        <p id="confirm-body" class="confirm-text" data-i18n="confirm.clearDoneBody">完了リスト内のすべての項目（メモ・タグ・期限付きを含む）をローカルデータベースから完全に削除します。この操作は取り消せません。Mattermost サーバー上のメッセージは削除されません。</p>
+      </div>
+      <div class="modal-footer">
+        <div class="modal-footer-actions">
+          <button id="confirm-cancel" class="quiet-btn" type="button" data-i18n="common.cancel">キャンセル</button>
+          <button id="confirm-ok" class="danger-btn" type="button" data-i18n="confirm.deleteBtn">削除する</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="shortcuts-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" data-i18n-aria="guide.title" aria-label="使い方とショートカット">
     <div class="modal modal-guide">
       <div class="modal-header">
-        <span class="modal-title" data-i18n="guide.title">用法与快捷键</span>
-        <button id="shortcuts-close" class="icon-btn" type="button" data-i18n-tip="common.close" data-i18n-aria="guide.closeAria" data-tip="关闭" data-tip-kbd="Esc" data-tip-pos="bottom" aria-label="关闭用法说明">
+        <span class="modal-title" data-i18n="guide.title">使い方とショートカット</span>
+        <button id="shortcuts-close" class="icon-btn" type="button" data-i18n-tip="common.close" data-i18n-aria="guide.closeAria" data-tip="閉じる" data-tip-kbd="Esc" data-tip-pos="bottom" aria-label="使い方を閉じる">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
             <path d="m4.5 4.5 7 7m0-7-7 7"/>
           </svg>
@@ -384,30 +496,30 @@
       </div>
       <div class="modal-body">
         <div class="guide-layout">
-          <section class="guide-section" data-i18n-aria="guide.shortcutsHeading" aria-label="键盘快捷键">
+          <section class="guide-section" data-i18n-aria="guide.shortcutsHeading" aria-label="キーボードショートカット">
             <div class="guide-head">
-              <span class="guide-title" data-i18n="guide.shortcutsHeading">键盘快捷键</span>
+              <span class="guide-title" data-i18n="guide.shortcutsHeading">キーボードショートカット</span>
             </div>
             <div class="shortcuts-list">
-              <div class="shortcut-row"><span data-i18n="shortcut.move">上下选择</span><span><kbd>j</kbd><kbd>k</kbd></span></div>
-              <div class="shortcut-row"><span data-i18n="shortcut.openDetail">查看详情</span><kbd>Enter</kbd></div>
-              <div class="shortcut-row"><span data-i18n="shortcut.openMm">在 Mattermost 打开</span><kbd>o</kbd></div>
-              <div class="shortcut-row"><span data-i18n="shortcut.toTask">转为任务</span><kbd>t</kbd></div>
-              <div class="shortcut-row"><span data-i18n="shortcut.toWaiting">标为等待对方</span><kbd>w</kbd></div>
-              <div class="shortcut-row"><span data-i18n="shortcut.snooze">延后提醒</span><kbd>s</kbd></div>
-              <div class="shortcut-row"><span data-i18n="shortcut.toDone">标为已完成</span><kbd>e</kbd></div>
-              <div class="shortcut-row"><span data-i18n="shortcut.undo">撤销上次操作</span><kbd>z</kbd></div>
-              <div class="shortcut-row"><span data-i18n="shortcut.sendReply">发送回复</span><kbd>⌘/Ctrl ↵</kbd></div>
-              <div class="shortcut-row"><span data-i18n="shortcut.search">聚焦搜索</span><kbd>/</kbd></div>
-              <div class="shortcut-row"><span data-i18n="shortcut.switchView">切换视图</span><kbd>1–6</kbd></div>
-              <div class="shortcut-row"><span data-i18n="shortcut.close">关闭面板</span><kbd>Esc</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.move">上下に移動</span><span><kbd>j</kbd><kbd>k</kbd></span></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.openDetail">詳細を開く</span><kbd>Enter</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.openMm">ブラウザで開く</span><kbd>o</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.toTask">タスクにする</span><kbd>t</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.toWaiting">返信待ちにする</span><kbd>w</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.snooze">スヌーズ</span><kbd>s</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.toDone">完了にする</span><kbd>e</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.undo">元に戻す</span><kbd>z</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.sendReply">返信を送信</span><kbd>⌘/Ctrl ↵</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.search">検索にフォーカス</span><kbd>/</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.switchView">ビューを切り替え</span><kbd>1–6</kbd></div>
+              <div class="shortcut-row"><span data-i18n="shortcut.close">パネルを閉じる</span><kbd>Esc</kbd></div>
             </div>
           </section>
 
-          <section class="guide-section" data-i18n-aria="guide.emojiHeading" aria-label="当前触发规则">
+          <section class="guide-section" data-i18n-aria="guide.emojiHeading" aria-label="有効なトリガールール">
             <div class="guide-head">
-              <span class="guide-title" data-i18n="guide.emojiHeading">当前触发规则</span>
-              <button id="guide-open-settings" class="guide-link-btn" type="button" data-i18n="guide.editRules" data-i18n-tip="guide.editRulesTip" data-tip="打开设置自定义触发规则">自定义规则 →</button>
+              <span class="guide-title" data-i18n="guide.emojiHeading">有効なトリガールール</span>
+              <button id="guide-open-settings" class="guide-link-btn" type="button" data-i18n="guide.editRules" data-i18n-tip="guide.editRulesTip" data-tip="設定を開いてトリガールールを編集">ルールを編集 →</button>
             </div>
             <div id="guide-emoji-list" class="guide-emoji-list"></div>
           </section>

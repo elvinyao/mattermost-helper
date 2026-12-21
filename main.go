@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"mattermost-helper/internal/applog"
 	"mattermost-helper/internal/config"
 	"mattermost-helper/internal/store"
 	syncmgr "mattermost-helper/internal/sync"
@@ -32,19 +34,59 @@ type trayCallbacks struct {
 
 type trayController interface {
 	Enabled() bool
+	IsQuiet() bool
 	Start()
 	Update(lang string, replyCount, vipCount int)
 	Stop()
 }
 
+type desktopNotifier interface {
+	Start()
+	Notify(title, body string)
+	Close()
+}
+
+type desktopBridge struct {
+	mu      sync.RWMutex
+	onShow  func()
+	isQuiet func() bool
+}
+
+func (b *desktopBridge) SetHooks(onShow func(), isQuiet func() bool) {
+	b.mu.Lock()
+	b.onShow = onShow
+	b.isQuiet = isQuiet
+	b.mu.Unlock()
+}
+
+func (b *desktopBridge) Show() {
+	b.mu.RLock()
+	fn := b.onShow
+	b.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (b *desktopBridge) IsQuiet() bool {
+	b.mu.RLock()
+	fn := b.isQuiet
+	b.mu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return false
+}
+
 type uiOptions struct {
-	Ctx         context.Context
-	ServerURL   string
-	Headless    bool
-	Broadcaster *web.Broadcaster
-	FetchTray   func() (lang string, replyCount int, vipCount int)
-	SyncNow     func()
-	StopFn      func()
+	Ctx             context.Context
+	ServerURL       string
+	Headless        bool
+	Broadcaster     *web.Broadcaster
+	FetchTray       func() (lang string, replyCount int, vipCount int)
+	SyncNow         func()
+	StopFn          func()
+	SetDesktopHooks func(onShow func(), isQuiet func() bool)
 }
 
 type syncAdapter struct {
@@ -53,6 +95,14 @@ type syncAdapter struct {
 
 func (a syncAdapter) SyncNow(ctx context.Context) (any, error) {
 	return a.m.SyncNow(ctx), nil
+}
+
+func (a syncAdapter) Backfill(ctx context.Context, hours int) (any, error) {
+	res, err := a.m.Backfill(ctx, hours)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 func (a syncAdapter) Reload(conn config.ResolvedConnection) {
@@ -91,9 +141,7 @@ func main() {
 	headlessFlag := flag.Bool("headless", false, "run HTTP server without opening a desktop window")
 	flag.Parse()
 
-	if err := config.LoadDotEnv(); err != nil {
-		log.Printf("warning: failed to load .env: %v", err)
-	}
+	dotEnvErr := config.LoadDotEnv()
 	env := config.LoadEnv()
 
 	if *demoFlag {
@@ -104,13 +152,32 @@ func main() {
 	}
 	if *portFlag >= 0 {
 		if *portFlag > 65535 {
-			log.Fatalf("invalid --port %d: must be between 0 and 65535", *portFlag)
+			log.Fatalf("[FATAL] invalid --port %d: must be between 0 and 65535", *portFlag)
 		}
 		env.Port = *portFlag
 		env.PortExplicit = true
 	}
 	if d := strings.TrimSpace(*dataDirFlag); d != "" {
 		env.DataDir = d
+	}
+
+	appLogger, logErr := applog.Init(env.DataDir)
+	if logErr != nil {
+		log.Printf("[WARN] failed to initialize error log in %s: %v", env.DataDir, logErr)
+	} else {
+		log.SetOutput(appLogger.StdLogWriter())
+		defer func() { _ = appLogger.Close() }()
+		defer func() {
+			if r := recover(); r != nil {
+				appLogger.LogPanic(r, debug.Stack())
+				_ = appLogger.Close()
+				panic(r)
+			}
+		}()
+	}
+
+	if dotEnvErr != nil {
+		log.Printf("[WARN] failed to load .env: %v", dotEnvErr)
 	}
 
 	desktopMode := isDesktopBuild && !*headlessFlag
@@ -123,13 +190,20 @@ func main() {
 
 	db, err := store.Open(filepath.Join(env.DataDir, "mm_helper.db"))
 	if err != nil {
-		log.Fatalf("failed to open database: %v", err)
+		log.Fatalf("[FATAL] failed to open database: %v", err)
 	}
 
 	settingsStore := config.NewSettingsStore(env.DataDir)
 	_ = settingsStore.Load()
 	connStore := config.NewConnectionStore(env.DataDir)
 	resolvedConn := connStore.Resolve(env)
+
+	bridge := &desktopBridge{}
+	notifier := newDesktopNotifier(bridge.Show)
+	if desktopMode {
+		notifier.Start()
+	}
+	notifyThrottle := NewNotificationThrottle(5*time.Second, 1500*time.Millisecond)
 
 	broadcaster := web.NewBroadcaster()
 	manager := syncmgr.NewManager(
@@ -138,6 +212,20 @@ func main() {
 		db,
 		settingsStore,
 		broadcaster.Publish,
+		syncmgr.WithNotificationHandler(func(ev syncmgr.NotificationEvent) {
+			if !desktopMode || bridge.IsQuiet() {
+				return
+			}
+			cfg := settingsStore.Load()
+			if !cfg.NotificationsEnabled {
+				return
+			}
+			if !notifyThrottle.Allow(ev.UnitKey) {
+				return
+			}
+			title, body := FormatNotification(cfg.Language, ev)
+			notifier.Notify(title, body)
+		}),
 	)
 
 	router, _, err := web.NewRouter(web.RouterConfig{
@@ -150,14 +238,16 @@ func main() {
 		DesktopMode: desktopMode,
 	})
 	if err != nil {
+		notifier.Close()
 		_ = db.Close()
-		log.Fatalf("failed to build HTTP router: %v", err)
+		log.Fatalf("[FATAL] failed to build HTTP router: %v", err)
 	}
 
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
+		notifier.Close()
 		_ = db.Close()
-		log.Fatalf("failed to listen on %s: %v", listenAddr, err)
+		log.Fatalf("[FATAL] failed to listen on %s: %v", listenAddr, err)
 	}
 
 	actualPort := bindPort
@@ -190,6 +280,7 @@ func main() {
 	stopFn := func() {
 		stopOnce.Do(func() {
 			appCancel()
+			notifier.Close()
 			broadcaster.Close()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -231,22 +322,23 @@ func main() {
 	}
 
 	if err := runUI(uiOptions{
-		Ctx:         appCtx,
-		ServerURL:   serverURL,
-		Headless:    *headlessFlag,
-		Broadcaster: broadcaster,
-		FetchTray:   fetchTray,
-		SyncNow:     triggerTraySync,
-		StopFn:      stopFn,
+		Ctx:             appCtx,
+		ServerURL:       serverURL,
+		Headless:        *headlessFlag,
+		Broadcaster:     broadcaster,
+		FetchTray:       fetchTray,
+		SyncNow:         triggerTraySync,
+		StopFn:          stopFn,
+		SetDesktopHooks: bridge.SetHooks,
 	}); err != nil {
 		stopFn()
-		log.Fatalf("application exited with error: %v", err)
+		log.Fatalf("[FATAL] application exited with error: %v", err)
 	}
 
 	select {
 	case serveErr := <-srvErrCh:
 		if serveErr != nil {
-			log.Fatalf("http server error: %v", serveErr)
+			log.Fatalf("[FATAL] http server error: %v", serveErr)
 		}
 	default:
 	}
