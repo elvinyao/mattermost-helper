@@ -1003,3 +1003,295 @@ func TestUnifiedReplyRulesOutgoingWaitingDefaultTeamAndDueAtPreservation(t *test
 		t.Fatalf("proactive outgoing waiting should be skipped when disabled: %+v err=%v", skipped, err)
 	}
 }
+
+func TestMutedChannelStrictEnforcementAndWebhookAttachments(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ss := config.NewSettingsStore(dir)
+	// Configure FirstName="Elvin" so FirstName bypasses are actively exercised.
+	eng := New(db, ss, testMMURL, testMeID, testMeUser, "Elvin")
+
+	settings := ss.Load()
+	settings.MutedChannels = []string{"noisy-alerts", "#Space Alerts"}
+	settings.VIPUsers = []string{"boss"}
+	settings.VIPChannels = []string{" #VIP Ops "}
+	settings.Keywords = []string{"oncall", "紧急发布"}
+	settings.IgnoreBots = true
+	if _, err := ss.Save(settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	chMuted := makeChannel("ch-muted", "O", "noisy-alerts", "Noisy Alerts", "acme")
+	chMutedDisplay := makeChannel("ch-muted-disp", "O", "space-slug", " #Space Alerts ", "acme")
+	chNormal := makeChannel("ch-normal", "O", "general", "General", "acme")
+	chVIPDisp := makeChannel("ch-vip-disp", "O", "vip-slug", " #VIP Ops ", "acme")
+
+	boss := Sender{ID: "u-boss", Username: "boss", DisplayName: "Big Boss"}
+	botSender := Sender{ID: "u-bot", Username: "alert-bot", DisplayName: "Alert Bot", IsBot: true}
+
+	// Seed a tracked thread in the muted channel (my own root post).
+	if it, err := eng.ProcessPost(
+		makePost("p-mt-root", "Tracking deployment", func(p *model.Post) {
+			p.UserId = testMeID
+			p.ChannelId = chMuted.ID
+			p.CreateAt = 1000
+		}),
+		chMuted, meSender(), nil, false,
+	); err != nil || it != nil {
+		t.Fatalf("my own root post should not create item: %+v err=%v", it, err)
+	}
+
+	blockedCases := []struct {
+		name     string
+		post     *model.Post
+		ch       *store.Channel
+		sender   Sender
+		mentions []string
+	}{
+		{
+			name:     "muted @all",
+			post:     makePost("p-m-all", "@all weekly status", func(p *model.Post) { p.ChannelId = chMuted.ID; p.CreateAt = 2001 }),
+			ch:       chMuted,
+			sender:   aliceSender(),
+			mentions: []string{testMeID},
+		},
+		{
+			name:     "muted VIP @all",
+			post:     makePost("p-m-vip-all", "@all urgent company update", func(p *model.Post) { p.UserId = boss.ID; p.ChannelId = chMuted.ID; p.CreateAt = 2002 }),
+			ch:       chMuted,
+			sender:   boss,
+			mentions: []string{testMeID},
+		},
+		{
+			name:     "muted @all + FirstName",
+			post:     makePost("p-m-fname", "@all Hey Elvin please check", func(p *model.Post) { p.ChannelId = chMuted.ID; p.CreateAt = 2003 }),
+			ch:       chMuted,
+			sender:   aliceSender(),
+			mentions: []string{testMeID},
+		},
+		{
+			name:     "muted @all + keyword",
+			post:     makePost("p-m-kw", "@all oncall handoff", func(p *model.Post) { p.ChannelId = chMuted.ID; p.CreateAt = 2004 }),
+			ch:       chMuted,
+			sender:   aliceSender(),
+			mentions: []string{testMeID},
+		},
+		{
+			name: "muted attachment @all with mentions:[meID]",
+			post: makePost("p-m-att-map", "", func(p *model.Post) {
+				p.ChannelId = chMuted.ID
+				p.CreateAt = 2005
+				p.Props = model.StringInterface{
+					"from_webhook": "true",
+					"attachments": []any{
+						map[string]any{
+							"pretext": "@all CI alert",
+							"text":    "Pipeline failed",
+						},
+					},
+				}
+			}),
+			ch:       chMuted,
+			sender:   aliceSender(),
+			mentions: []string{testMeID},
+		},
+		{
+			name:     "muted server group mention",
+			post:     makePost("p-m-group", "Hey @dev-team check this dashboard", func(p *model.Post) { p.ChannelId = chMuted.ID; p.CreateAt = 2006 }),
+			ch:       chMuted,
+			sender:   aliceSender(),
+			mentions: []string{testMeID},
+		},
+		{
+			name: "muted bot writing @me (from_bot)",
+			post: makePost("p-m-bot-prop", "@elvin build failed", func(p *model.Post) {
+				p.UserId = botSender.ID
+				p.ChannelId = chMuted.ID
+				p.CreateAt = 2007
+				p.Props = model.StringInterface{"from_bot": "true"}
+			}),
+			ch:       chMuted,
+			sender:   Sender{ID: "u-bot2", Username: "ci-bot"},
+			mentions: []string{testMeID},
+		},
+		{
+			name: "muted bot writing @me (sender.IsBot)",
+			post: makePost("p-m-bot-flag", "@elvin alert fired", func(p *model.Post) {
+				p.UserId = botSender.ID
+				p.ChannelId = chMuted.ID
+				p.CreateAt = 2008
+			}),
+			ch:       chMuted,
+			sender:   botSender,
+			mentions: []string{testMeID},
+		},
+		{
+			name: "muted tracked thread reply without @me",
+			post: makePost("p-m-thread", "Any update on the deploy?", func(p *model.Post) {
+				p.ChannelId = chMuted.ID
+				p.RootId = "p-mt-root"
+				p.CreateAt = 2009
+			}),
+			ch:       chMuted,
+			sender:   aliceSender(),
+			mentions: nil,
+		},
+		{
+			name:     "muted DisplayName with leading # and spaces",
+			post:     makePost("p-m-disp", "@all space alerts digest", func(p *model.Post) { p.ChannelId = chMutedDisplay.ID; p.CreateAt = 2010 }),
+			ch:       chMutedDisplay,
+			sender:   aliceSender(),
+			mentions: []string{testMeID},
+		},
+		{
+			name:     "muted @me inside fenced code block",
+			post:     makePost("p-m-code", "```text\n@elvin please check\n```", func(p *model.Post) { p.ChannelId = chMuted.ID; p.CreateAt = 2011 }),
+			ch:       chMuted,
+			sender:   aliceSender(),
+			mentions: []string{testMeID},
+		},
+	}
+
+	for _, tc := range blockedCases {
+		it, err := eng.ProcessPost(tc.post, tc.ch, tc.sender, tc.mentions, false)
+		if err != nil || it != nil {
+			t.Fatalf("%s: expected blocked (nil), got item=%+v err=%v", tc.name, it, err)
+		}
+	}
+
+	// Muted channel allows real human explicitly writing @me outside code/quotes.
+	allowed, err := eng.ProcessPost(
+		makePost("p-m-allow", "@elvin can you approve this release?", func(p *model.Post) {
+			p.ChannelId = chMuted.ID
+			p.CreateAt = 3000
+		}),
+		chMuted, aliceSender(), []string{testMeID}, false,
+	)
+	if err != nil || allowed == nil || allowed.State != "reply" || allowed.TriggerKind != "mention" || !allowed.NeedsReply {
+		t.Fatalf("muted channel explicit human @me should be allowed: item=%+v err=%v", allowed, err)
+	}
+
+	// Normalized VIP channel DisplayName with leading # and spaces still matches VIPChannels.
+	vipItem, err := eng.ProcessPost(
+		makePost("p-vip-disp", "@here latency spike", func(p *model.Post) {
+			p.ChannelId = chVIPDisp.ID
+			p.CreateAt = 3100
+		}),
+		chVIPDisp, aliceSender(), []string{testMeID}, false,
+	)
+	if err != nil || vipItem == nil || vipItem.State != "reply" || vipItem.Priority != "high" {
+		t.Fatalf("normalized VIP channel DisplayName should match: item=%+v err=%v", vipItem, err)
+	}
+
+	// Non-muted channel: Bot cannot bypass IgnoreBots=true via FirstName or keywords.
+	for _, tc := range []struct {
+		id  string
+		msg string
+	}{
+		{"p-bot-fname", "Hey Elvin build finished"},
+		{"p-bot-kw", "oncall rotation reminder"},
+	} {
+		it, err := eng.ProcessPost(
+			makePost(tc.id, tc.msg, func(p *model.Post) {
+				p.UserId = botSender.ID
+				p.ChannelId = chNormal.ID
+				p.CreateAt = 3200
+			}),
+			chNormal, botSender, []string{testMeID}, false,
+		)
+		if err != nil || it != nil {
+			t.Fatalf("bot %s should be blocked when IgnoreBots=true, got %+v err=%v", tc.id, it, err)
+		}
+	}
+
+	// Non-muted channel: Webhook attachment @all (empty Message, mentions:[meID])
+	// is NOT falsely treated as isDirectMention: blocked when IgnoreBots=true.
+	webhookAttachmentCases := []struct {
+		id    string
+		props model.StringInterface
+	}{
+		{
+			id: "p-wh-any",
+			props: model.StringInterface{
+				"from_webhook": "true",
+				"attachments": []any{
+					map[string]any{
+						"fallback": "deploy",
+						"fields": []any{
+							map[string]any{"title": "Notify", "value": "@all deployment complete"},
+						},
+					},
+				},
+			},
+		},
+		{
+			id: "p-wh-struct",
+			props: model.StringInterface{
+				"from_webhook": "true",
+				"attachments": []*model.MessageAttachment{
+					{
+						Title:  "Alert",
+						Text:   "@channel disk usage 95%",
+						Fields: []*model.MessageAttachmentField{{Title: "Host", Value: "db-1"}},
+					},
+				},
+			},
+		},
+		{
+			id: "p-wh-mapslice",
+			props: model.StringInterface{
+				"from_webhook": "true",
+				"attachments": []map[string]any{
+					{"fallback": "@here scheduled maintenance"},
+				},
+			},
+		},
+	}
+
+	for i, tc := range webhookAttachmentCases {
+		p := makePost(tc.id+"-blocked", "", func(p *model.Post) {
+			p.ChannelId = chNormal.ID
+			p.CreateAt = int64(4000 + i)
+			p.Props = tc.props
+		})
+		if it, err := eng.ProcessPost(p, chNormal, aliceSender(), []string{testMeID}, false); err != nil || it != nil {
+			t.Fatalf("webhook attachment %s should be blocked when IgnoreBots=true, got %+v err=%v", tc.id, it, err)
+		}
+	}
+
+	// With IgnoreBots=false:
+	// - Non-muted webhook attachment @all lands in fyi (broadcast), NOT reply (direct mention).
+	// - Muted channel STILL blocks bots even when writing @elvin!
+	settings = ss.Load()
+	settings.IgnoreBots = false
+	if _, err := ss.Save(settings); err != nil {
+		t.Fatalf("save settings IgnoreBots=false: %v", err)
+	}
+
+	for i, tc := range webhookAttachmentCases {
+		p := makePost(tc.id+"-fyi", "", func(p *model.Post) {
+			p.ChannelId = chNormal.ID
+			p.CreateAt = int64(5000 + i)
+			p.Props = tc.props
+		})
+		it, err := eng.ProcessPost(p, chNormal, aliceSender(), []string{testMeID}, false)
+		if err != nil || it == nil || it.State != "fyi" || it.TriggerKind != "broadcast" || it.NeedsReply {
+			t.Fatalf("webhook attachment %s with IgnoreBots=false should land in fyi/broadcast, got %+v err=%v", tc.id, it, err)
+		}
+	}
+
+	if it, err := eng.ProcessPost(
+		makePost("p-m-bot-ignore-off", "@elvin still muted", func(p *model.Post) {
+			p.UserId = botSender.ID
+			p.ChannelId = chMuted.ID
+			p.CreateAt = 6000
+		}),
+		chMuted, botSender, []string{testMeID}, false,
+	); err != nil || it != nil {
+		t.Fatalf("muted channel must still block bot @me even when IgnoreBots=false, got %+v err=%v", it, err)
+	}
+}

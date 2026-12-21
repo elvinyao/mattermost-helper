@@ -1772,7 +1772,7 @@
 
     function commitRaw(raw) {
       const parts = raw
-        .split(/[,，]/)
+        .split(/[,，、\r\n]+/)
         .map((s) => s.trim())
         .filter(Boolean);
       for (const part of parts) {
@@ -1850,7 +1850,7 @@
 
     input.addEventListener("paste", (ev) => {
       const text = (ev.clipboardData || window.clipboardData).getData("text");
-      if (text && /[,，]/.test(text)) {
+      if (text && /[,，、\r\n]/.test(text)) {
         ev.preventDefault();
         commitRaw(text);
       }

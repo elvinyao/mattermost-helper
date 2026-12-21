@@ -151,6 +151,108 @@ func senderDisplayName(sender *Sender, fallbackID string) string {
 	return fallbackID
 }
 
+func extractAttachmentText(props map[string]any) string {
+	if len(props) == 0 {
+		return ""
+	}
+	raw, ok := props["attachments"]
+	if !ok || raw == nil {
+		return ""
+	}
+
+	var parts []string
+	addStr := func(v any) {
+		if s, ok := v.(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+	}
+	addAttachment := func(a *model.MessageAttachment) {
+		if a == nil {
+			return
+		}
+		addStr(a.Pretext)
+		addStr(a.Title)
+		addStr(a.Text)
+		addStr(a.Fallback)
+		for _, f := range a.Fields {
+			if f != nil {
+				addStr(f.Value)
+			}
+		}
+	}
+	addMap := func(m map[string]any) {
+		if len(m) == 0 {
+			return
+		}
+		for _, key := range []string{"pretext", "title", "text", "fallback"} {
+			addStr(m[key])
+		}
+		switch fields := m["fields"].(type) {
+		case []any:
+			for _, f := range fields {
+				switch fv := f.(type) {
+				case map[string]any:
+					addStr(fv["value"])
+				case model.StringInterface:
+					addStr(fv["value"])
+				case *model.MessageAttachmentField:
+					if fv != nil {
+						addStr(fv.Value)
+					}
+				case model.MessageAttachmentField:
+					addStr(fv.Value)
+				}
+			}
+		case []map[string]any:
+			for _, f := range fields {
+				addStr(f["value"])
+			}
+		case []*model.MessageAttachmentField:
+			for _, f := range fields {
+				if f != nil {
+					addStr(f.Value)
+				}
+			}
+		case []model.MessageAttachmentField:
+			for _, f := range fields {
+				addStr(f.Value)
+			}
+		}
+	}
+
+	switch atts := raw.(type) {
+	case []*model.MessageAttachment:
+		for _, a := range atts {
+			addAttachment(a)
+		}
+	case []model.MessageAttachment:
+		for i := range atts {
+			addAttachment(&atts[i])
+		}
+	case []map[string]any:
+		for _, m := range atts {
+			addMap(m)
+		}
+	case []any:
+		for _, item := range atts {
+			switch a := item.(type) {
+			case map[string]any:
+				addMap(a)
+			case model.StringInterface:
+				addMap(a)
+			case *model.MessageAttachment:
+				addAttachment(a)
+			case model.MessageAttachment:
+				addAttachment(&a)
+			}
+		}
+	}
+
+	return strings.Join(parts, "\n")
+}
+
 // StripCodeAndQuotes removes fenced code blocks, inline code, and markdown quote lines
 // before mention/broadcast/keyword matching.
 func StripCodeAndQuotes(text string) string {
@@ -530,10 +632,11 @@ func New(
 	}
 }
 
-func (e *ActionEngine) matchesDirectMention(cleanedText string, keywords []string) bool {
-	if e.mentionRe != nil && findWithBoundary(cleanedText, e.mentionRe, mentionBoundaryCheck) {
-		return true
-	}
+func (e *ActionEngine) matchesExplicitUsername(cleanedText string) bool {
+	return e.mentionRe != nil && findWithBoundary(cleanedText, e.mentionRe, mentionBoundaryCheck)
+}
+
+func (e *ActionEngine) matchesKeywordOrFirstName(cleanedText string, keywords []string) bool {
 	if e.meFirstName != "" && matchesKeyword(cleanedText, e.meFirstName) {
 		return true
 	}
@@ -969,7 +1072,7 @@ func (e *ActionEngine) processPost(
 	isVIPChannel := false
 	isMutedChannel := false
 	for _, tok := range []string{channelID, channelNameRaw, channelDisplayRaw} {
-		low := strings.ToLower(tok)
+		low := strings.ToLower(strings.TrimLeft(strings.TrimSpace(tok), "#"))
 		if low == "" {
 			continue
 		}
@@ -982,15 +1085,19 @@ func (e *ActionEngine) processPost(
 	}
 
 	cleaned := StripCodeAndQuotes(text)
-	hasBroadcast := matchesBroadcast(cleaned)
-	rawHadBroadcast := matchesBroadcast(text)
-	hasDirectTextMention := e.matchesDirectMention(cleaned, settings.Keywords)
-	rawHadDirectMention := e.matchesDirectMention(text, settings.Keywords)
-	inServerMentions := slices.Contains(mentions, e.meUserID)
+	attachmentText := extractAttachmentText(post.Props)
+	hasBroadcast := matchesBroadcast(cleaned) || matchesBroadcast(StripCodeAndQuotes(attachmentText))
+	rawHadBroadcast := matchesBroadcast(text) || matchesBroadcast(attachmentText)
+	hasExplicitMention := e.matchesExplicitUsername(cleaned)
+	rawHadExplicitMention := e.matchesExplicitUsername(text)
+	hasDirectTextMention := hasExplicitMention || e.matchesKeywordOrFirstName(cleaned, settings.Keywords)
+	rawHadDirectMention := rawHadExplicitMention || e.matchesKeywordOrFirstName(text, settings.Keywords)
+	inServerMentions := e.meUserID != "" && slices.Contains(mentions, e.meUserID)
 
-	// Mattermost WS `mentions` includes all channel members on @all/@channel/@here and
-	// may also fire on tokens inside code/quotes. Only trust server `mentions` as a direct
-	// mention when neither a broadcast token nor a stripped code/quote mention caused it.
+	// Mattermost WS `mentions` includes all channel members on @all/@channel/@here (including
+	// inside webhook/bot attachments) and may also fire on tokens inside code/quotes. Only trust
+	// server `mentions` as a direct mention when neither a broadcast token nor a stripped
+	// code/quote mention caused it.
 	isDirectMention := hasDirectTextMention || (inServerMentions &&
 		!hasBroadcast &&
 		!rawHadBroadcast &&
@@ -1002,11 +1109,12 @@ func (e *ActionEngine) processPost(
 		fromWebhook = isTruthy(post.Props["from_webhook"])
 	}
 	isBot := fromBot || fromWebhook || sender.IsBot
-	if isBot && settings.IgnoreBots && !isDirectMention && !isVIPChannel {
+	if isBot && settings.IgnoreBots && !hasExplicitMention && !isVIPChannel {
 		return nil, nil
 	}
 
-	if isMutedChannel && !isDirectMention {
+	// Muted channels allow ONLY explicit human @<me_username> mentions.
+	if isMutedChannel && (isBot || !hasExplicitMention) {
 		return nil, nil
 	}
 
