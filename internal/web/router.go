@@ -269,6 +269,8 @@ type RouterConfig struct {
 	SSEKeepalive time.Duration
 	OpenURL      func(string) error
 	OpenWindow   func(string) error
+	CloseWindow  func() error
+	WindowOpen   func() bool
 }
 
 type nullableInt64 struct {
@@ -612,6 +614,9 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	if openWindowFn == nil {
 		openWindowFn = openURLFn
 	}
+	isWindowOpen := func() bool {
+		return cfg.WindowOpen != nil && cfg.WindowOpen()
+	}
 
 	staticSub, err := fs.Sub(StaticFS, "static")
 	if err != nil {
@@ -676,9 +681,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	// Health
 	api.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
-			"ok":      true,
-			"desktop": cfg.DesktopMode,
-			"sync":    syncStatus(),
+			"ok":          true,
+			"desktop":     cfg.DesktopMode,
+			"window_open": isWindowOpen(),
+			"sync":        syncStatus(),
 		})
 	})
 
@@ -1634,7 +1640,38 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			c.JSON(http.StatusInternalServerError, gin.H{"detail": openErr.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"ok": true})
+		open := isWindowOpen()
+		broadcaster.Publish(map[string]any{
+			"type":        "window",
+			"window_open": open,
+		})
+		c.JSON(http.StatusOK, gin.H{
+			"ok":          true,
+			"window_open": open,
+		})
+	})
+
+	// Force-close dedicated reusable Mattermost window for desktop mode
+	api.POST("/close-window", func(c *gin.Context) {
+		if ctErr := checkJSONContentType(c.GetHeader("Content-Type")); ctErr != nil {
+			writeDecodeError(c, ctErr)
+			return
+		}
+		if cfg.CloseWindow != nil {
+			if closeErr := cfg.CloseWindow(); closeErr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"detail": closeErr.Error()})
+				return
+			}
+		}
+		open := isWindowOpen()
+		broadcaster.Publish(map[string]any{
+			"type":        "window",
+			"window_open": open,
+		})
+		c.JSON(http.StatusOK, gin.H{
+			"ok":          true,
+			"window_open": open,
+		})
 	})
 
 	// SSE live events stream
@@ -1649,8 +1686,9 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		defer unsub()
 
 		initial, _ := json.Marshal(map[string]any{
-			"type": "connected",
-			"sync": syncStatus(),
+			"type":        "connected",
+			"sync":        syncStatus(),
+			"window_open": isWindowOpen(),
 		})
 		if _, wErr := fmt.Fprintf(c.Writer, "data: %s\n\n", initial); wErr != nil {
 			return

@@ -411,6 +411,9 @@ func TestHealthAndDesktopFlag(t *testing.T) {
 	if body["desktop"] != true {
 		t.Fatalf("expected desktop=true, got %v", body["desktop"])
 	}
+	if body["window_open"] != false {
+		t.Fatalf("expected window_open=false by default, got %v", body["window_open"])
+	}
 	syncMap, ok := body["sync"].(map[string]any)
 	if !ok || syncMap["state"] != "connected" {
 		t.Fatalf("expected sync.state=connected, got %v", body["sync"])
@@ -1834,6 +1837,172 @@ func TestOpenWindowValidationAndOpener(t *testing.T) {
 	}
 }
 
+func TestCloseWindowAndLiveWindowState(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		winOpen    bool
+		closeCalls int
+	)
+
+	te := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.DesktopMode = true
+		cfg.OpenWindow = func(_ string) error {
+			mu.Lock()
+			winOpen = true
+			mu.Unlock()
+			return nil
+		}
+		cfg.CloseWindow = func() error {
+			mu.Lock()
+			closeCalls++
+			winOpen = false
+			mu.Unlock()
+			return nil
+		}
+		cfg.WindowOpen = func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return winOpen
+		}
+	})
+
+	sseCh, unsub := te.broadcaster.Subscribe()
+	defer unsub()
+
+	readSSEEvent := func() map[string]any {
+		t.Helper()
+		select {
+		case raw := <-sseCh:
+			var evt map[string]any
+			if err := json.Unmarshal(raw, &evt); err != nil {
+				t.Fatalf("unmarshal SSE event %q: %v", string(raw), err)
+			}
+			return evt
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for SSE window event")
+			return nil
+		}
+	}
+
+	// Initially closed in /api/health.
+	health0 := decodeMap(t, doReq(t, te.handler, http.MethodGet, "/api/health", nil))
+	if health0["window_open"] != false {
+		t.Fatalf("expected initial window_open=false, got %+v", health0)
+	}
+
+	// POST /api/open-window sets window_open=true, updates /api/health, and publishes SSE event.
+	recOpen := doReq(t, te.handler, http.MethodPost, "/api/open-window", map[string]string{
+		"url": "https://chat.example.com/eng/pl/win1",
+	})
+	if recOpen.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /api/open-window, got %d (%s)", recOpen.Code, recOpen.Body.String())
+	}
+	openBody := decodeMap(t, recOpen)
+	if openBody["ok"] != true || openBody["window_open"] != true {
+		t.Fatalf("expected ok=true window_open=true, got %+v", openBody)
+	}
+	openEvt := readSSEEvent()
+	if openEvt["type"] != "window" || openEvt["window_open"] != true {
+		t.Fatalf("unexpected SSE event after open-window: %+v", openEvt)
+	}
+	health1 := decodeMap(t, doReq(t, te.handler, http.MethodGet, "/api/health", nil))
+	if health1["window_open"] != true {
+		t.Fatalf("expected health window_open=true after open, got %+v", health1)
+	}
+
+	// POST /api/close-window invokes CloseWindow, updates /api/health, and publishes SSE event.
+	recClose := doReq(t, te.handler, http.MethodPost, "/api/close-window", map[string]any{})
+	if recClose.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /api/close-window, got %d (%s)", recClose.Code, recClose.Body.String())
+	}
+	closeBody := decodeMap(t, recClose)
+	if closeBody["ok"] != true || closeBody["window_open"] != false {
+		t.Fatalf("expected ok=true window_open=false, got %+v", closeBody)
+	}
+	mu.Lock()
+	gotCloseCalls := closeCalls
+	mu.Unlock()
+	if gotCloseCalls != 1 {
+		t.Fatalf("expected CloseWindow called once, got %d", gotCloseCalls)
+	}
+	closeEvt := readSSEEvent()
+	if closeEvt["type"] != "window" || closeEvt["window_open"] != false {
+		t.Fatalf("unexpected SSE event after close-window: %+v", closeEvt)
+	}
+	health2 := decodeMap(t, doReq(t, te.handler, http.MethodGet, "/api/health", nil))
+	if health2["window_open"] != false {
+		t.Fatalf("expected health window_open=false after close, got %+v", health2)
+	}
+
+	// CSRF cross-site rejected with 403.
+	csrfReq := httptest.NewRequest(http.MethodPost, "/api/close-window", nil)
+	csrfReq.Host = "127.0.0.1:8787"
+	csrfReq.Header.Set("Content-Type", "application/json")
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfRec := httptest.NewRecorder()
+	te.handler.ServeHTTP(csrfRec, csrfReq)
+	if csrfRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site /api/close-window, got %d (%s)", csrfRec.Code, csrfRec.Body.String())
+	}
+
+	// Cross-origin Origin header rejected with 403.
+	originReq := httptest.NewRequest(http.MethodPost, "/api/close-window", nil)
+	originReq.Host = "127.0.0.1:8787"
+	originReq.Header.Set("Content-Type", "application/json")
+	originReq.Header.Set("Origin", "https://evil.example")
+	originRec := httptest.NewRecorder()
+	te.handler.ServeHTTP(originRec, originReq)
+	if originRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin /api/close-window, got %d (%s)", originRec.Code, originRec.Body.String())
+	}
+
+	// Non-JSON Content-Type rejected with 415.
+	ctReq := httptest.NewRequest(http.MethodPost, "/api/close-window", strings.NewReader("close=1"))
+	ctReq.Host = "127.0.0.1:8787"
+	ctReq.Header.Set("Content-Type", "text/plain")
+	ctRec := httptest.NewRecorder()
+	te.handler.ServeHTTP(ctRec, ctReq)
+	if ctRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain /api/close-window, got %d (%s)", ctRec.Code, ctRec.Body.String())
+	}
+
+	mu.Lock()
+	gotCloseCallsAfterBlocked := closeCalls
+	mu.Unlock()
+	if gotCloseCallsAfterBlocked != 1 {
+		t.Fatalf("blocked CSRF/415 requests must never invoke CloseWindow (got %d)", gotCloseCallsAfterBlocked)
+	}
+
+	// Handler error returns 500 with detail.
+	teErr := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.CloseWindow = func() error {
+			return errors.New("failed to close webview2")
+		}
+	})
+	rec500 := doReq(t, teErr.handler, http.MethodPost, "/api/close-window", map[string]any{})
+	if rec500.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on CloseWindow error, got %d (%s)", rec500.Code, rec500.Body.String())
+	}
+	errBody := decodeMap(t, rec500)
+	if errBody["detail"] != "failed to close webview2" {
+		t.Fatalf("unexpected 500 detail: %+v", errBody)
+	}
+
+	// Nil CloseWindow is a safe 200 no-op.
+	teNil := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.CloseWindow = nil
+		cfg.WindowOpen = nil
+	})
+	recNil := doReq(t, teNil.handler, http.MethodPost, "/api/close-window", nil)
+	if recNil.Code != http.StatusOK {
+		t.Fatalf("expected 200 for nil CloseWindow no-op, got %d (%s)", recNil.Code, recNil.Body.String())
+	}
+	nilBody := decodeMap(t, recNil)
+	if nilBody["ok"] != true || nilBody["window_open"] != false {
+		t.Fatalf("unexpected nil CloseWindow response: %+v", nilBody)
+	}
+}
+
 func TestSSEEventsStream(t *testing.T) {
 	te := setupTestRouter(t, func(cfg *RouterConfig) {
 		cfg.SSEKeepalive = 35 * time.Millisecond
@@ -2004,7 +2173,11 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 		`<h2 id="drawer-title" class="drawer-title"></h2>`,
 		`id="link-window"`,
 		`id="link-window-label"`,
+		`id="link-window-close"`,
+		`id="link-window-close-label"`,
 		`id="link-web"`,
+		`id="rail-close-window"`,
+		`id="rail-close-window-label"`,
 		`id="drawer-jump-latest"`,
 		`data-tab="triggers"`,
 		`data-tab="focus"`,

@@ -119,6 +119,9 @@
     counts: {},
     sync: { state: "connecting", error: null },
     desktop: Boolean(window.__MM_DESKTOP__),
+    windowOpen: false,
+    windowClosing: false,
+    namedTabWindow: null,
     selectedKey: null,
     openKey: null,
     openItem: null,
@@ -172,7 +175,11 @@
     drawerTitle: document.getElementById("drawer-title"),
     linkWindow: document.getElementById("link-window"),
     linkWindowLabel: document.getElementById("link-window-label"),
+    linkWindowClose: document.getElementById("link-window-close"),
+    linkWindowCloseLabel: document.getElementById("link-window-close-label"),
     linkWeb: document.getElementById("link-web"),
+    railCloseWindow: document.getElementById("rail-close-window"),
+    railCloseWindowLabel: document.getElementById("rail-close-window-label"),
     drawerActions: Array.from(document.querySelectorAll(".drawer-actions .state-btn")),
     snoozeBar: document.getElementById("snooze-bar"),
     snoozeButtons: Array.from(document.querySelectorAll("#snooze-bar .chip-btn")),
@@ -696,13 +703,57 @@
       api("/api/open-window", {
         method: "POST",
         body: JSON.stringify({ url: clean }),
-      }).catch((err) => showToast(err.message));
+      })
+        .then((res) => {
+          appState.windowOpen =
+            res && typeof res.window_open === "boolean" ? res.window_open : true;
+          syncWindowOpenUI();
+        })
+        .catch((err) => showToast(err.message));
       return;
     }
     const w = window.open(clean, "mm_helper_mattermost");
-    if (w && typeof w.focus === "function") {
-      w.focus();
+    if (w) {
+      appState.namedTabWindow = w;
+      appState.windowOpen = !w.closed;
+      if (typeof w.focus === "function") {
+        w.focus();
+      }
+      syncWindowOpenUI();
     }
+  }
+
+  async function forceCloseWindow() {
+    if (appState.windowClosing) return;
+    tooltipCtrl.hide(true);
+    if (appState.desktop) {
+      appState.windowClosing = true;
+      syncWindowOpenUI();
+      try {
+        const res = await api("/api/close-window", { method: "POST" });
+        appState.windowOpen = Boolean(res && res.window_open);
+        showToast(t("toast.windowClosed"));
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        appState.windowClosing = false;
+        syncWindowOpenUI();
+      }
+      return;
+    }
+    if (appState.namedTabWindow) {
+      try {
+        if (!appState.namedTabWindow.closed) {
+          appState.namedTabWindow.close();
+        }
+      } catch {
+        // ignore browser close restrictions
+      }
+    }
+    appState.namedTabWindow = null;
+    appState.windowOpen = false;
+    syncWindowOpenUI();
+    showToast(t("toast.sameTabClosed"));
   }
 
   function openExternalLink(item) {
@@ -726,6 +777,58 @@
       els.linkWindow.setAttribute("data-i18n-tip", tipKey);
       els.linkWindow.setAttribute("data-tip", t(tipKey));
       tooltipCtrl.refreshIfActive(els.linkWindow);
+    }
+  }
+
+  function syncWindowOpenUI() {
+    if (!appState.desktop) {
+      let open = false;
+      if (appState.namedTabWindow) {
+        try {
+          open = !appState.namedTabWindow.closed;
+        } catch {
+          open = false;
+        }
+        if (!open) appState.namedTabWindow = null;
+      }
+      appState.windowOpen = open;
+    }
+
+    const closeLabelKey = appState.desktop ? "drawer.closeWindow" : "drawer.closeSameTab";
+    const closeTipKey = appState.desktop ? "drawer.closeWindowTip" : "drawer.closeSameTabTip";
+    const railLabelKey = appState.desktop ? "rail.windowRunning" : "rail.sameTabRunning";
+    const railTipKey = appState.desktop ? "rail.closeWindowTip" : "rail.closeSameTabTip";
+
+    if (els.linkWindowCloseLabel) {
+      els.linkWindowCloseLabel.setAttribute("data-i18n", closeLabelKey);
+      els.linkWindowCloseLabel.textContent = t(closeLabelKey);
+    }
+    if (els.linkWindowClose) {
+      els.linkWindowClose.setAttribute("data-i18n-tip", closeTipKey);
+      els.linkWindowClose.setAttribute("data-i18n-aria", closeTipKey);
+      const closeTip = t(closeTipKey);
+      els.linkWindowClose.setAttribute("data-tip", closeTip);
+      els.linkWindowClose.setAttribute("aria-label", closeTip);
+      const showDrawerClose =
+        appState.windowOpen && Boolean(safeUrl(appState.openItem && appState.openItem.web_url));
+      els.linkWindowClose.classList.toggle("hidden", !showDrawerClose);
+      els.linkWindowClose.disabled = appState.windowClosing;
+      tooltipCtrl.refreshIfActive(els.linkWindowClose);
+    }
+
+    if (els.railCloseWindowLabel) {
+      els.railCloseWindowLabel.setAttribute("data-i18n", railLabelKey);
+      els.railCloseWindowLabel.textContent = t(railLabelKey);
+    }
+    if (els.railCloseWindow) {
+      els.railCloseWindow.setAttribute("data-i18n-tip", railTipKey);
+      els.railCloseWindow.setAttribute("data-i18n-aria", railTipKey);
+      const railTip = t(railTipKey);
+      els.railCloseWindow.setAttribute("data-tip", railTip);
+      els.railCloseWindow.setAttribute("aria-label", railTip);
+      els.railCloseWindow.classList.toggle("hidden", !appState.windowOpen);
+      els.railCloseWindow.disabled = appState.windowClosing;
+      tooltipCtrl.refreshIfActive(els.railCloseWindow);
     }
   }
 
@@ -1118,7 +1221,11 @@
       if (data && typeof data.desktop === "boolean") {
         appState.desktop = Boolean(window.__MM_DESKTOP__ || data.desktop);
       }
+      if (appState.desktop && data && typeof data.window_open === "boolean") {
+        appState.windowOpen = data.window_open;
+      }
       syncOpenWindowUI();
+      syncWindowOpenUI();
       if (appState.desktop !== prevDesktop) {
         if (appState.items.length > 0) renderList();
         if (appState.openItem) renderDrawer(false);
@@ -1911,6 +2018,7 @@
     appState.noteExpanded = false;
     els.snoozeBar.classList.add("hidden");
     els.drawer.classList.add("hidden");
+    syncWindowOpenUI();
     updateJumpLatestButton();
     updateReplyComposerUI();
     updateLoadThreadUI();
@@ -2192,6 +2300,7 @@
       els.linkWeb.classList.add("hidden");
       els.linkWindow.classList.add("hidden");
     }
+    syncWindowOpenUI();
 
     for (const btn of els.drawerActions) {
       const action = btn.dataset.action;
@@ -3164,6 +3273,14 @@
       try {
         const msg = JSON.parse(ev.data);
         if (msg.sync) renderSyncStatus(msg.sync);
+        if (
+          (msg.type === "window" || msg.type === "connected") &&
+          typeof msg.window_open === "boolean" &&
+          appState.desktop
+        ) {
+          appState.windowOpen = msg.window_open;
+          syncWindowOpenUI();
+        }
         if (msg.type === "refresh") scheduleRefresh();
       } catch {
         // ignore malformed keepalive
@@ -3417,6 +3534,22 @@
   els.linkWindow.addEventListener("click", () => {
     if (!appState.openItem) return;
     openReusableWindow(appState.openItem.web_url);
+  });
+
+  els.linkWindowClose.addEventListener("click", () => {
+    forceCloseWindow();
+  });
+
+  els.railCloseWindow.addEventListener("click", () => {
+    forceCloseWindow();
+  });
+
+  window.addEventListener("focus", () => {
+    syncWindowOpenUI();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) syncWindowOpenUI();
   });
 
   els.linkWeb.addEventListener("click", (ev) => {
@@ -3774,6 +3907,7 @@
   onLocaleChange(() => {
     tooltipCtrl.hide(true);
     syncOpenWindowUI();
+    syncWindowOpenUI();
     renderSyncStatus(appState.sync);
     renderFilterChips();
     renderList();
@@ -3798,6 +3932,7 @@
   els.replySendKbd.textContent = isMacPlatform ? "⌘↵" : "Ctrl↵";
   applyDOM();
   syncOpenWindowUI();
+  syncWindowOpenUI();
   renderFilterChips();
   renderSyncStatus(appState.sync);
   loadHealth();

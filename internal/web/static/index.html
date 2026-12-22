@@ -88,6 +88,13 @@
       </nav>
 
       <div class="rail-footer">
+        <button id="rail-close-window" class="rail-window-pill hidden" type="button" data-i18n-tip="rail.closeWindowTip" data-i18n-aria="rail.closeWindowTip" data-tip="クリックで専用 WebView2 ウィンドウを強制終了" data-tip-pos="top" aria-label="クリックで専用 WebView2 ウィンドウを強制終了">
+          <span class="rail-window-dot" aria-hidden="true"></span>
+          <span id="rail-close-window-label" class="rail-window-label" data-i18n="rail.windowRunning">Mattermost 起動中</span>
+          <svg class="rail-window-x" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+            <path d="m4.5 4.5 7 7m0-7-7 7"/>
+          </svg>
+        </button>
         <div class="rail-footer-actions">
           <button id="settings-btn" class="rail-footer-btn" type="button" data-i18n-tip="footer.settingsTip" data-i18n-aria="footer.settings" data-tip="トリガールール・注目・ミュート・システム設定" data-tip-pos="top" aria-label="設定">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -152,12 +159,19 @@
           <h2 id="drawer-title" class="drawer-title"></h2>
 
           <div class="drawer-links">
-            <button id="link-window" class="link-btn link-btn-window hidden" type="button" data-i18n-tip="drawer.openWindowTip" data-tip="1つの専用ウィンドウを再利用して開く（初回のみログインが必要）" data-tip-pos="bottom">
+            <button id="link-window" class="link-btn link-btn-window hidden" type="button" data-i18n-tip="drawer.openWindowTip" data-tip="メインウィンドウと同サイズで専用ウィンドウを開きます（Esc または × で最小化して復帰、強制終了で WebView2 を解放）" data-tip-pos="bottom">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2" y="3" width="12" height="10" rx="2"/>
                 <path d="M2 6.2h12"/>
               </svg>
               <span id="link-window-label" data-i18n="drawer.openWindow">専用ウィンドウで開く</span>
+            </button>
+            <button id="link-window-close" class="link-btn link-btn-danger hidden" type="button" data-i18n-tip="drawer.closeWindowTip" data-i18n-aria="drawer.closeWindowTip" data-tip="WebView2 ウィンドウを強制終了してメモリを解放" data-tip-pos="bottom" aria-label="WebView2 ウィンドウを強制終了してメモリを解放">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.5"/>
+                <path d="m5.8 5.8 4.4 4.4m0-4.4-4.4 4.4"/>
+              </svg>
+              <span id="link-window-close-label" data-i18n="drawer.closeWindow">強制終了</span>
             </button>
             <a id="link-web" class="link-btn hidden" target="_blank" rel="noopener noreferrer" data-i18n-tip="drawer.openWebTip" data-tip="ブラウザで元メッセージを開く" data-tip-pos="bottom">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

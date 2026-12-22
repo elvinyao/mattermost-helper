@@ -48,6 +48,8 @@ type desktopNotifier interface {
 
 type reusableWindowOpener interface {
 	Open(rawURL string) error
+	ForceClose() error
+	IsOpen() bool
 	Close()
 }
 
@@ -260,13 +262,24 @@ func main() {
 		notifier.Start()
 	}
 	notifyThrottle := NewNotificationThrottle(5*time.Second, 1500*time.Millisecond)
-	mmWindow := newReusableWindowOpener(env.DataDir)
-	var openWindowFn func(string) error
+	broadcaster := web.NewBroadcaster()
+	mmWindow := newReusableWindowOpener(env.DataDir, func(open bool) {
+		broadcaster.Publish(map[string]any{
+			"type":        "window",
+			"window_open": open,
+		})
+	})
+	var (
+		openWindowFn  func(string) error
+		closeWindowFn func() error
+		windowOpenFn  func() bool
+	)
 	if desktopMode {
 		openWindowFn = mmWindow.Open
+		closeWindowFn = mmWindow.ForceClose
+		windowOpenFn = mmWindow.IsOpen
 	}
 
-	broadcaster := web.NewBroadcaster()
 	manager := syncmgr.NewManager(
 		env.DemoMode,
 		resolvedConn,
@@ -298,6 +311,8 @@ func main() {
 		Broadcaster: broadcaster,
 		DesktopMode: desktopMode,
 		OpenWindow:  openWindowFn,
+		CloseWindow: closeWindowFn,
+		WindowOpen:  windowOpenFn,
 	})
 	if err != nil {
 		mmWindow.Close()
