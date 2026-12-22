@@ -46,6 +46,11 @@ type desktopNotifier interface {
 	Close()
 }
 
+type reusableWindowOpener interface {
+	Open(rawURL string) error
+	Close()
+}
+
 type desktopBridge struct {
 	mu      sync.RWMutex
 	onShow  func()
@@ -255,6 +260,11 @@ func main() {
 		notifier.Start()
 	}
 	notifyThrottle := NewNotificationThrottle(5*time.Second, 1500*time.Millisecond)
+	mmWindow := newReusableWindowOpener(env.DataDir)
+	var openWindowFn func(string) error
+	if desktopMode {
+		openWindowFn = mmWindow.Open
+	}
 
 	broadcaster := web.NewBroadcaster()
 	manager := syncmgr.NewManager(
@@ -287,8 +297,10 @@ func main() {
 		Sync:        syncAdapter{m: manager},
 		Broadcaster: broadcaster,
 		DesktopMode: desktopMode,
+		OpenWindow:  openWindowFn,
 	})
 	if err != nil {
+		mmWindow.Close()
 		notifier.Close()
 		_ = db.Close()
 		log.Fatalf("[FATAL] failed to build HTTP router: %v", err)
@@ -296,6 +308,7 @@ func main() {
 
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
+		mmWindow.Close()
 		notifier.Close()
 		_ = db.Close()
 		log.Fatalf("[FATAL] failed to listen on %s: %v", listenAddr, err)
@@ -331,6 +344,7 @@ func main() {
 	stopFn := func() {
 		stopOnce.Do(func() {
 			appCancel()
+			mmWindow.Close()
 			notifier.Close()
 			broadcaster.Close()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

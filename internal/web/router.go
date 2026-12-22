@@ -192,9 +192,7 @@ func (b *Broadcaster) Close() {
 	}
 }
 
-// ValidateExternalURL enforces an allowlist of safe schemes (https, http, mattermost),
-// a non-empty host, and rejects control characters, whitespace, and shell metacharacters.
-func ValidateExternalURL(raw string) (string, error) {
+func validateSafeURL(raw string, allowMattermost bool) (string, error) {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
 		return "", errors.New("url is required")
@@ -213,7 +211,11 @@ func ValidateExternalURL(raw string) (string, error) {
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
-	case "https", "http", "mattermost":
+	case "https", "http":
+	case "mattermost":
+		if !allowMattermost {
+			return "", fmt.Errorf("disallowed url scheme: %q", u.Scheme)
+		}
 	default:
 		return "", fmt.Errorf("disallowed url scheme: %q", u.Scheme)
 	}
@@ -225,6 +227,18 @@ func ValidateExternalURL(raw string) (string, error) {
 	}
 	u.Scheme = scheme
 	return u.String(), nil
+}
+
+// ValidateExternalURL enforces an allowlist of safe schemes (https, http, mattermost),
+// a non-empty host, and rejects control characters, whitespace, and shell metacharacters.
+func ValidateExternalURL(raw string) (string, error) {
+	return validateSafeURL(raw, true)
+}
+
+// ValidateHTTPURL enforces an allowlist of HTTP(S) schemes (https, http),
+// a non-empty host, and rejects control characters, whitespace, and shell metacharacters.
+func ValidateHTTPURL(raw string) (string, error) {
+	return validateSafeURL(raw, false)
 }
 
 // OpenExternalURL validates rawURL and launches it using the OS default handler.
@@ -254,6 +268,7 @@ type RouterConfig struct {
 	DesktopMode  bool
 	SSEKeepalive time.Duration
 	OpenURL      func(string) error
+	OpenWindow   func(string) error
 }
 
 type nullableInt64 struct {
@@ -592,6 +607,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	openURLFn := cfg.OpenURL
 	if openURLFn == nil {
 		openURLFn = OpenExternalURL
+	}
+	openWindowFn := cfg.OpenWindow
+	if openWindowFn == nil {
+		openWindowFn = openURLFn
 	}
 
 	staticSub, err := fs.Sub(StaticFS, "static")
@@ -1593,6 +1612,25 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			return
 		}
 		if openErr := openURLFn(clean); openErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": openErr.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	// Reusable dedicated Mattermost window launcher for desktop mode
+	api.POST("/open-window", func(c *gin.Context) {
+		var payload openURLPayload
+		if decErr := decodeJSONBody(c.Request, &payload); decErr != nil {
+			writeDecodeError(c, decErr)
+			return
+		}
+		clean, valErr := ValidateHTTPURL(payload.URL)
+		if valErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"detail": valErr.Error()})
+			return
+		}
+		if openErr := openWindowFn(clean); openErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"detail": openErr.Error()})
 			return
 		}

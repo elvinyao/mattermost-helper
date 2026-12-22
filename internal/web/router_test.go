@@ -221,9 +221,10 @@ type testEnv struct {
 	db          *store.DB
 	settings    *config.SettingsStore
 	connections *config.ConnectionStore
-	sync        *fakeSync
-	openedURLs  []string
-	openMu      sync.Mutex
+	sync          *fakeSync
+	openedURLs    []string
+	openedWindows []string
+	openMu        sync.Mutex
 }
 
 func setupTestRouter(t *testing.T, modify func(*RouterConfig)) *testEnv {
@@ -259,6 +260,12 @@ func setupTestRouter(t *testing.T, modify func(*RouterConfig)) *testEnv {
 		OpenURL: func(u string) error {
 			te.openMu.Lock()
 			te.openedURLs = append(te.openedURLs, u)
+			te.openMu.Unlock()
+			return nil
+		},
+		OpenWindow: func(u string) error {
+			te.openMu.Lock()
+			te.openedWindows = append(te.openedWindows, u)
 			te.openMu.Unlock()
 			return nil
 		},
@@ -1255,6 +1262,13 @@ func TestLocalhostCSRFGuardAndContentType(t *testing.T) {
 			body:    `{"url":"https://chat.example.com/pl/1"}`,
 		},
 		{
+			name:    "cross-site Sec-Fetch-Site open-window",
+			method:  http.MethodPost,
+			target:  "/api/open-window",
+			headers: map[string]string{"Sec-Fetch-Site": "cross-site", "Content-Type": "application/json"},
+			body:    `{"url":"https://chat.example.com/pl/1"}`,
+		},
+		{
 			name:    "same-site Sec-Fetch-Site",
 			method:  http.MethodPost,
 			target:  "/api/sync",
@@ -1306,8 +1320,8 @@ func TestLocalhostCSRFGuardAndContentType(t *testing.T) {
 			t.Fatalf("%s: unexpected CSRF response body: %+v", tc.name, m)
 		}
 	}
-	if len(te.openedURLs) != 0 || te.sync.syncCalls != 0 {
-		t.Fatalf("blocked CSRF requests must never invoke handlers: opened=%d sync=%d", len(te.openedURLs), te.sync.syncCalls)
+	if len(te.openedURLs) != 0 || len(te.openedWindows) != 0 || te.sync.syncCalls != 0 {
+		t.Fatalf("blocked CSRF requests must never invoke handlers: opened=%d windows=%d sync=%d", len(te.openedURLs), len(te.openedWindows), te.sync.syncCalls)
 	}
 
 	// Allowed requests: same-origin, matching Origin (case-insensitive), Sec-Fetch-Site: none, matching Referer, no browser headers, and GET.
@@ -1381,6 +1395,7 @@ func TestLocalhostCSRFGuardAndContentType(t *testing.T) {
 		body   string
 	}{
 		{http.MethodPost, "/api/open-url", "text/plain", `{"url":"https://chat.example.com/pl/1"}`},
+		{http.MethodPost, "/api/open-window", "text/plain", `{"url":"https://chat.example.com/pl/1"}`},
 		{http.MethodPost, "/api/items/dm:ch-alice/reply", "text/plain; charset=utf-8", `{"message":"hi"}`},
 		{http.MethodPost, "/api/items/bulk-restore", "application/x-www-form-urlencoded", `{"items":[]}`},
 		{http.MethodPost, "/api/sync", "text/plain", ""},
@@ -1709,6 +1724,116 @@ func TestOpenURLValidationAndOpener(t *testing.T) {
 	}
 }
 
+func TestOpenWindowValidationAndOpener(t *testing.T) {
+	te := setupTestRouter(t, nil)
+
+	allowed := []struct {
+		in   string
+		want string
+	}{
+		{"https://chat.example.com/eng/pl/abc123", "https://chat.example.com/eng/pl/abc123"},
+		{"http://127.0.0.1:8065/_redirect/pl/xyz789", "http://127.0.0.1:8065/_redirect/pl/xyz789"},
+		{"HTTPS://chat.example.com/team/pl/upper", "https://chat.example.com/team/pl/upper"},
+	}
+	for _, tc := range allowed {
+		rec := doReq(t, te.handler, http.MethodPost, "/api/open-window", map[string]string{"url": tc.in})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for %q, got %d (%s)", tc.in, rec.Code, rec.Body.String())
+		}
+		body := decodeMap(t, rec)
+		if body["ok"] != true {
+			t.Fatalf("expected ok=true for %q, got %+v", tc.in, body)
+		}
+	}
+	if len(te.openedWindows) != len(allowed) {
+		t.Fatalf("expected %d opened windows, got %d", len(allowed), len(te.openedWindows))
+	}
+	for i, tc := range allowed {
+		if te.openedWindows[i] != tc.want {
+			t.Fatalf("openedWindows[%d] = %q, want %q", i, te.openedWindows[i], tc.want)
+		}
+	}
+
+	rejected := []string{
+		"",
+		"mattermost://chat.example.com/eng/pl/abc123",
+		"javascript:alert(1)",
+		"file:///etc/passwd",
+		"data:text/html,<script>alert(1)</script>",
+		"https://",
+		"http:///no-host",
+		"https://user:pass@chat.example.com/pl/1",
+		"https://chat.example.com/pl/1&calc.exe",
+		"https://chat.example.com/pl/1|whoami",
+		"https://chat.example.com/pl/1;ls",
+		"https://chat.example.com/pl/1%20calc",
+		"https://chat.example.com/pl/1`id`",
+		"https://chat.example.com/pl/1\ncalc",
+		"https://chat.example.com/pl/1 with space",
+	}
+	for _, u := range rejected {
+		rec := doReq(t, te.handler, http.MethodPost, "/api/open-window", map[string]string{"url": u})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for disallowed window URL %q, got %d (%s)", u, rec.Code, rec.Body.String())
+		}
+	}
+	if len(te.openedWindows) != len(allowed) {
+		t.Fatalf("rejected URLs must never invoke OpenWindow")
+	}
+
+	// CSRF cross-site rejected with 403.
+	csrfReq := httptest.NewRequest(http.MethodPost, "/api/open-window", strings.NewReader(`{"url":"https://chat.example.com/pl/1"}`))
+	csrfReq.Host = "127.0.0.1:8787"
+	csrfReq.Header.Set("Content-Type", "application/json")
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfRec := httptest.NewRecorder()
+	te.handler.ServeHTTP(csrfRec, csrfReq)
+	if csrfRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site /api/open-window, got %d (%s)", csrfRec.Code, csrfRec.Body.String())
+	}
+
+	// Non-JSON Content-Type rejected with 415.
+	ctReq := httptest.NewRequest(http.MethodPost, "/api/open-window", strings.NewReader(`{"url":"https://chat.example.com/pl/1"}`))
+	ctReq.Host = "127.0.0.1:8787"
+	ctReq.Header.Set("Content-Type", "text/plain")
+	ctRec := httptest.NewRecorder()
+	te.handler.ServeHTTP(ctRec, ctReq)
+	if ctRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain /api/open-window, got %d (%s)", ctRec.Code, ctRec.Body.String())
+	}
+	if len(te.openedWindows) != len(allowed) {
+		t.Fatalf("blocked CSRF/415 requests must never invoke OpenWindow")
+	}
+
+	// Handler error returns 500.
+	teErr := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.OpenWindow = func(_ string) error {
+			return errors.New("window launcher unavailable")
+		}
+	})
+	rec500 := doReq(t, teErr.handler, http.MethodPost, "/api/open-window", map[string]string{"url": "https://chat.example.com/pl/err"})
+	if rec500.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on OpenWindow error, got %d (%s)", rec500.Code, rec500.Body.String())
+	}
+
+	// When OpenWindow is nil, /api/open-window falls back to OpenURL.
+	var fallbackOpened []string
+	teFallback := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.OpenWindow = nil
+		cfg.OpenURL = func(u string) error {
+			fallbackOpened = append(fallbackOpened, u)
+			return nil
+		}
+	})
+	recFB := doReq(t, teFallback.handler, http.MethodPost, "/api/open-window", map[string]string{"url": "https://chat.example.com/pl/fb"})
+	if recFB.Code != http.StatusOK {
+		t.Fatalf("expected 200 on OpenWindow fallback, got %d (%s)", recFB.Code, recFB.Body.String())
+	}
+	if len(fallbackOpened) != 1 || fallbackOpened[0] != "https://chat.example.com/pl/fb" {
+		t.Fatalf("expected fallback to OpenURL, got %+v", fallbackOpened)
+	}
+}
+
 func TestSSEEventsStream(t *testing.T) {
 	te := setupTestRouter(t, func(cfg *RouterConfig) {
 		cfg.SSEKeepalive = 35 * time.Millisecond
@@ -1863,6 +1988,9 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 	if strings.Contains(htmlSrc, `id="link-app"`) {
 		t.Fatalf("#link-app must be removed (external browser link #link-web only)")
 	}
+	if strings.Contains(htmlSrc, `<input id="drawer-title"`) {
+		t.Fatalf("#drawer-title must be a read-only heading, not an editable <input>")
+	}
 	if strings.Contains(htmlSrc, "lang-switcher") || strings.Contains(htmlSrc, "data-lang=") {
 		t.Fatalf("legacy 3-button .lang-switcher must be replaced by <select id=\"set-language\">")
 	}
@@ -1873,7 +2001,11 @@ func TestStaticServingSecurityHeadersAndXSSSafety(t *testing.T) {
 		`id="confirm-modal"`,
 		`id="confirm-cancel"`,
 		`id="confirm-ok"`,
+		`<h2 id="drawer-title" class="drawer-title"></h2>`,
+		`id="link-window"`,
+		`id="link-window-label"`,
 		`id="link-web"`,
+		`id="drawer-jump-latest"`,
 		`data-tab="triggers"`,
 		`data-tab="focus"`,
 		`data-tab="mute"`,

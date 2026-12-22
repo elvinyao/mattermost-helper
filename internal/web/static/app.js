@@ -125,6 +125,8 @@
     openMessages: [],
     openContextMode: "",
     openFocalPostId: "",
+    pinToBottom: false,
+    lastDrawerScrollTop: 0,
     noteExpanded: false,
     replySending: false,
     threadLoading: false,
@@ -168,6 +170,8 @@
     drawerTime: document.getElementById("drawer-time"),
     drawerClose: document.getElementById("drawer-close"),
     drawerTitle: document.getElementById("drawer-title"),
+    linkWindow: document.getElementById("link-window"),
+    linkWindowLabel: document.getElementById("link-window-label"),
     linkWeb: document.getElementById("link-web"),
     drawerActions: Array.from(document.querySelectorAll(".drawer-actions .state-btn")),
     snoozeBar: document.getElementById("snooze-bar"),
@@ -180,6 +184,7 @@
     drawerLoadThread: document.getElementById("drawer-load-thread"),
     drawerLoadAround: document.getElementById("drawer-load-around"),
     drawerMessages: document.getElementById("drawer-messages"),
+    drawerJumpLatest: document.getElementById("drawer-jump-latest"),
     drawerTag: document.getElementById("drawer-tag"),
     drawerPriority: document.getElementById("drawer-priority"),
     drawerNoteToggle: document.getElementById("drawer-note-toggle"),
@@ -295,6 +300,14 @@
         x = rect.right + gap;
         y = rect.top + (rect.height - tipRect.height) / 2;
         if (x + tipRect.width + pad > vw) {
+          x = rect.left + (rect.width - tipRect.width) / 2;
+          y = rect.top - tipRect.height - gap;
+          if (y < pad) y = rect.bottom + gap;
+        }
+      } else if (pref === "left") {
+        x = rect.left - tipRect.width - gap;
+        y = rect.top + (rect.height - tipRect.height) / 2;
+        if (x < pad) {
           x = rect.left + (rect.width - tipRect.width) / 2;
           y = rect.top - tipRect.height - gap;
           if (y < pad) y = rect.bottom + gap;
@@ -662,7 +675,7 @@
     return t("toast.rateLimited");
   }
 
-  /* External browser link opening ONLY (desktop OS browser vs new tab) */
+  /* External browser & reusable window link opening */
   function openUrl(rawUrl) {
     const clean = safeUrl(rawUrl);
     if (!clean) return;
@@ -676,10 +689,43 @@
     window.open(clean, "_blank", "noopener,noreferrer");
   }
 
+  function openReusableWindow(rawUrl) {
+    const clean = safeUrl(rawUrl);
+    if (!clean) return;
+    if (appState.desktop) {
+      api("/api/open-window", {
+        method: "POST",
+        body: JSON.stringify({ url: clean }),
+      }).catch((err) => showToast(err.message));
+      return;
+    }
+    const w = window.open(clean, "mm_helper_mattermost");
+    if (w && typeof w.focus === "function") {
+      w.focus();
+    }
+  }
+
   function openExternalLink(item) {
     const webUrl = safeUrl(item && item.web_url);
-    if (webUrl) {
-      openUrl(webUrl);
+    if (!webUrl) return;
+    if (appState.desktop) {
+      openReusableWindow(webUrl);
+      return;
+    }
+    openUrl(webUrl);
+  }
+
+  function syncOpenWindowUI() {
+    const labelKey = appState.desktop ? "drawer.openWindow" : "drawer.openSameTab";
+    const tipKey = appState.desktop ? "drawer.openWindowTip" : "drawer.openSameTabTip";
+    if (els.linkWindowLabel) {
+      els.linkWindowLabel.setAttribute("data-i18n", labelKey);
+      els.linkWindowLabel.textContent = t(labelKey);
+    }
+    if (els.linkWindow) {
+      els.linkWindow.setAttribute("data-i18n-tip", tipKey);
+      els.linkWindow.setAttribute("data-tip", t(tipKey));
+      tooltipCtrl.refreshIfActive(els.linkWindow);
     }
   }
 
@@ -977,7 +1023,7 @@
       actions.className = "row-actions";
 
       const actionSpecs = [
-        { icon: "open", tip: t("action.openMm"), kbd: "o", fn: () => openExternalLink(item) },
+        { icon: "open", tip: t(appState.desktop ? "action.openMmWindow" : "action.openMm"), kbd: "o", fn: () => openExternalLink(item) },
         { icon: "task", tip: t("action.toTask"), kbd: "t", fn: () => patchItemState(item.unit_key, { state: "task" }) },
         { icon: "waiting", tip: t("action.toWaiting"), kbd: "w", fn: () => patchItemState(item.unit_key, { state: "waiting" }) },
         { icon: "snooze", tip: t("action.snooze"), kbd: "s", fn: () => snoozeDefault(item.unit_key) },
@@ -1068,8 +1114,14 @@
   async function loadHealth() {
     try {
       const data = await api("/api/health");
+      const prevDesktop = appState.desktop;
       if (data && typeof data.desktop === "boolean") {
         appState.desktop = Boolean(window.__MM_DESKTOP__ || data.desktop);
+      }
+      syncOpenWindowUI();
+      if (appState.desktop !== prevDesktop) {
+        if (appState.items.length > 0) renderList();
+        if (appState.openItem) renderDrawer(false);
       }
       if (data && data.sync) {
         renderSyncStatus(data.sync);
@@ -1252,8 +1304,7 @@
         }
         renderList();
       }
-      await refreshOpenDetail(false);
-      els.drawerMessages.scrollTop = els.drawerMessages.scrollHeight;
+      await refreshOpenDetail(false, { scrollToBottom: true });
     } catch (err) {
       if (err && (err.code === "outcome_unknown" || err.status === 504)) {
         showToast(t("toast.replyOutcomeUnknown"), { tone: "warning", duration: 6500 });
@@ -1693,9 +1744,16 @@
         img.loading = "lazy";
         img.src = `/api/files/${idEnc}/thumbnail`;
         img.alt = name;
+        img.addEventListener("load", () => {
+          if (!img.isConnected) return;
+          if (appState.pinToBottom) snapDrawerToBottom();
+          updateJumpLatestButton();
+        });
         img.addEventListener("error", () => {
           if (card.isConnected) {
             card.replaceWith(buildFileCard(file));
+            if (appState.pinToBottom) snapDrawerToBottom();
+            updateJumpLatestButton();
           }
         });
 
@@ -1806,10 +1864,10 @@
     }
     els.snoozeBar.classList.add("hidden");
     els.drawer.classList.remove("hidden");
-    await refreshOpenDetail(true);
+    await refreshOpenDetail(true, { scrollToBottom: true });
   }
 
-  async function refreshOpenDetail(forceFields = false) {
+  async function refreshOpenDetail(forceFields = false, msgOpts = {}) {
     const targetKey = appState.openKey;
     if (!targetKey) return;
     const seq = ++appState.detailSeq;
@@ -1823,7 +1881,7 @@
       } else {
         appState.openMessages = freshMsgs;
       }
-      renderDrawer(forceFields);
+      renderDrawer(forceFields, msgOpts);
     } catch {
       if (seq === appState.detailSeq && appState.openKey === targetKey) {
         closeDetail();
@@ -1848,12 +1906,34 @@
     appState.openMessages = [];
     appState.openContextMode = "";
     appState.openFocalPostId = "";
+    appState.pinToBottom = false;
+    appState.lastDrawerScrollTop = 0;
     appState.noteExpanded = false;
     els.snoozeBar.classList.add("hidden");
     els.drawer.classList.add("hidden");
+    updateJumpLatestButton();
     updateReplyComposerUI();
     updateLoadThreadUI();
     tooltipCtrl.hide(true);
+  }
+
+  function snapDrawerToBottom() {
+    if (!els.drawerMessages) return;
+    els.drawerMessages.scrollTop = els.drawerMessages.scrollHeight;
+    appState.lastDrawerScrollTop = els.drawerMessages.scrollTop;
+  }
+
+  function updateJumpLatestButton() {
+    if (!els.drawerJumpLatest || !els.drawerMessages) return;
+    if (!appState.openKey || els.drawer.classList.contains("hidden")) {
+      els.drawerJumpLatest.classList.add("hidden");
+      return;
+    }
+    const remaining =
+      els.drawerMessages.scrollHeight -
+      els.drawerMessages.scrollTop -
+      els.drawerMessages.clientHeight;
+    els.drawerJumpLatest.classList.toggle("hidden", remaining <= 48);
   }
 
   function updateLoadThreadUI() {
@@ -1894,9 +1974,15 @@
 
   function renderDrawerMessages(opts = {}) {
     const item = appState.openItem;
+    const prevScrollTop = els.drawerMessages.scrollTop;
     closeReactionPopover();
     els.drawerMessages.textContent = "";
-    if (!item) return;
+    if (!item) {
+      appState.pinToBottom = false;
+      appState.lastDrawerScrollTop = 0;
+      updateJumpLatestButton();
+      return;
+    }
 
     const msgs =
       appState.openMessages.length > 0
@@ -1996,14 +2082,31 @@
 
     els.drawerMessages.appendChild(frag);
 
-    if (opts && opts.scrollToFocal) {
+    if (opts && opts.scrollToBottom) {
+      appState.pinToBottom = true;
+      snapDrawerToBottom();
+      requestAnimationFrame(() => {
+        if (appState.pinToBottom) {
+          snapDrawerToBottom();
+          updateJumpLatestButton();
+        }
+      });
+    } else if (opts && opts.scrollToFocal) {
+      appState.pinToBottom = false;
       const focalEl =
         els.drawerMessages.querySelector(".msg-item.is-focal") ||
         els.drawerMessages.querySelector(".msg-item:not(.is-context)");
       if (focalEl && typeof focalEl.scrollIntoView === "function") {
         focalEl.scrollIntoView({ block: "center", behavior: "smooth" });
       }
+      appState.lastDrawerScrollTop = els.drawerMessages.scrollTop;
+    } else if (appState.pinToBottom) {
+      snapDrawerToBottom();
+    } else {
+      els.drawerMessages.scrollTop = prevScrollTop;
+      appState.lastDrawerScrollTop = els.drawerMessages.scrollTop;
     }
+    updateJumpLatestButton();
   }
 
   async function loadFullThread(mode = "auto") {
@@ -2048,7 +2151,7 @@
     }
   }
 
-  function renderDrawer(forceFields) {
+  function renderDrawer(forceFields, msgOpts = {}) {
     const item = appState.openItem;
     if (!item) return;
 
@@ -2060,9 +2163,7 @@
       els.drawerTime.removeAttribute("data-tip");
     }
 
-    if (forceFields || document.activeElement !== els.drawerTitle) {
-      els.drawerTitle.value = item.title || item.sender_name || "";
-    }
+    els.drawerTitle.textContent = item.title || item.sender_name || "";
     if (forceFields || document.activeElement !== els.drawerTag) {
       els.drawerTag.value = item.tag || "";
     }
@@ -2080,13 +2181,16 @@
     els.drawerNoteToggle.setAttribute("aria-expanded", String(appState.noteExpanded));
     els.drawerNote.classList.toggle("hidden", !appState.noteExpanded);
 
+    syncOpenWindowUI();
     const webHref = safeUrl(item.web_url);
     if (webHref) {
       els.linkWeb.href = webHref;
       els.linkWeb.classList.remove("hidden");
+      els.linkWindow.classList.remove("hidden");
     } else {
       els.linkWeb.removeAttribute("href");
       els.linkWeb.classList.add("hidden");
+      els.linkWindow.classList.add("hidden");
     }
 
     for (const btn of els.drawerActions) {
@@ -2098,7 +2202,7 @@
     renderDueBar(item);
     updateReplyComposerUI();
     updateLoadThreadUI();
-    renderDrawerMessages();
+    renderDrawerMessages(msgOpts);
   }
 
   /* Item mutations */
@@ -3207,8 +3311,65 @@
     loadFullThread("channel");
   });
 
-  els.drawerMessages.addEventListener("scroll", () => {
-    if (!els.rxPopover.classList.contains("hidden")) closeReactionPopover();
+  els.drawerMessages.addEventListener(
+    "wheel",
+    (ev) => {
+      if (ev.deltaY < 0) appState.pinToBottom = false;
+    },
+    { passive: true }
+  );
+  els.drawerMessages.addEventListener(
+    "touchstart",
+    () => {
+      appState.pinToBottom = false;
+    },
+    { passive: true }
+  );
+  els.drawerMessages.addEventListener(
+    "pointerdown",
+    (ev) => {
+      if (ev.target === els.drawerMessages) appState.pinToBottom = false;
+    },
+    { passive: true }
+  );
+  els.drawerMessages.addEventListener("keydown", (ev) => {
+    if (ev.key === "PageUp" || ev.key === "ArrowUp" || ev.key === "Home") {
+      appState.pinToBottom = false;
+    }
+  });
+
+  els.drawerMessages.addEventListener(
+    "scroll",
+    () => {
+      if (!els.rxPopover.classList.contains("hidden")) closeReactionPopover();
+      const curTop = els.drawerMessages.scrollTop;
+      const remaining =
+        els.drawerMessages.scrollHeight - curTop - els.drawerMessages.clientHeight;
+      if (curTop < appState.lastDrawerScrollTop && remaining > 48) {
+        appState.pinToBottom = false;
+      } else if (curTop > appState.lastDrawerScrollTop && remaining <= 48) {
+        appState.pinToBottom = true;
+      }
+      appState.lastDrawerScrollTop = curTop;
+      updateJumpLatestButton();
+    },
+    { passive: true }
+  );
+
+  if (typeof ResizeObserver === "function" && els.drawerMessages) {
+    const drawerMessagesObserver = new ResizeObserver(() => {
+      updateJumpLatestButton();
+    });
+    drawerMessagesObserver.observe(els.drawerMessages);
+  }
+
+  els.drawerJumpLatest.addEventListener("click", () => {
+    if (!els.drawerMessages) return;
+    appState.pinToBottom = true;
+    els.drawerMessages.scrollTo({
+      top: els.drawerMessages.scrollHeight,
+      behavior: "smooth",
+    });
   });
 
   document.addEventListener("pointerdown", (ev) => {
@@ -3251,6 +3412,11 @@
     if (ev.target === els.lightboxModal || ev.target === els.lightboxStage) {
       closeLightbox();
     }
+  });
+
+  els.linkWindow.addEventListener("click", () => {
+    if (!appState.openItem) return;
+    openReusableWindow(appState.openItem.web_url);
   });
 
   els.linkWeb.addEventListener("click", (ev) => {
@@ -3350,23 +3516,6 @@
 
   els.drawerReplySend.addEventListener("click", () => {
     sendDirectReply();
-  });
-
-  const commitTitle = () => {
-    if (!appState.openItem) return;
-    const next = els.drawerTitle.value.trim();
-    const current = appState.openItem.title || appState.openItem.sender_name || "";
-    if (next !== current) {
-      patchItemState(appState.openItem.unit_key, { title: next });
-    }
-  };
-  els.drawerTitle.addEventListener("blur", commitTitle);
-  els.drawerTitle.addEventListener("keydown", (ev) => {
-    if (ev.isComposing || ev.keyCode === 229) return;
-    if (ev.key === "Enter") {
-      ev.preventDefault();
-      els.drawerTitle.blur();
-    }
   });
 
   const commitTag = () => {
@@ -3624,6 +3773,7 @@
 
   onLocaleChange(() => {
     tooltipCtrl.hide(true);
+    syncOpenWindowUI();
     renderSyncStatus(appState.sync);
     renderFilterChips();
     renderList();
@@ -3647,6 +3797,7 @@
   const isMacPlatform = /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || "");
   els.replySendKbd.textContent = isMacPlatform ? "⌘↵" : "Ctrl↵";
   applyDOM();
+  syncOpenWindowUI();
   renderFilterChips();
   renderSyncStatus(appState.sync);
   loadHealth();

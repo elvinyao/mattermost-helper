@@ -149,9 +149,16 @@
             </button>
           </div>
 
-          <input id="drawer-title" class="drawer-title-input" type="text" maxlength="300" data-i18n-placeholder="drawer.titlePlaceholder" data-i18n-aria="drawer.titleAria" placeholder="クリックしてタイトルを編集…" aria-label="タイトル">
+          <h2 id="drawer-title" class="drawer-title"></h2>
 
           <div class="drawer-links">
+            <button id="link-window" class="link-btn link-btn-window hidden" type="button" data-i18n-tip="drawer.openWindowTip" data-tip="1つの専用ウィンドウを再利用して開く（初回のみログインが必要）" data-tip-pos="bottom">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="12" height="10" rx="2"/>
+                <path d="M2 6.2h12"/>
+              </svg>
+              <span id="link-window-label" data-i18n="drawer.openWindow">専用ウィンドウで開く</span>
+            </button>
             <a id="link-web" class="link-btn hidden" target="_blank" rel="noopener noreferrer" data-i18n-tip="drawer.openWebTip" data-tip="ブラウザで元メッセージを開く" data-tip-pos="bottom">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="8" cy="8" r="5.5"/>
@@ -209,7 +216,16 @@
           </button>
         </div>
 
-        <div id="drawer-messages" class="drawer-messages"></div>
+        <div class="drawer-messages-wrap">
+          <div id="drawer-messages" class="drawer-messages"></div>
+          <button id="drawer-jump-latest" class="jump-latest-btn hidden" type="button" data-i18n-tip="drawer.jumpLatestTip" data-i18n-aria="drawer.jumpLatestTip" data-tip="最新のメッセージへ移動" data-tip-pos="left" aria-label="最新のメッセージへ移動">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 3.2v9.2"/>
+              <path d="m4.3 9.2 3.7 3.7 3.7-3.7"/>
+            </svg>
+            <span data-i18n="drawer.jumpLatest">最新へ</span>
+          </button>
+        </div>
 
         <div class="drawer-footer">
           <div class="drawer-props">
