@@ -282,15 +282,25 @@ func IsFromWebhook(props map[string]any) bool {
 	return isTruthy(props["from_webhook"])
 }
 
-// WebhookOverrideUsername returns the webhook's override_username display name when present.
+// WebhookOverrideUsername returns the webhook's override_username (preferring
+// Mattermost's webhook_display_name over the generic literal "webhook") when present.
 func WebhookOverrideUsername(props map[string]any) string {
 	if !IsFromWebhook(props) {
 		return ""
 	}
+	override := ""
 	if s, ok := props["override_username"].(string); ok {
-		return strings.TrimSpace(s)
+		override = strings.TrimSpace(s)
 	}
-	return ""
+	if override != "" && !strings.EqualFold(override, "webhook") {
+		return override
+	}
+	if s, ok := props["webhook_display_name"].(string); ok {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			return trimmed
+		}
+	}
+	return override
 }
 
 func extractAttachmentText(props map[string]any, forDisplay bool) string {

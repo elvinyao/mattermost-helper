@@ -162,7 +162,22 @@ func TestWebhookSlackAttachmentAndCustomTypeCapturedWhenIgnoreBotsOff(t *testing
 		t.Fatalf("expected self-owned incoming webhook @all captured in fyi, got %+v err=%v", got, err)
 	}
 
-	// 7. Muted channel STILL strictly blocks slack_attachment webhook @all and @elvin.
+	// 7. Generic Mattermost override_username="webhook" prefers webhook_display_name.
+	genericWH := makePost("p-wh-generic-name", "@all generic hook alert", func(p *model.Post) {
+		p.Type = model.PostTypeMessageAttachment
+		p.ChannelId = chAlerts.ID
+		p.CreateAt = 6500
+		p.Props = model.StringInterface{
+			"from_webhook":         "true",
+			"override_username":    "webhook",
+			"webhook_display_name": "Ops Alert Hook",
+		}
+	})
+	if got, err := eng.ProcessPost(genericWH, chAlerts, aliceSender(), []string{testMeID}, false); err != nil || got == nil || got.SenderName != "Ops Alert Hook" {
+		t.Fatalf("expected webhook_display_name 'Ops Alert Hook' over generic 'webhook', got %+v err=%v", got, err)
+	}
+
+	// 8. Muted channel STILL strictly blocks slack_attachment webhook @all and @elvin.
 	mutedWH := makePost("p-wh-muted-att", "", func(p *model.Post) {
 		p.Type = model.PostTypeMessageAttachment
 		p.ChannelId = chMuted.ID
