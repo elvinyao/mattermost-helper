@@ -1828,8 +1828,9 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 		notifyFn := m.onNotify
 		m.stateMu.RUnlock()
 
+		isMyHumanPost := post.UserId == meID && !engine.IsFromWebhook(post.Props)
 		var prevItem *store.Item
-		if notifyFn != nil && post.UserId != meID {
+		if notifyFn != nil && !isMyHumanPost {
 			chType := ""
 			if ch != nil {
 				chType = ch.Type
@@ -1864,7 +1865,7 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 				"unit_key": updated.UnitKey,
 				"sync":     m.Status(),
 			})
-			if notifyFn != nil && post.UserId != meID && m.settingsStore.Load().NotificationsEnabled {
+			if notifyFn != nil && !isMyHumanPost && m.settingsStore.Load().NotificationsEnabled {
 				nowActionable := updated.State == "reply" || (updated.State == "task" && updated.NeedsReply)
 				wasActionable := prevItem != nil && (prevItem.State == "reply" || (prevItem.State == "task" && prevItem.NeedsReply))
 				createdOrReopened := prevItem == nil || !wasActionable
@@ -2373,21 +2374,23 @@ func (m *Manager) enrichPostMetadata(ctx context.Context, client mm.API, post *m
 }
 
 func (m *Manager) postToMessage(ctx context.Context, client mm.API, p *model.Post, unitKey, meID, meDisplay string, isContext bool, allowReactionFallback bool, rxBudget *int) (store.Message, bool, error) {
-	isMe := meID != "" && p.UserId == meID
-	senderName := ""
-	if isMe && meDisplay != "" {
-		senderName = meDisplay
-	} else {
-		sender, sErr := m.getSender(ctx, client, p.UserId, "")
-		if sErr != nil {
-			return store.Message{}, false, sErr
-		}
-		senderName = strings.TrimSpace(sender.DisplayName)
-		if senderName == "" {
-			senderName = strings.TrimSpace(sender.Username)
-		}
-		if senderName == "" {
-			senderName = p.UserId
+	isMe := meID != "" && p.UserId == meID && !engine.IsFromWebhook(p.Props)
+	senderName := engine.WebhookOverrideUsername(p.Props)
+	if senderName == "" {
+		if isMe && meDisplay != "" {
+			senderName = meDisplay
+		} else {
+			sender, sErr := m.getSender(ctx, client, p.UserId, "")
+			if sErr != nil {
+				return store.Message{}, false, sErr
+			}
+			senderName = strings.TrimSpace(sender.DisplayName)
+			if senderName == "" {
+				senderName = strings.TrimSpace(sender.Username)
+			}
+			if senderName == "" {
+				senderName = p.UserId
+			}
 		}
 	}
 	createAt := p.CreateAt
@@ -2403,7 +2406,7 @@ func (m *Manager) postToMessage(ctx context.Context, client mm.API, p *model.Pos
 		UnitKey:    unitKey,
 		SenderID:   p.UserId,
 		SenderName: senderName,
-		Text:       p.Message,
+		Text:       engine.EffectivePostText(p),
 		CreateAt:   createAt,
 		IsMe:       isMe,
 		Files:      files,
@@ -2557,7 +2560,7 @@ func (m *Manager) LoadContext(ctx context.Context, unitKey, mode string) (*Conte
 	allPosts := mm.ExtractSortedPosts(postList)
 	filtered := make([]*model.Post, 0, len(allPosts))
 	for _, p := range allPosts {
-		if p == nil || p.Id == "" || p.Type != "" || p.DeleteAt > 0 {
+		if p == nil || p.Id == "" || engine.IsIgnoredPostType(p.Type) || p.DeleteAt > 0 {
 			continue
 		}
 		filtered = append(filtered, p)
@@ -2618,7 +2621,7 @@ func (m *Manager) LoadContext(ctx context.Context, unitKey, mode string) (*Conte
 
 		appendContextList := func(pl *model.PostList) {
 			for _, p := range mm.ExtractSortedPosts(pl) {
-				if p == nil || p.Id == "" || p.Type != "" || p.DeleteAt > 0 {
+				if p == nil || p.Id == "" || engine.IsIgnoredPostType(p.Type) || p.DeleteAt > 0 {
 					continue
 				}
 				if _, ok := inThread[p.Id]; ok {

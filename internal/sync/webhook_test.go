@@ -1,0 +1,126 @@
+package sync
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/mattermost/mattermost/server/public/model"
+
+	"mattermost-helper/internal/config"
+)
+
+func TestWSEventAndLoadContextPreserveSlackAttachmentWebhooks(t *testing.T) {
+	db, ss := setupSyncEnv(t)
+	s := ss.Load()
+	s.IgnoreBots = false
+	if _, err := ss.Save(s); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	chID := mmID("chwhalrt")
+	ownerID := mmID("uowner1")
+	postID := mmID("pwhpost1")
+	ctxPostID := mmID("pwhctx2")
+
+	api := newDefaultMockAPI()
+	api.getChannelsFn = func(context.Context) ([]*model.Channel, error) {
+		return []*model.Channel{
+			{Id: chID, TeamId: "t-eng", Type: model.ChannelTypeOpen, Name: "ops-alerts", DisplayName: "Ops Alerts", LastPostAt: 5000},
+		}, nil
+	}
+	api.getUserFn = func(_ context.Context, _ string) (*model.User, error) {
+		return &model.User{Id: ownerID, Username: "webhook-owner", FirstName: "Ops"}, nil
+	}
+	api.getPostThreadFn = func(_ context.Context, _ string) (*model.PostList, error) {
+		pl := model.NewPostList()
+		pl.AddOrder(postID)
+		pl.AddPost(&model.Post{
+			Id:        postID,
+			UserId:    ownerID,
+			ChannelId: chID,
+			Type:      model.PostTypeMessageAttachment,
+			Message:   "",
+			CreateAt:  4000,
+			Props: model.StringInterface{
+				"from_webhook":      "true",
+				"override_username": "Alertmanager",
+				"attachments": []any{
+					map[string]any{"pretext": "@all Alert fired", "text": "Service payments-api degraded"},
+				},
+			},
+		})
+		return pl, nil
+	}
+	api.getPostsBeforeFn = func(_ context.Context, _, _ string, _, _ int) (*model.PostList, error) {
+		pl := model.NewPostList()
+		pl.AddOrder(ctxPostID)
+		pl.AddPost(&model.Post{
+			Id:        ctxPostID,
+			UserId:    ownerID,
+			ChannelId: chID,
+			Type:      model.PostTypeMessageAttachment,
+			Message:   "",
+			CreateAt:  3000,
+			Props: model.StringInterface{
+				"from_webhook":      "true",
+				"override_username": "Alertmanager",
+				"attachments": []any{
+					map[string]any{"title": "Previous deploy finished"},
+				},
+			},
+		})
+		return pl, nil
+	}
+	api.getPostsAfterFn = func(_ context.Context, _, _ string, _, _ int) (*model.PostList, error) {
+		return model.NewPostList(), nil
+	}
+
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-live", VerifySSL: true, Source: "env"}
+	mgr := NewManager(false, conn, db, ss, nil, WithClient(api))
+	ctx := context.Background()
+	if res := mgr.SyncNow(ctx); !res.OK {
+		t.Fatalf("SyncNow: %+v", res)
+	}
+
+	wsPostJSON, _ := json.Marshal(map[string]any{
+		"id":         postID,
+		"user_id":    ownerID,
+		"channel_id": chID,
+		"type":       model.PostTypeMessageAttachment,
+		"message":    "",
+		"create_at":  4000,
+		"props": map[string]any{
+			"from_webhook":      "true",
+			"override_username": "Alertmanager",
+			"attachments": []any{
+				map[string]any{"pretext": "@all Alert fired", "text": "Service payments-api degraded"},
+			},
+		},
+	})
+	updated, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPosted, 1, map[string]any{
+		"post":     string(wsPostJSON),
+		"mentions": `["u-me"]`,
+	}))
+	if err != nil {
+		t.Fatalf("HandleWSEvent: %v", err)
+	}
+	if updated == nil || updated.State != "fyi" {
+		t.Fatalf("expected slack_attachment WS webhook captured in fyi, got %+v", updated)
+	}
+
+	ctxRes, err := mgr.LoadContext(ctx, updated.UnitKey, "channel")
+	if err != nil {
+		t.Fatalf("LoadContext: %v", err)
+	}
+	if len(ctxRes.Messages) != 2 {
+		t.Fatalf("expected both focal and surrounding slack_attachment webhook messages in LoadContext, got %d (%+v)", len(ctxRes.Messages), ctxRes.Messages)
+	}
+	if !strings.Contains(ctxRes.Messages[0].Text, "Previous deploy finished") || ctxRes.Messages[0].SenderName != "Alertmanager" {
+		t.Errorf("unexpected surrounding webhook context message: %+v", ctxRes.Messages[0])
+	}
+	if !strings.Contains(ctxRes.Messages[1].Text, "payments-api degraded") || ctxRes.Messages[1].SenderName != "Alertmanager" {
+		t.Errorf("unexpected focal webhook message: %+v", ctxRes.Messages[1])
+	}
+}

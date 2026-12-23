@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -28,7 +29,7 @@ var (
 	fencedCodeRe       = regexp.MustCompile("(?s)```.*?```|~~~.*?~~~")
 	inlineCodeRe       = regexp.MustCompile("`[^`\\n]+`")
 	quoteLineRe        = regexp.MustCompile(`(?m)^[ \t\r\f\v]*>.*$`)
-	broadcastTokenRe   = regexp.MustCompile(`(?i)@(?:all|channel|here)`)
+	broadcastTokenRe   = regexp.MustCompile(`(?i)(?:@(?:all|channel|here)|<!(?:all|channel|here|everyone)(?:\|[^>\r\n]+)?>)`)
 	asciiKeywordRe     = regexp.MustCompile(`^[A-Za-z0-9_.\-]+$`)
 	politeInnerPunctRe = regexp.MustCompile(`[\s.,!?;:~'"()\[\]{}<>。，！？；：～、（）【】《》「」『』\-/]+`)
 
@@ -267,7 +268,32 @@ func senderDisplayName(sender *Sender, fallbackID string) string {
 	return fallbackID
 }
 
-func extractAttachmentText(props map[string]any) string {
+// IsIgnoredPostType reports whether a Mattermost post type should be skipped as a
+// system-generated message (preserving normal posts, slack_attachment webhooks, and custom_* plugins).
+func IsIgnoredPostType(postType string) bool {
+	return model.IsSystemMessagePostType(strings.TrimSpace(postType))
+}
+
+// IsFromWebhook reports whether post props indicate an incoming webhook message.
+func IsFromWebhook(props map[string]any) bool {
+	if len(props) == 0 {
+		return false
+	}
+	return isTruthy(props["from_webhook"])
+}
+
+// WebhookOverrideUsername returns the webhook's override_username display name when present.
+func WebhookOverrideUsername(props map[string]any) string {
+	if !IsFromWebhook(props) {
+		return ""
+	}
+	if s, ok := props["override_username"].(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func extractAttachmentText(props map[string]any, forDisplay bool) string {
 	if len(props) == 0 {
 		return ""
 	}
@@ -277,65 +303,88 @@ func extractAttachmentText(props map[string]any) string {
 	}
 
 	var parts []string
-	addStr := func(v any) {
+	appendPart := func(dst *[]string, v any) {
 		if s, ok := v.(string); ok {
 			if trimmed := strings.TrimSpace(s); trimmed != "" {
-				parts = append(parts, trimmed)
+				*dst = append(*dst, trimmed)
 			}
+		}
+	}
+	appendField := func(dst *[]string, titleAny, valueAny any) {
+		title, _ := titleAny.(string)
+		val, _ := valueAny.(string)
+		title = strings.TrimSpace(title)
+		val = strings.TrimSpace(val)
+		switch {
+		case title != "" && val != "":
+			*dst = append(*dst, title+": "+val)
+		case val != "":
+			*dst = append(*dst, val)
+		case title != "":
+			*dst = append(*dst, title)
 		}
 	}
 	addAttachment := func(a *model.MessageAttachment) {
 		if a == nil {
 			return
 		}
-		addStr(a.Pretext)
-		addStr(a.Title)
-		addStr(a.Text)
-		addStr(a.Fallback)
+		var attParts []string
+		appendPart(&attParts, a.Pretext)
+		appendPart(&attParts, a.Title)
+		appendPart(&attParts, a.Text)
 		for _, f := range a.Fields {
 			if f != nil {
-				addStr(f.Value)
+				appendField(&attParts, f.Title, f.Value)
 			}
 		}
+		if !forDisplay || len(attParts) == 0 {
+			appendPart(&attParts, a.Fallback)
+		}
+		parts = append(parts, attParts...)
 	}
 	addMap := func(m map[string]any) {
 		if len(m) == 0 {
 			return
 		}
-		for _, key := range []string{"pretext", "title", "text", "fallback"} {
-			addStr(m[key])
+		var attParts []string
+		for _, key := range []string{"pretext", "title", "text"} {
+			appendPart(&attParts, m[key])
 		}
 		switch fields := m["fields"].(type) {
 		case []any:
 			for _, f := range fields {
 				switch fv := f.(type) {
 				case map[string]any:
-					addStr(fv["value"])
+					appendField(&attParts, fv["title"], fv["value"])
 				case model.StringInterface:
-					addStr(fv["value"])
+					appendField(&attParts, fv["title"], fv["value"])
 				case *model.MessageAttachmentField:
 					if fv != nil {
-						addStr(fv.Value)
+						appendField(&attParts, fv.Title, fv.Value)
 					}
 				case model.MessageAttachmentField:
-					addStr(fv.Value)
+					appendField(&attParts, fv.Title, fv.Value)
 				}
 			}
 		case []map[string]any:
 			for _, f := range fields {
-				addStr(f["value"])
+				appendField(&attParts, f["title"], f["value"])
 			}
 		case []*model.MessageAttachmentField:
 			for _, f := range fields {
 				if f != nil {
-					addStr(f.Value)
+					appendField(&attParts, f.Title, f.Value)
 				}
 			}
 		case []model.MessageAttachmentField:
 			for _, f := range fields {
-				addStr(f.Value)
+				appendField(&attParts, f.Title, f.Value)
 			}
 		}
+		if !forDisplay || len(attParts) == 0 {
+			appendPart(&attParts, m["fallback"])
+		}
+		parts = append(parts, attParts...)
 	}
 
 	switch atts := raw.(type) {
@@ -364,9 +413,55 @@ func extractAttachmentText(props map[string]any) string {
 				addAttachment(&a)
 			}
 		}
+	case string:
+		trimmed := strings.TrimSpace(atts)
+		if strings.HasPrefix(trimmed, "[") {
+			var decoded []map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &decoded); err == nil {
+				for _, m := range decoded {
+					addMap(m)
+				}
+			}
+		}
 	}
 
 	return strings.Join(parts, "\n")
+}
+
+// ExtractAttachmentText extracts human-readable display text from Slack/Mattermost post attachments.
+func ExtractAttachmentText(props map[string]any) string {
+	return extractAttachmentText(props, true)
+}
+
+// EffectivePostText returns the post message combined with any Slack-style attachment body
+// so attachment-only webhook alerts display properly in inbox cards and the detail drawer.
+func EffectivePostText(post *model.Post) string {
+	if post == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(post.Message)
+	att := ExtractAttachmentText(post.Props)
+	switch {
+	case msg == "":
+		return att
+	case att == "":
+		return post.Message
+	case strings.Contains(msg, att):
+		return post.Message
+	default:
+		return post.Message + "\n\n" + att
+	}
+}
+
+// StripCodeOnly removes fenced and inline code blocks while keeping blockquote lines intact
+// (used for webhook alerts that format notifications with Markdown ">" callouts).
+func StripCodeOnly(text string) string {
+	if text == "" {
+		return ""
+	}
+	cleaned := fencedCodeRe.ReplaceAllString(text, " ")
+	cleaned = inlineCodeRe.ReplaceAllString(cleaned, " ")
+	return cleaned
 }
 
 // StripCodeAndQuotes removes fenced code blocks, inline code, and markdown quote lines
@@ -375,8 +470,7 @@ func StripCodeAndQuotes(text string) string {
 	if text == "" {
 		return ""
 	}
-	cleaned := fencedCodeRe.ReplaceAllString(text, " ")
-	cleaned = inlineCodeRe.ReplaceAllString(cleaned, " ")
+	cleaned := StripCodeOnly(text)
 	cleaned = quoteLineRe.ReplaceAllString(cleaned, " ")
 	return cleaned
 }
@@ -900,8 +994,8 @@ func (e *ActionEngine) processPost(
 	if post == nil {
 		return nil, nil
 	}
-	// Ignore system messages and deleted posts.
-	if post.Type != "" || post.DeleteAt > 0 || post.Id == "" {
+	// Ignore system messages and deleted posts (keep slack_attachment webhooks and custom_* plugin posts).
+	if IsIgnoredPostType(post.Type) || post.DeleteAt > 0 || post.Id == "" {
 		return nil, nil
 	}
 
@@ -912,8 +1006,15 @@ func (e *ActionEngine) processPost(
 	if createAt == 0 {
 		createAt = nowMs()
 	}
-	text := post.Message
+	rawMessage := post.Message
+	text := EffectivePostText(post)
 	postFiles, postReactions := e.postFilesAndReactions(post)
+
+	var fromBot, fromWebhook bool
+	if post.Props != nil {
+		fromBot = isTruthy(post.Props["from_bot"])
+		fromWebhook = isTruthy(post.Props["from_webhook"])
+	}
 
 	ch := store.Channel{}
 	if channel != nil {
@@ -951,9 +1052,14 @@ func (e *ActionEngine) processPost(
 		}
 	}
 	senderDisplay := senderDisplayName(&sender, userID)
+	if override := WebhookOverrideUsername(post.Props); override != "" {
+		senderDisplay = override
+	}
 
 	// Branch A: My own message -> track thread + unified reply rules (or auto-resolve reply).
-	if userID == e.meUserID {
+	// Incoming webhooks created by my account carry my user_id + props.from_webhook=true and
+	// must flow into Branch B as incoming notifications rather than self-replies.
+	if userID == e.meUserID && !fromWebhook {
 		trackedRoot := rootID
 		if trackedRoot == "" {
 			trackedRoot = postID
@@ -1205,14 +1311,23 @@ func (e *ActionEngine) processPost(
 		}
 	}
 
-	cleaned := StripCodeAndQuotes(text)
-	attachmentText := extractAttachmentText(post.Props)
-	hasBroadcast := matchesBroadcast(cleaned) || matchesBroadcast(StripCodeAndQuotes(attachmentText))
-	rawHadBroadcast := matchesBroadcast(text) || matchesBroadcast(attachmentText)
-	hasExplicitMention := e.matchesExplicitUsername(cleaned)
-	rawHadExplicitMention := e.matchesExplicitUsername(text)
-	hasDirectTextMention := hasExplicitMention || e.matchesKeywordOrFirstName(cleaned, settings.Keywords)
-	rawHadDirectMention := rawHadExplicitMention || e.matchesKeywordOrFirstName(text, settings.Keywords)
+	stripFn := StripCodeAndQuotes
+	if fromWebhook {
+		stripFn = StripCodeOnly
+	}
+	cleaned := stripFn(rawMessage)
+	attachmentText := extractAttachmentText(post.Props, false)
+	cleanedAttachment := stripFn(attachmentText)
+	hasBroadcast := matchesBroadcast(cleaned) || matchesBroadcast(cleanedAttachment)
+	rawHadBroadcast := matchesBroadcast(rawMessage) || matchesBroadcast(attachmentText)
+	hasExplicitMention := e.matchesExplicitUsername(cleaned) || e.matchesExplicitUsername(cleanedAttachment)
+	rawHadExplicitMention := e.matchesExplicitUsername(rawMessage) || e.matchesExplicitUsername(attachmentText)
+	hasDirectTextMention := hasExplicitMention ||
+		e.matchesKeywordOrFirstName(cleaned, settings.Keywords) ||
+		e.matchesKeywordOrFirstName(cleanedAttachment, settings.Keywords)
+	rawHadDirectMention := rawHadExplicitMention ||
+		e.matchesKeywordOrFirstName(rawMessage, settings.Keywords) ||
+		e.matchesKeywordOrFirstName(attachmentText, settings.Keywords)
 	inServerMentions := e.meUserID != "" && slices.Contains(mentions, e.meUserID)
 
 	// Mattermost WS `mentions` includes all channel members on @all/@channel/@here (including
@@ -1224,11 +1339,6 @@ func (e *ActionEngine) processPost(
 		!rawHadBroadcast &&
 		!rawHadDirectMention)
 
-	var fromBot, fromWebhook bool
-	if post.Props != nil {
-		fromBot = isTruthy(post.Props["from_bot"])
-		fromWebhook = isTruthy(post.Props["from_webhook"])
-	}
 	isBot := fromBot || fromWebhook || sender.IsBot
 	if isBot && settings.IgnoreBots && !hasExplicitMention && !isVIPChannel {
 		return nil, nil
@@ -1575,8 +1685,11 @@ func (e *ActionEngine) ProcessReaction(
 		}
 		postUserID := post.UserId
 		teamName := ch.TeamName
-		text := post.Message
+		text := EffectivePostText(post)
 		senderDisplay := senderDisplayName(sender, postUserID)
+		if override := WebhookOverrideUsername(post.Props); override != "" {
+			senderDisplay = override
+		}
 		webURL, desktopURL := BuildDeepLinks(e.mmURL, postID, channelType, teamName, e.DefaultTeam())
 
 		base = store.Item{
@@ -1691,14 +1804,18 @@ func (e *ActionEngine) ProcessReaction(
 		if createAt == 0 {
 			createAt = now
 		}
+		msgSenderName := senderDisplayName(sender, postUserID)
+		if override := WebhookOverrideUsername(post.Props); override != "" {
+			msgSenderName = override
+		}
 		if err := e.db.AddMessage(store.Message{
 			PostID:     msgPostID,
 			UnitKey:    unitKey,
 			SenderID:   postUserID,
-			SenderName: senderDisplayName(sender, postUserID),
-			Text:       post.Message,
+			SenderName: msgSenderName,
+			Text:       EffectivePostText(post),
 			CreateAt:   createAt,
-			IsMe:       postUserID == e.meUserID,
+			IsMe:       postUserID == e.meUserID && !IsFromWebhook(post.Props),
 			Files:      postFiles,
 			Reactions:  postReactions,
 		}); err != nil {
