@@ -367,6 +367,7 @@ type Client struct {
 	jitter         func(max time.Duration) time.Duration
 	tlsConfig      *tls.Config
 	httpClient     *http.Client
+	downloadClient *http.Client
 	ownsHTTPClient bool
 	api            *model.Client4
 
@@ -412,22 +413,34 @@ func NewClient(baseURL, token string, verifySSL bool, opts ...Option) (*Client, 
 			transportTLS = tlsCfg.Clone()
 		}
 		tr := &http.Transport{
-			Proxy:               http.ProxyFromEnvironment,
-			TLSClientConfig:     transportTLS,
-			DialContext:         (&net.Dialer{Timeout: c.timeout, KeepAlive: 30 * time.Second}).DialContext,
-			ForceAttemptHTTP2:   true,
-			MaxIdleConns:        32,
-			IdleConnTimeout:     90 * time.Second,
-			TLSHandshakeTimeout: 10 * time.Second,
+			Proxy:                 http.ProxyFromEnvironment,
+			TLSClientConfig:       transportTLS,
+			DialContext:           (&net.Dialer{Timeout: c.timeout, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          32,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: c.timeout,
 		}
 		c.httpClient = &http.Client{
 			Transport: tr,
 			Timeout:   c.timeout,
 		}
-	} else if c.tlsConfig == nil {
-		if tr, ok := c.httpClient.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
-			c.tlsConfig = tr.TLSClientConfig.Clone()
+		// Streaming file downloads share the same TLS/proxy transport and header timeout,
+		// without capping the full body-read duration to c.timeout.
+		c.downloadClient = &http.Client{
+			Transport: tr,
+			Timeout:   0,
 		}
+	} else {
+		if c.tlsConfig == nil {
+			if tr, ok := c.httpClient.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
+				c.tlsConfig = tr.TLSClientConfig.Clone()
+			}
+		}
+		dlCopy := *c.httpClient
+		dlCopy.Timeout = 0
+		c.downloadClient = &dlCopy
 	}
 
 	api := model.NewAPIv4Client(c.baseURL)
@@ -1378,7 +1391,11 @@ func (c *Client) DownloadFile(ctx context.Context, fileID string, thumbnail bool
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	dlClient := c.downloadClient
+	if dlClient == nil {
+		dlClient = c.httpClient
+	}
+	resp, err := dlClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, "", "", 0, ctx.Err()

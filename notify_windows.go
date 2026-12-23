@@ -19,12 +19,14 @@ const (
 	winNotifyUID    = 0x4D4D
 
 	wmDestroy        = 0x0002
+	wmTimer          = 0x0113
 	wmUser           = 0x0400
 	wmNotifyCallback = wmUser + 0x20
 	wmAppNotify      = wmUser + 0x21
 	wmAppClose       = wmUser + 0x22
 
-	ninBalloonUserClick = 0x0405
+	notifyCleanupTimerID uintptr = 1
+	notifyCleanupDelayMs uintptr = 15000
 
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
@@ -69,6 +71,8 @@ var (
 	procLoadIconW             = notifyUser32.NewProc("LoadIconW")
 	procGetSystemMetrics      = notifyUser32.NewProc("GetSystemMetrics")
 	procRegisterWindowMessage = notifyUser32.NewProc("RegisterWindowMessageW")
+	procSetTimer              = notifyUser32.NewProc("SetTimer")
+	procKillTimer             = notifyUser32.NewProc("KillTimer")
 	procShellNotifyIconW      = notifyShell32.NewProc("Shell_NotifyIconW")
 )
 
@@ -147,11 +151,13 @@ func notifyWndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uint
 		n := raw.(*windowsNotifier)
 		switch msg {
 		case wmNotifyCallback:
-			// LOWORD(lParam) carries NIN_BALLOONUSERCLICK for both legacy and v4 notify icons.
-			if uint32(lParam&0xFFFF) == ninBalloonUserClick {
-				if n.onClick != nil {
-					go n.onClick()
-				}
+			// LOWORD(lParam) carries NIN_BALLOON* codes; remove transient icon immediately when done.
+			if n.lifecycle.HandleCallback(uint32(lParam & 0xFFFF)) {
+				return 0
+			}
+		case wmTimer:
+			if wParam == notifyCleanupTimerID {
+				n.lifecycle.HandleCleanupTimer()
 				return 0
 			}
 		case wmAppNotify:
@@ -167,8 +173,8 @@ func notifyWndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uint
 			return 0
 		default:
 			if n.taskbarCreatedMsg != 0 && msg == n.taskbarCreatedMsg {
-				// Windows Explorer restarted; re-register icon on next notification.
-				n.iconAdded = false
+				// Windows Explorer restarted; re-register transient icon on next notification.
+				n.lifecycle.HandleTaskbarCreated()
 				return 0
 			}
 		}
@@ -193,7 +199,7 @@ type windowsNotifier struct {
 	hInstance         windows.Handle
 	hIconSmall        windows.Handle
 	hIconLarge        windows.Handle
-	iconAdded         bool
+	lifecycle         notifyIconLifecycle
 	taskbarCreatedMsg uint32
 	closing           atomic.Bool
 }
@@ -393,43 +399,44 @@ func (n *windowsNotifier) showBalloonOnUIThread(hwnd windows.Handle, title, body
 	copyUTF16(nid.SzInfoTitle[:], title)
 	copyUTF16(nid.SzInfo[:], body)
 
-	if !n.iconAdded {
-		res, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
-		if res != 0 {
-			n.iconAdded = true
-		}
-		return
+	n.lifecycle.actions = notifyIconActions{
+		addIcon: func() bool {
+			addNID := nid
+			addNID.UFlags = nifMessage | nifIcon | nifTip | nifInfo
+			res, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&addNID)))
+			return res != 0
+		},
+		modifyIcon: func() bool {
+			modNID := nid
+			modNID.UFlags = nifInfo | nifIcon | nifMessage
+			res, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&modNID)))
+			return res != 0
+		},
+		deleteIcon: func() {
+			delNID := notifyIconDataW{
+				CbSize: uint32(unsafe.Sizeof(notifyIconDataW{})),
+				HWnd:   hwnd,
+				UID:    winNotifyUID,
+			}
+			_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&delNID)))
+		},
+		resetTimer: func() {
+			_, _, _ = procSetTimer.Call(uintptr(hwnd), notifyCleanupTimerID, notifyCleanupDelayMs, 0)
+		},
+		cancelTimer: func() {
+			_, _, _ = procKillTimer.Call(uintptr(hwnd), notifyCleanupTimerID)
+		},
+		onClick: func() {
+			if n.onClick != nil {
+				go n.onClick()
+			}
+		},
 	}
-
-	nid.UFlags = nifInfo | nifIcon | nifMessage
-	res, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
-	if res == 0 {
-		// Explorer may have restarted; re-add icon cleanly.
-		nid.UFlags = nifMessage | nifIcon | nifTip | nifInfo
-		if retryRes, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid))); retryRes != 0 {
-			n.iconAdded = true
-		}
-	}
+	n.lifecycle.Show()
 }
 
 func (n *windowsNotifier) deleteIconOnUIThread() {
-	if !n.iconAdded {
-		return
-	}
-	n.mu.Lock()
-	hwnd := n.hwnd
-	n.mu.Unlock()
-	if hwnd == 0 {
-		n.iconAdded = false
-		return
-	}
-	nid := notifyIconDataW{
-		CbSize: uint32(unsafe.Sizeof(notifyIconDataW{})),
-		HWnd:   hwnd,
-		UID:    winNotifyUID,
-	}
-	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
-	n.iconAdded = false
+	n.lifecycle.Cleanup()
 }
 
 func loadAppIcon(hInst windows.Handle, cxMetric, cyMetric int) windows.Handle {

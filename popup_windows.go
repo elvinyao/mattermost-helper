@@ -12,11 +12,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unsafe"
 
-	"github.com/wailsapp/go-webview2/pkg/edge"
+	"github.com/wailsapp/go-webview2/pkg/webview2"
 	"github.com/wailsapp/go-webview2/webviewloader"
 	"golang.org/x/sys/windows"
 )
@@ -66,11 +65,8 @@ const (
 	wmOpenURL     = wmApp + 1
 	wmCloseApp    = wmApp + 2
 	wmMinimize    = wmApp + 3
+	wmInitDone    = wmApp + 4
 	sizeMinimized = 1
-
-	// COM vtable indices matching go-webview2/pkg/edge definitions.
-	comIUnknownReleaseIndex  = 2
-	controllerVtblCloseIndex = 24
 
 	popupMinimizeMessage  = "mm_helper:minimize"
 	popupEscapeInitScript = `(function(){if(window.__mmHelperEscHooked){return;}window.__mmHelperEscHooked=true;window.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&!ev.isComposing&&ev.keyCode!==229&&!ev.ctrlKey&&!ev.altKey&&!ev.metaKey){try{if(window.chrome&&window.chrome.webview){window.chrome.webview.postMessage("mm_helper:minimize");}}catch(_){}}},true);})();`
@@ -95,18 +91,6 @@ type winWindowPlacement struct {
 // Compile-time check that winWindowPlacement matches Win32 WINDOWPLACEMENT (44 bytes).
 var _ [44]byte = [unsafe.Sizeof(winWindowPlacement{})]byte{}
 
-type comIUnknownVtbl [3]uintptr
-
-type comIUnknownRaw struct {
-	vtbl *comIUnknownVtbl
-}
-
-type comControllerVtbl [26]uintptr
-
-type comControllerRaw struct {
-	vtbl *comControllerVtbl
-}
-
 type enumMainWindowState struct {
 	pid      uint32
 	exclude  windows.Handle
@@ -130,6 +114,7 @@ var (
 	procGetWindowThreadProcessId = notifyUser32.NewProc("GetWindowThreadProcessId")
 	procGetWindowTextW           = notifyUser32.NewProc("GetWindowTextW")
 	procGetWindowRect            = notifyUser32.NewProc("GetWindowRect")
+	procGetClientRect            = notifyUser32.NewProc("GetClientRect")
 	procGetWindowPlacement       = notifyUser32.NewProc("GetWindowPlacement")
 	procSetWindowPos             = notifyUser32.NewProc("SetWindowPos")
 	procGetCurrentProcessId      = notifyKernel32.NewProc("GetCurrentProcessId")
@@ -144,41 +129,267 @@ var (
 	enumMainWindowOnce   sync.Once
 	enumMainWindowPtr    uintptr
 	enumMainWindowActive *enumMainWindowState
-
-	errPopupClosed = errors.New("mattermost window is closed")
 )
 
-type popupSession struct {
-	readyCh chan struct{}
-	doneCh  chan struct{}
-	initErr error
-	closing atomic.Bool
+// popupCOMHost manages typed WebView2 COM interfaces directly via pkg/webview2 (never pkg/edge,
+// whose errorCallback calls os.Exit(1) on any COM error).
+type popupCOMHost struct {
+	hwnd     windows.Handle
+	popup    *winWebViewPopup
+	initDone atomic.Bool
+	initErr  error
+
+	env        *webview2.ICoreWebView2Environment
+	controller *webview2.ICoreWebView2Controller
+	webview    *webview2.ICoreWebView2
+
+	// Keep COM handler structs pinned for the lifetime of the host.
+	ctrlHandler    *webview2.ICoreWebView2CreateCoreWebView2ControllerCompletedHandler
+	accelHandler   *webview2.ICoreWebView2AcceleratorKeyPressedEventHandler
+	msgHandler     *webview2.ICoreWebView2WebMessageReceivedEventHandler
+	processHandler *webview2.ICoreWebView2ProcessFailedEventHandler
+
+	hasAccelToken   bool
+	accelToken      webview2.EventRegistrationToken
+	hasMsgToken     bool
+	msgToken        webview2.EventRegistrationToken
+	hasProcessToken bool
+	processToken    webview2.EventRegistrationToken
+	closed          bool
+}
+
+func (h *popupCOMHost) QueryInterface(_, _ uintptr) uintptr { return 0 }
+func (h *popupCOMHost) AddRef() uintptr                     { return 1 }
+func (h *popupCOMHost) Release() uintptr                    { return 1 }
+
+func (h *popupCOMHost) markInitDone(err error) {
+	if h.initDone.CompareAndSwap(false, true) {
+		h.initErr = err
+		_, _, _ = procPostMessageW.Call(uintptr(h.hwnd), wmInitDone, 0, 0)
+	}
+}
+
+func (h *popupCOMHost) EnvironmentCompleted(errorCode webviewloader.HRESULT, createdEnv *webviewloader.ICoreWebView2Environment) webviewloader.HRESULT {
+	if int32(errorCode) < 0 || createdEnv == nil {
+		h.markInitDone(fmt.Errorf("create WebView2 environment failed: 0x%08x", uint32(errorCode)))
+		return 0
+	}
+	if h.closed {
+		return 0
+	}
+	env := (*webview2.ICoreWebView2Environment)(unsafe.Pointer(createdEnv))
+	env.AddRef()
+	h.env = env
+	if err := env.CreateCoreWebView2Controller(webview2.HWND(h.hwnd), h.ctrlHandler); err != nil {
+		h.markInitDone(fmt.Errorf("CreateCoreWebView2Controller failed: %w", err))
+	}
+	return 0
+}
+
+func (h *popupCOMHost) CreateCoreWebView2ControllerCompleted(res uintptr, ctrl *webview2.ICoreWebView2Controller) uintptr {
+	if int32(res) < 0 || ctrl == nil {
+		h.markInitDone(fmt.Errorf("create WebView2 controller failed: 0x%08x", uint32(res)))
+		return 0
+	}
+	if h.closed {
+		_ = ctrl.Close()
+		return 0
+	}
+	ctrl.AddRef()
+	h.controller = ctrl
+
+	wv, err := ctrl.GetCoreWebView2()
+	if err != nil || wv == nil {
+		h.markInitDone(fmt.Errorf("GetCoreWebView2 failed: %w", err))
+		return 0
+	}
+	wv.AddRef()
+	h.webview = wv
+
+	if tok, err := ctrl.AddAcceleratorKeyPressed(h.accelHandler); err == nil {
+		h.accelToken = tok
+		h.hasAccelToken = true
+	} else {
+		log.Printf("[WARN] mattermost popup AddAcceleratorKeyPressed failed: %v", err)
+	}
+	if tok, err := wv.AddWebMessageReceived(h.msgHandler); err == nil {
+		h.msgToken = tok
+		h.hasMsgToken = true
+	} else {
+		log.Printf("[WARN] mattermost popup AddWebMessageReceived failed: %v", err)
+	}
+	if tok, err := wv.AddProcessFailed(h.processHandler); err == nil {
+		h.processToken = tok
+		h.hasProcessToken = true
+	} else {
+		log.Printf("[WARN] mattermost popup AddProcessFailed failed: %v", err)
+	}
+	if err := wv.AddScriptToExecuteOnDocumentCreated(popupEscapeInitScript, nil); err != nil {
+		log.Printf("[WARN] mattermost popup AddScriptToExecuteOnDocumentCreated failed: %v", err)
+	}
+
+	h.markInitDone(nil)
+	return 0
+}
+
+func (h *popupCOMHost) AcceleratorKeyPressed(_ *webview2.ICoreWebView2Controller, args *webview2.ICoreWebView2AcceleratorKeyPressedEventArgs) uintptr {
+	if h.closed || args == nil {
+		return 0
+	}
+	kind, err := args.GetKeyEventKind()
+	if err != nil {
+		return 0
+	}
+	if kind == webview2.COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
+		kind == webview2.COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
+		vkey, vErr := args.GetVirtualKey()
+		status, sErr := args.GetPhysicalKeyStatus()
+		if vErr == nil && sErr == nil && !status.WasKeyDown && vkey == vkEscape {
+			_ = args.PutHandled(true)
+			_, _, _ = procPostMessageW.Call(uintptr(h.hwnd), wmMinimize, 0, 0)
+			return 0
+		}
+	}
+	return 0
+}
+
+func (h *popupCOMHost) WebMessageReceived(_ *webview2.ICoreWebView2, args *webview2.ICoreWebView2WebMessageReceivedEventArgs) uintptr {
+	if h.closed || args == nil {
+		return 0
+	}
+	msg, err := args.TryGetWebMessageAsString()
+	if err == nil && msg == popupMinimizeMessage {
+		_, _, _ = procPostMessageW.Call(uintptr(h.hwnd), wmMinimize, 0, 0)
+	}
+	return 0
+}
+
+func (h *popupCOMHost) ProcessFailed(_ *webview2.ICoreWebView2, args *webview2.ICoreWebView2ProcessFailedEventArgs) uintptr {
+	if h.closed || args == nil {
+		return 0
+	}
+	kind, err := args.GetProcessFailedKind()
+	if err != nil {
+		log.Printf("[WARN] mattermost popup webview2 process failed: %v", err)
+		return 0
+	}
+	log.Printf("[WARN] mattermost popup webview2 process failed: kind=%d", kind)
+	if kind == webview2.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+		h.popup.teardownWebViewOnUIThread()
+		if !h.popup.destroyed {
+			_, _, _ = procDestroyWindow.Call(uintptr(h.hwnd))
+		}
+	}
+	return 0
+}
+
+func putWebViewBounds(ctrl *webview2.ICoreWebView2Controller, r webview2.RECT) error {
+	if ctrl == nil {
+		return nil
+	}
+	if runtime.GOARCH == "arm64" {
+		// On Windows ARM64 ABI, 16-byte RECT is passed by value across two 64-bit registers.
+		words := (*[2]uintptr)(unsafe.Pointer(&r))
+		hr, _, _ := ctrl.Vtbl.PutBounds.Call(
+			uintptr(unsafe.Pointer(ctrl)),
+			words[0],
+			words[1],
+		)
+		if windows.Handle(hr) != windows.S_OK {
+			return windows.Errno(hr)
+		}
+		return nil
+	}
+	return ctrl.PutBounds(r)
+}
+
+func (h *popupCOMHost) Resize() {
+	if h == nil || h.closed || h.controller == nil || h.hwnd == 0 {
+		return
+	}
+	var cr winRect
+	ret, _, _ := procGetClientRect.Call(uintptr(h.hwnd), uintptr(unsafe.Pointer(&cr)))
+	if ret == 0 {
+		return
+	}
+	bounds := webview2.RECT{
+		Left:   cr.Left,
+		Top:    cr.Top,
+		Right:  cr.Right,
+		Bottom: cr.Bottom,
+	}
+	if err := putWebViewBounds(h.controller, bounds); err != nil {
+		log.Printf("[WARN] mattermost popup PutBounds failed: %v", err)
+	}
+}
+
+func (h *popupCOMHost) CloseAndRelease() {
+	if h == nil || h.closed {
+		return
+	}
+	h.closed = true
+
+	if h.webview != nil {
+		if h.hasMsgToken {
+			_ = h.webview.RemoveWebMessageReceived(h.msgToken)
+			h.hasMsgToken = false
+		}
+		if h.hasProcessToken {
+			_ = h.webview.RemoveProcessFailed(h.processToken)
+			h.hasProcessToken = false
+		}
+		h.webview.Vtbl.CallRelease(unsafe.Pointer(h.webview))
+		h.webview = nil
+	}
+	if h.controller != nil {
+		if h.hasAccelToken {
+			_ = h.controller.RemoveAcceleratorKeyPressed(h.accelToken)
+			h.hasAccelToken = false
+		}
+		if err := h.controller.Close(); err != nil {
+			log.Printf("[WARN] mattermost popup controller.Close failed: %v", err)
+		}
+		h.controller.Vtbl.CallRelease(unsafe.Pointer(h.controller))
+		h.controller = nil
+	}
+	if h.env != nil {
+		h.env.Vtbl.CallRelease(unsafe.Pointer(h.env))
+		h.env = nil
+	}
 }
 
 type winWebViewPopup struct {
-	dataDir       string
-	onStateChange func(open bool)
-
-	mu         sync.Mutex
-	closed     bool
-	hwnd       windows.Handle
-	pendingURL string
-	hasPending bool
-	session    *popupSession
+	dataDir string
+	mgr     *popupSessionManager
 
 	// Owned strictly by the OS-locked popup UI thread.
-	chromium         *edge.Chromium
-	embedded         bool
-	destroyed        bool
-	controllerClosed bool
+	host      *popupCOMHost
+	embedded  bool
+	destroyed bool
 }
 
 func newReusableWindowOpener(dataDir string, onStateChange func(open bool)) reusableWindowOpener {
-	return &winWebViewPopup{
-		dataDir:       dataDir,
-		onStateChange: onStateChange,
+	p := &winWebViewPopup{
+		dataDir: dataDir,
 	}
+	p.mgr = newPopupSessionManager(popupSessionCallbacks{
+		startThread: p.runWindowThread,
+		postOpen: func(handle uintptr) {
+			_, _, _ = procPostMessageW.Call(handle, wmOpenURL, 0, 0)
+		},
+		postClose: func(handle uintptr) {
+			_, _, _ = procPostMessageW.Call(handle, wmCloseApp, 0, 0)
+		},
+		onStateChange: onStateChange,
+		closeTimeout:  3 * time.Second,
+	})
+	return p
 }
+
+func (p *winWebViewPopup) Open(rawURL string) error { return p.mgr.Open(rawURL) }
+func (p *winWebViewPopup) ForceClose() error        { return p.mgr.ForceClose() }
+func (p *winWebViewPopup) IsOpen() bool             { return p.mgr.IsOpen() }
+func (p *winWebViewPopup) Close()                   { p.mgr.Close() }
 
 func getEnumMainWindowProc() uintptr {
 	enumMainWindowOnce.Do(func() {
@@ -272,27 +483,6 @@ func isUsableWindowRect(r winRect) bool {
 	return (r.Right-r.Left) >= minMainWindowWidth && (r.Bottom-r.Top) >= minMainWindowHeight
 }
 
-func closeWebViewController(ctrl *edge.ICoreWebView2Controller) {
-	if ctrl == nil {
-		return
-	}
-	raw := (*comControllerRaw)(unsafe.Pointer(ctrl))
-	if raw.vtbl != nil && raw.vtbl[controllerVtblCloseIndex] != 0 {
-		_, _, _ = syscall.SyscallN(raw.vtbl[controllerVtblCloseIndex], uintptr(unsafe.Pointer(ctrl)))
-	}
-	ctrl.Release()
-}
-
-func releaseWebViewEnvironment(env *edge.ICoreWebView2Environment) {
-	if env == nil {
-		return
-	}
-	raw := (*comIUnknownRaw)(unsafe.Pointer(env))
-	if raw.vtbl != nil && raw.vtbl[comIUnknownReleaseIndex] != 0 {
-		_, _, _ = syscall.SyscallN(raw.vtbl[comIUnknownReleaseIndex], uintptr(unsafe.Pointer(env)))
-	}
-}
-
 func registerPopupWindowClass(hInst windows.Handle) (*uint16, error) {
 	popupClassOnce.Do(func() {
 		classNamePtr, err := windows.UTF16PtrFromString(popupClassName)
@@ -351,19 +541,17 @@ func popupWndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintp
 		p := raw.(*winWebViewPopup)
 		switch msg {
 		case wmSize:
-			if wParam != sizeMinimized && p.embedded && p.chromium != nil && p.chromium.GetController() != nil {
-				p.chromium.Resize()
+			if wParam != sizeMinimized && p.embedded && p.host != nil {
+				p.host.Resize()
 			}
 			return 0
 		case wmMove, wmMoving:
-			if p.embedded && p.chromium != nil {
-				_ = p.chromium.NotifyParentWindowPositionChanged()
+			if p.embedded && p.host != nil && p.host.controller != nil {
+				_ = p.host.controller.NotifyParentWindowPositionChanged()
 			}
 		case wmSetFocus:
-			if p.embedded && p.chromium != nil {
-				if ctrl := p.chromium.GetController(); ctrl != nil {
-					_ = ctrl.MoveFocus(edge.COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
-				}
+			if p.embedded && p.host != nil && p.host.controller != nil {
+				_ = p.host.controller.MoveFocus(webview2.COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
 			}
 			return 0
 		case wmKeyDown:
@@ -390,194 +578,20 @@ func popupWndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintp
 			p.teardownWebViewOnUIThread()
 			_, _, _ = procPostQuitMessage.Call(0)
 			return 0
+		case wmInitDone:
+			return 0
 		}
 	}
 	ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(msg), wParam, lParam)
 	return ret
 }
 
-func (p *winWebViewPopup) Open(rawURL string) error {
-	targetURL := strings.TrimSpace(rawURL)
-	if targetURL == "" {
-		return errors.New("url is required")
-	}
-
-	var sess *popupSession
-	for {
-		p.mu.Lock()
-		if p.closed {
-			p.mu.Unlock()
-			return errPopupClosed
-		}
-		if p.session != nil && p.session.closing.Load() {
-			closingSess := p.session
-			p.mu.Unlock()
-			select {
-			case <-closingSess.doneCh:
-			case <-time.After(3 * time.Second):
-				return errors.New("mattermost window is closing")
-			}
-			continue
-		}
-		p.pendingURL = targetURL
-		p.hasPending = true
-		sess = p.session
-		if sess == nil {
-			sess = &popupSession{
-				readyCh: make(chan struct{}),
-				doneCh:  make(chan struct{}),
-			}
-			p.session = sess
-			go p.runWindowThread(sess)
-		}
-		p.mu.Unlock()
-		break
-	}
-
-	<-sess.readyCh
-	if sess.initErr != nil {
-		return sess.initErr
-	}
-
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return errPopupClosed
-	}
-	if p.session != sess || sess.closing.Load() || p.hwnd == 0 {
-		p.mu.Unlock()
-		return errors.New("mattermost window is unavailable")
-	}
-	hwnd := p.hwnd
-	p.mu.Unlock()
-
-	_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmOpenURL, 0, 0)
-	return nil
-}
-
-func (p *winWebViewPopup) ForceClose() error {
-	p.mu.Lock()
-	sess := p.session
-	hwnd := p.hwnd
-	if sess == nil {
-		p.mu.Unlock()
-		return nil
-	}
-	sess.closing.Store(true)
-	p.pendingURL = ""
-	p.hasPending = false
-	p.mu.Unlock()
-
-	if hwnd == 0 {
-		select {
-		case <-sess.readyCh:
-		case <-sess.doneCh:
-		case <-time.After(3 * time.Second):
-		}
-		p.mu.Lock()
-		if p.session == sess {
-			hwnd = p.hwnd
-		}
-		p.mu.Unlock()
-	}
-
-	if hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmCloseApp, 0, 0)
-	}
-
-	select {
-	case <-sess.doneCh:
-	case <-time.After(3 * time.Second):
-	}
-
-	p.mu.Lock()
-	p.clearSessionLocked(sess)
-	p.mu.Unlock()
-	return nil
-}
-
-func (p *winWebViewPopup) IsOpen() bool {
-	p.mu.Lock()
-	open := p.session != nil && !p.session.closing.Load() && p.hwnd != 0 && !p.closed
-	p.mu.Unlock()
-	return open
-}
-
-func (p *winWebViewPopup) Close() {
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return
-	}
-	p.closed = true
-	sess := p.session
-	hwnd := p.hwnd
-	if sess != nil {
-		sess.closing.Store(true)
-	}
-	p.pendingURL = ""
-	p.hasPending = false
-	p.mu.Unlock()
-
-	if sess == nil {
-		return
-	}
-	if hwnd == 0 {
-		select {
-		case <-sess.readyCh:
-		case <-sess.doneCh:
-		case <-time.After(3 * time.Second):
-		}
-		p.mu.Lock()
-		if p.session == sess {
-			hwnd = p.hwnd
-		}
-		p.mu.Unlock()
-	}
-	if hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmCloseApp, 0, 0)
-	}
-
-	select {
-	case <-sess.doneCh:
-	case <-time.After(3 * time.Second):
-	}
-}
-
-func (p *winWebViewPopup) isClosed() bool {
-	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	return closed
-}
-
-func (p *winWebViewPopup) clearSessionLocked(sess *popupSession) {
-	if p.session == sess {
-		p.session = nil
-		p.hwnd = 0
-		p.pendingURL = ""
-		p.hasPending = false
-	}
-}
-
-func (p *winWebViewPopup) notifyStateChange(open bool) {
-	if p.onStateChange != nil {
-		p.onStateChange(open)
-	}
-}
-
 func (p *winWebViewPopup) teardownWebViewOnUIThread() {
 	p.embedded = false
-	if p.chromium == nil {
-		return
+	if p.host != nil {
+		p.host.CloseAndRelease()
+		p.host = nil
 	}
-	p.chromium.ShuttingDown()
-	if !p.controllerClosed {
-		p.controllerClosed = true
-		closeWebViewController(p.chromium.GetController())
-		releaseWebViewEnvironment(p.chromium.Environment())
-	}
-	p.chromium = nil
 }
 
 func (p *winWebViewPopup) runWindowThread(sess *popupSession) {
@@ -586,13 +600,7 @@ func (p *winWebViewPopup) runWindowThread(sess *popupSession) {
 
 	notifiedOpen := false
 	defer func() {
-		p.mu.Lock()
-		p.clearSessionLocked(sess)
-		p.mu.Unlock()
-		if notifiedOpen {
-			p.notifyStateChange(false)
-		}
-		close(sess.doneCh)
+		p.mgr.finishSession(sess, notifiedOpen)
 	}()
 
 	readyClosed := false
@@ -607,16 +615,12 @@ func (p *winWebViewPopup) runWindowThread(sess *popupSession) {
 		close(sess.readyCh)
 	}
 
-	// Ensure user data directory exists before initializing WebView2 so Mattermost
-	// session cookies persist across restarts independently of the helper window.
 	userDataDir, err := p.prepareUserDataDir()
 	if err != nil {
 		finishInit(err)
 		return
 	}
 
-	// Verify WebView2 Runtime availability before invoking edge.Chromium.Embed
-	// (which terminates the process on loader/version errors).
 	if _, err := webviewloader.GetAvailableCoreWebView2BrowserVersionString(""); err != nil {
 		finishInit(fmt.Errorf("webview2 runtime unavailable: %w", err))
 		return
@@ -663,82 +667,59 @@ func (p *winWebViewPopup) runWindowThread(sess *popupSession) {
 
 	p.embedded = false
 	p.destroyed = false
-	p.controllerClosed = false
-	p.chromium = nil
+	p.host = nil
 
 	popupInstances.Store(hwnd, p)
 	defer popupInstances.Delete(hwnd)
 
-	// Publish hwnd before Embed so Close()/ForceClose() can always signal wmCloseApp cleanly.
-	p.mu.Lock()
-	if p.closed || sess.closing.Load() {
-		p.mu.Unlock()
+	if !p.mgr.publishHandle(sess, uintptr(hwnd)) {
 		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 		finishInit(errPopupClosed)
 		return
 	}
-	p.hwnd = hwnd
-	p.mu.Unlock()
 
-	chromium := edge.NewChromium()
-	chromium.DataPath = userDataDir
-	p.chromium = chromium
+	host := &popupCOMHost{
+		hwnd:  hwnd,
+		popup: p,
+	}
+	host.ctrlHandler = webview2.NewICoreWebView2CreateCoreWebView2ControllerCompletedHandler(host)
+	host.accelHandler = webview2.NewICoreWebView2AcceleratorKeyPressedEventHandler(host)
+	host.msgHandler = webview2.NewICoreWebView2WebMessageReceivedEventHandler(host)
+	host.processHandler = webview2.NewICoreWebView2ProcessFailedEventHandler(host)
+	p.host = host
 
-	var embedErr error
-	chromium.SetErrorCallback(func(cbErr error) {
-		if cbErr == nil {
-			return
-		}
-		log.Printf("[WARN] mattermost popup webview2 error: %v", cbErr)
-		if !p.embedded && embedErr == nil {
-			embedErr = cbErr
-			// Break out of edge.Chromium.Embed's internal GetMessageW pump.
-			_, _, _ = procPostQuitMessage.Call(0)
-		}
-	})
-	chromium.AcceleratorKeyCallback = func(vkey uint) bool {
-		if vkey == vkEscape {
-			_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmMinimize, 0, 0)
-			return true
-		}
-		return false
-	}
-	chromium.MessageCallback = func(message string, _ *edge.ICoreWebView2, _ *edge.ICoreWebView2WebMessageReceivedEventArgs) {
-		if message == popupMinimizeMessage {
-			_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmMinimize, 0, 0)
-		}
-	}
-	chromium.ProcessFailedCallback = func(_ *edge.ICoreWebView2, args *edge.ICoreWebView2ProcessFailedEventArgs) {
-		kind, kindErr := args.GetProcessFailedKind()
-		if kindErr != nil {
-			log.Printf("[WARN] mattermost popup webview2 process failed: %v", kindErr)
-			return
-		}
-		log.Printf("[WARN] mattermost popup webview2 process failed: kind=%d", kind)
-		if kind == edge.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
-			p.teardownWebViewOnUIThread()
-			if !p.destroyed {
-				_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
-			}
-		}
+	if envErr := webviewloader.CreateCoreWebView2EnvironmentWithOptions(
+		host,
+		webviewloader.WithUserDataFolder(userDataDir),
+	); envErr != nil {
+		p.teardownWebViewOnUIThread()
+		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
+		finishInit(fmt.Errorf("CreateCoreWebView2EnvironmentWithOptions failed: %w", envErr))
+		return
 	}
 
-	embeddedOK, panicErr := embedPopupChromium(chromium, uintptr(hwnd))
-	if !embeddedOK || embedErr != nil || panicErr != nil || chromium.GetController() == nil || p.isClosed() || sess.closing.Load() {
+	// Pump Win32 messages until async WebView2 environment + controller creation completes.
+	var m winMsg
+	for !host.initDone.Load() {
+		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+	}
+
+	if host.initErr != nil || host.controller == nil || host.webview == nil || p.mgr.isClosed() || sess.closing.Load() {
 		p.teardownWebViewOnUIThread()
 		if !p.destroyed {
 			_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 		}
-		closed := p.isClosed() || sess.closing.Load()
-
 		var finalErr error
 		switch {
-		case closed:
+		case p.mgr.isClosed() || sess.closing.Load():
 			finalErr = errPopupClosed
-		case embedErr != nil:
-			finalErr = embedErr
-		case panicErr != nil:
-			finalErr = panicErr
+		case host.initErr != nil:
+			finalErr = host.initErr
 		default:
 			finalErr = errors.New("failed to initialize WebView2 controller")
 		}
@@ -746,16 +727,14 @@ func (p *winWebViewPopup) runWindowThread(sess *popupSession) {
 		return
 	}
 
-	chromium.Init(popupEscapeInitScript)
 	p.embedded = true
 	notifiedOpen = true
-	p.notifyStateChange(true)
+	p.mgr.notifyOpen()
 	finishInit(nil)
 
 	// Drain any URL queued before initialization finished.
 	_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmOpenURL, 0, 0)
 
-	var m winMsg
 	for {
 		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 		if int32(ret) <= 0 {
@@ -873,6 +852,8 @@ func (p *winWebViewPopup) minimizeOnUIThread(hwnd windows.Handle) {
 	if mainHWND != 0 {
 		if isIconic(mainHWND) {
 			_, _, _ = procShowWindow.Call(uintptr(mainHWND), swRestore)
+		} else if !isWindowVisible(mainHWND) {
+			_, _, _ = procShowWindow.Call(uintptr(mainHWND), swShow)
 		}
 		_, _, _ = procSetForegroundWindow.Call(uintptr(mainHWND))
 		_, _, _ = procBringWindowToTop.Call(uintptr(mainHWND))
@@ -884,51 +865,29 @@ func (p *winWebViewPopup) minimizeOnUIThread(hwnd windows.Handle) {
 }
 
 func (p *winWebViewPopup) handleOpenURLOnUIThread(hwnd windows.Handle) {
-	p.mu.Lock()
-	if !p.hasPending || p.closed || (p.session != nil && p.session.closing.Load()) {
-		p.mu.Unlock()
+	targetURL, ok := p.mgr.takePendingURL()
+	if !ok {
 		return
 	}
-	targetURL := p.pendingURL
-	p.pendingURL = ""
-	p.hasPending = false
-	p.mu.Unlock()
 
 	p.syncBoundsToMainWindow(hwnd)
 	_, _, _ = procBringWindowToTop.Call(uintptr(hwnd))
 	_, _, _ = procSetForegroundWindow.Call(uintptr(hwnd))
 
-	if !p.embedded || p.chromium == nil {
-		return
-	}
-	ctrl := p.chromium.GetController()
-	if ctrl == nil {
+	if !p.embedded || p.host == nil || p.host.controller == nil || p.host.webview == nil {
 		return
 	}
 
-	_ = p.chromium.Show()
-	p.chromium.Resize()
-	if wv, err := ctrl.GetCoreWebView2(); err == nil && wv != nil {
-		if navErr := wv.Navigate(targetURL); navErr != nil {
-			log.Printf("[WARN] mattermost popup navigate failed: %v", navErr)
-		}
-		wv.Release()
-	} else {
-		p.chromium.Navigate(targetURL)
+	if err := p.host.controller.PutIsVisible(true); err != nil {
+		log.Printf("[WARN] mattermost popup PutIsVisible failed: %v", err)
 	}
-	if err := ctrl.MoveFocus(edge.COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); err != nil {
+	p.host.Resize()
+	if navErr := p.host.webview.Navigate(targetURL); navErr != nil {
+		log.Printf("[WARN] mattermost popup navigate failed: %v", navErr)
+	}
+	if err := p.host.controller.MoveFocus(webview2.COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); err != nil {
 		log.Printf("[WARN] mattermost popup focus failed: %v", err)
 	}
-}
-
-func embedPopupChromium(chromium *edge.Chromium, hwnd uintptr) (ok bool, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			ok = false
-			err = fmt.Errorf("webview2 embed interrupted: %v", r)
-		}
-	}()
-	return chromium.Embed(hwnd), nil
 }
 
 func computeInitialPopupWindowRect() (x, y, width, height uintptr) {

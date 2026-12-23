@@ -397,6 +397,7 @@ func decodeMap(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 
 func TestHealthAndDesktopFlag(t *testing.T) {
 	te := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.Env.MMURL = "https://chat.example.com"
 		cfg.DesktopMode = true
 	})
 
@@ -1728,14 +1729,15 @@ func TestOpenURLValidationAndOpener(t *testing.T) {
 }
 
 func TestOpenWindowValidationAndOpener(t *testing.T) {
-	te := setupTestRouter(t, nil)
+	te := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.Env.MMURL = "https://chat.example.com"
+	})
 
 	allowed := []struct {
 		in   string
 		want string
 	}{
 		{"https://chat.example.com/eng/pl/abc123", "https://chat.example.com/eng/pl/abc123"},
-		{"http://127.0.0.1:8065/_redirect/pl/xyz789", "http://127.0.0.1:8065/_redirect/pl/xyz789"},
 		{"HTTPS://chat.example.com/team/pl/upper", "https://chat.example.com/team/pl/upper"},
 	}
 	for _, tc := range allowed {
@@ -1755,6 +1757,15 @@ func TestOpenWindowValidationAndOpener(t *testing.T) {
 		if te.openedWindows[i] != tc.want {
 			t.Fatalf("openedWindows[%d] = %q, want %q", i, te.openedWindows[i], tc.want)
 		}
+	}
+
+	// Local HTTP Mattermost server origin works when configured for http://127.0.0.1:8065.
+	teLocal := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.Env.MMURL = "http://127.0.0.1:8065"
+	})
+	recLocal := doReq(t, teLocal.handler, http.MethodPost, "/api/open-window", map[string]string{"url": "http://127.0.0.1:8065/_redirect/pl/xyz789"})
+	if recLocal.Code != http.StatusOK {
+		t.Fatalf("expected 200 for configured local HTTP origin, got %d (%s)", recLocal.Code, recLocal.Body.String())
 	}
 
 	rejected := []string{
@@ -1810,6 +1821,7 @@ func TestOpenWindowValidationAndOpener(t *testing.T) {
 
 	// Handler error returns 500.
 	teErr := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.Env.MMURL = "https://chat.example.com"
 		cfg.OpenWindow = func(_ string) error {
 			return errors.New("window launcher unavailable")
 		}
@@ -1822,6 +1834,7 @@ func TestOpenWindowValidationAndOpener(t *testing.T) {
 	// When OpenWindow is nil, /api/open-window falls back to OpenURL.
 	var fallbackOpened []string
 	teFallback := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.Env.MMURL = "https://chat.example.com"
 		cfg.OpenWindow = nil
 		cfg.OpenURL = func(u string) error {
 			fallbackOpened = append(fallbackOpened, u)
@@ -1845,6 +1858,7 @@ func TestCloseWindowAndLiveWindowState(t *testing.T) {
 	)
 
 	te := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.Env.MMURL = "https://chat.example.com"
 		cfg.DesktopMode = true
 		cfg.OpenWindow = func(_ string) error {
 			mu.Lock()

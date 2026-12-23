@@ -1743,7 +1743,7 @@
       const serverReactions = Array.isArray(res && res.reactions) ? res.reactions : null;
       appState.openMessages = appState.openMessages.map((m) => {
         if (!m || m.post_id !== updatedPostId) return m;
-        if (m.is_context) {
+        if (m.is_context && (!serverReactions || (serverReactions.length === 0 && add))) {
           return { ...m, reactions: applyLocalReactionDelta(m.reactions, resEmoji, add) };
         }
         return serverReactions ? { ...m, reactions: serverReactions } : m;

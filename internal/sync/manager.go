@@ -70,7 +70,10 @@ func effectiveLookbackHours(lookbackHours, doneRetentionDays int) int {
 	return lookbackHours
 }
 
-const maxThreadMessages = 200
+const (
+	maxThreadMessages          = 200
+	maxFallbackReactionFetches = 20
+)
 
 func isSkippableResourceError(err error) bool {
 	if err == nil {
@@ -1329,9 +1332,6 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 		maxTS := batch.remoteLast
 		for _, post := range batch.posts {
 			m.cachePost(post)
-			if fErr := m.enrichPostFiles(ctx, client, post); fErr != nil {
-				return m.handleSyncError(ctx, gen, fErr)
-			}
 			sender, sErr := m.getSender(ctx, client, post.UserId, "")
 			if sErr != nil {
 				return m.handleSyncError(ctx, gen, sErr)
@@ -1340,6 +1340,9 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 			if pErr != nil {
 				log.Printf("[ERROR] sync: process_post %s failed: %s", post.Id, mm.SanitizeSecret(pErr.Error()))
 				continue
+			}
+			if _, fErr := m.enrichStoredPostFiles(ctx, client, post, res); fErr != nil {
+				return m.handleSyncError(ctx, gen, fErr)
 			}
 			if res != nil {
 				updatedItems++
@@ -1625,13 +1628,6 @@ func (m *Manager) Backfill(ctx context.Context, hours int) (*SyncResult, error) 
 		maxTS := batch.remoteLast
 		for _, post := range batch.posts {
 			m.cachePost(post)
-			if len(post.FileIds) > 0 && (post.Metadata == nil || len(post.Metadata.Files) == 0) {
-				if seen, _ := m.db.HasMessage(post.Id); !seen {
-					if fErr := m.enrichPostFiles(ctx, client, post); fErr != nil {
-						return handleErr(fErr)
-					}
-				}
-			}
 			sender, sErr := m.getSender(ctx, client, post.UserId, "")
 			if sErr != nil {
 				return handleErr(sErr)
@@ -1640,6 +1636,9 @@ func (m *Manager) Backfill(ctx context.Context, hours int) (*SyncResult, error) 
 			if pErr != nil {
 				log.Printf("[ERROR] sync: backfill_post %s failed: %s", post.Id, mm.SanitizeSecret(pErr.Error()))
 				continue
+			}
+			if _, fErr := m.enrichStoredPostFiles(ctx, client, post, res); fErr != nil {
+				return handleErr(fErr)
 			}
 			if res != nil {
 				updatedItems++
@@ -1808,9 +1807,6 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 		if post == nil || post.Id == "" {
 			return nil, nil
 		}
-		if err := m.enrichPostFiles(ctx, client, post); err != nil {
-			return nil, err
-		}
 		m.cachePost(post)
 
 		mentions := parseMentionsField(data["mentions"])
@@ -1846,6 +1842,11 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 		updated, err := eng.ProcessPost(post, ch, sender, mentions, eventType == model.WebsocketEventPostEdited)
 		if err != nil {
 			return nil, err
+		}
+		if enrichedItem, fErr := m.enrichStoredPostFiles(ctx, client, post, updated); fErr != nil {
+			return nil, fErr
+		} else if enrichedItem != nil {
+			updated = enrichedItem
 		}
 
 		postTS := post.CreateAt
@@ -2297,7 +2298,43 @@ func (m *Manager) enrichPostFiles(ctx context.Context, client mm.API, post *mode
 	return nil
 }
 
-func (m *Manager) enrichPostMetadata(ctx context.Context, client mm.API, post *model.Post, meID string) ([]store.FileAttachment, []store.MessageReaction, bool, error) {
+func (m *Manager) enrichStoredPostFiles(ctx context.Context, client mm.API, post *model.Post, updated *store.Item) (*store.Item, error) {
+	if post == nil || post.Id == "" || len(post.FileIds) == 0 {
+		return updated, nil
+	}
+	if post.Metadata != nil && len(post.Metadata.Files) > 0 {
+		return updated, nil
+	}
+	stored, err := m.db.GetMessage(post.Id)
+	if err != nil || stored == nil || len(stored.Files) > 0 {
+		return updated, nil
+	}
+	if err := m.enrichPostFiles(ctx, client, post); err != nil {
+		return updated, err
+	}
+	if post.Metadata == nil || len(post.Metadata.Files) == 0 {
+		return updated, nil
+	}
+	files := engine.FilesFromModel(post.Metadata.Files)
+	if len(files) == 0 {
+		return updated, nil
+	}
+	if err := m.db.UpdateMessageFiles(post.Id, files); err != nil {
+		log.Printf("[WARN] sync: UpdateMessageFiles(%s) failed: %s", post.Id, mm.SanitizeSecret(err.Error()))
+	}
+	if updated != nil && strings.TrimSpace(post.Message) == "" && updated.LatestPostID == post.Id {
+		preview := fmt.Sprintf("[📎 %d files]", len(files))
+		if len(files) == 1 && strings.TrimSpace(files[0].Name) != "" {
+			preview = "[📎 " + strings.TrimSpace(files[0].Name) + "]"
+		}
+		if refreshed, uErr := m.db.UpdateItem(updated.UnitKey, map[string]any{"preview": preview}); uErr == nil && refreshed != nil {
+			updated = refreshed
+		}
+	}
+	return updated, nil
+}
+
+func (m *Manager) enrichPostMetadata(ctx context.Context, client mm.API, post *model.Post, meID string, allowReactionFallback bool, rxBudget *int) ([]store.FileAttachment, []store.MessageReaction, bool, error) {
 	if post == nil {
 		return nil, nil, false, nil
 	}
@@ -2312,6 +2349,12 @@ func (m *Manager) enrichPostMetadata(ctx context.Context, client mm.API, post *m
 
 	if hadMetadata {
 		return files, engine.ReactionsFromModel(post.Metadata.Reactions, meID), true, nil
+	}
+	if !allowReactionFallback || (rxBudget != nil && *rxBudget <= 0) {
+		return files, nil, false, nil
+	}
+	if rxBudget != nil {
+		*rxBudget--
 	}
 
 	rx, err := client.GetReactions(ctx, post.Id)
@@ -2329,7 +2372,7 @@ func (m *Manager) enrichPostMetadata(ctx context.Context, client mm.API, post *m
 	return files, engine.ReactionsFromModel(rx, meID), true, nil
 }
 
-func (m *Manager) postToMessage(ctx context.Context, client mm.API, p *model.Post, unitKey, meID, meDisplay string, isContext bool) (store.Message, bool, error) {
+func (m *Manager) postToMessage(ctx context.Context, client mm.API, p *model.Post, unitKey, meID, meDisplay string, isContext bool, allowReactionFallback bool, rxBudget *int) (store.Message, bool, error) {
 	isMe := meID != "" && p.UserId == meID
 	senderName := ""
 	if isMe && meDisplay != "" {
@@ -2351,7 +2394,7 @@ func (m *Manager) postToMessage(ctx context.Context, client mm.API, p *model.Pos
 	if createAt == 0 {
 		createAt = nowMs()
 	}
-	files, reactions, gotReactions, err := m.enrichPostMetadata(ctx, client, p, meID)
+	files, reactions, gotReactions, err := m.enrichPostMetadata(ctx, client, p, meID, allowReactionFallback, rxBudget)
 	if err != nil {
 		return store.Message{}, false, err
 	}
@@ -2533,9 +2576,16 @@ func (m *Manager) LoadContext(ctx context.Context, unitKey, mode string) (*Conte
 		}
 	}
 
-	for _, p := range filtered {
+	rxBudget := maxFallbackReactionFetches
+	recentCutoff := len(filtered) - maxFallbackReactionFetches
+	if recentCutoff < 0 {
+		recentCutoff = 0
+	}
+
+	for i, p := range filtered {
 		m.cachePost(p)
-		msg, gotReactions, mErr := m.postToMessage(ctx, client, p, unitKey, meID, meDisplay, false)
+		allowRxFallback := p.Id == focalPostID || p.HasReactions || i >= recentCutoff
+		msg, gotReactions, mErr := m.postToMessage(ctx, client, p, unitKey, meID, meDisplay, false, allowRxFallback, &rxBudget)
 		if mErr != nil {
 			return nil, mErr
 		}
@@ -2608,7 +2658,7 @@ func (m *Manager) LoadContext(ctx context.Context, unitKey, mode string) (*Conte
 		merged = append(merged, threadMsgs...)
 		for _, p := range surroundingPosts {
 			m.cachePost(p)
-			ctxMsg, _, mErr := m.postToMessage(ctx, client, p, unitKey, meID, meDisplay, true)
+			ctxMsg, _, mErr := m.postToMessage(ctx, client, p, unitKey, meID, meDisplay, true, true, &rxBudget)
 			if mErr != nil {
 				return nil, mErr
 			}
@@ -2734,46 +2784,58 @@ func (m *Manager) ToggleReaction(ctx context.Context, unitKey, postID, emojiName
 	}
 
 	if m.demoMode {
-		reactions, found, err := m.db.ApplyMessageReactionDelta(targetPostID, cleanEmoji, true, add)
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			if add {
-				reactions = []store.MessageReaction{{EmojiName: cleanEmoji, Count: 1, Me: true}}
-			} else {
-				reactions = []store.MessageReaction{}
+		isDemoContext := strings.HasPrefix(targetPostID, "demo-ctx-")
+		var (
+			reactions []store.MessageReaction
+			found     bool
+		)
+		if !isDemoContext {
+			reactions, found, err = m.db.ApplyMessageReactionDelta(targetPostID, cleanEmoji, true, add)
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				if add {
+					reactions = []store.MessageReaction{{EmojiName: cleanEmoji, Count: 1, Me: true}}
+				} else {
+					reactions = []store.MessageReaction{}
+				}
 			}
 		}
 
-		m.stateMu.RLock()
-		mmURL := m.conn.MMURL
-		demoMeID := "u-me"
-		if m.me != nil && m.me.ID != "" {
-			demoMeID = m.me.ID
-		}
-		m.stateMu.RUnlock()
-		if mmURL == "" {
-			mmURL = "https://demo.mattermost.local"
-		}
-		demoEng := engine.New(m.db, m.settingsStore, mmURL, demoMeID, "me", "")
-		demoEng.SetDefaultTeam("acme")
+		var updated *store.Item
+		if !isDemoContext {
+			m.stateMu.RLock()
+			mmURL := m.conn.MMURL
+			demoMeID := "u-me"
+			if m.me != nil && m.me.ID != "" {
+				demoMeID = m.me.ID
+			}
+			m.stateMu.RUnlock()
+			if mmURL == "" {
+				mmURL = "https://demo.mattermost.local"
+			}
+			demoEng := engine.New(m.db, m.settingsStore, mmURL, demoMeID, "me", "")
+			demoEng.SetDefaultTeam("acme")
 
-		storedMsg, _ := m.db.GetMessage(targetPostID)
-		post, sender := buildPostFromItem(storedMsg)
-		ch := m.channelForItem(item)
-		rx := &model.Reaction{
-			UserId:    demoMeID,
-			PostId:    targetPostID,
-			EmojiName: cleanEmoji,
-			ChannelId: item.ChannelID,
-			CreateAt:  nowMs(),
-		}
-		updated, err := demoEng.ProcessReaction(rx, post, ch, sender, !add, 0)
-		if err != nil {
-			return nil, err
+			storedMsg, _ := m.db.GetMessage(targetPostID)
+			post, sender := buildPostFromItem(storedMsg)
+			ch := m.channelForItem(item)
+			rx := &model.Reaction{
+				UserId:    demoMeID,
+				PostId:    targetPostID,
+				EmojiName: cleanEmoji,
+				ChannelId: item.ChannelID,
+				CreateAt:  nowMs(),
+			}
+			updated, err = demoEng.ProcessReaction(rx, post, ch, sender, !add, 0)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if updated == nil || updated.UnitKey != unitKey {
+			matchedAction = ""
+			matchedToken = ""
 			updated, err = m.db.GetItem(unitKey)
 			if err != nil {
 				return nil, err
@@ -2833,15 +2895,20 @@ func (m *Manager) ToggleReaction(ctx context.Context, unitKey, postID, emojiName
 		return nil, err
 	}
 	if !found {
-		if add {
-			reactions = []store.MessageReaction{{EmojiName: cleanEmoji, Count: 1, Me: true}}
+		// Post is not stored locally (e.g. surrounding channel context): fetch authoritative
+		// reactions from Mattermost so existing reactions from other users/emojis are preserved.
+		if serverRx, rErr := client.GetReactions(ctx, targetPostID); rErr == nil {
+			reactions = engine.ReactionsFromModel(serverRx, me.ID)
+			if reactions == nil {
+				reactions = []store.MessageReaction{}
+			}
 		} else {
-			reactions = []store.MessageReaction{}
+			log.Printf("[WARN] sync: ToggleReaction GetReactions(%s) skipped: %s", targetPostID, mm.SanitizeSecret(rErr.Error()))
 		}
 	}
 
 	var updated *store.Item
-	if add && matchedAction != "" {
+	if !add || matchedAction != "" {
 		storedMsg, _ := m.db.GetMessage(targetPostID)
 		post := m.getCachedPost(targetPostID)
 		var sender *engine.Sender
@@ -2856,9 +2923,11 @@ func (m *Manager) ToggleReaction(ctx context.Context, unitKey, postID, emojiName
 		} else if post == nil {
 			if targetPostID == item.LatestPostID || targetPostID == item.RootID {
 				post, sender = buildPostFromItem(nil)
-			} else if fetched, fErr := client.GetPost(ctx, targetPostID); fErr == nil && fetched != nil {
-				post = fetched
-				m.cachePost(fetched)
+			} else if add {
+				if fetched, fErr := client.GetPost(ctx, targetPostID); fErr == nil && fetched != nil {
+					post = fetched
+					m.cachePost(fetched)
+				}
 			}
 		}
 
@@ -2875,13 +2944,15 @@ func (m *Manager) ToggleReaction(ctx context.Context, unitKey, postID, emojiName
 			}
 		}
 
-		updated, err = eng.ProcessReaction(rx, post, ch, sender, false, 0)
+		updated, err = eng.ProcessReaction(rx, post, ch, sender, !add, 0)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	if updated == nil || updated.UnitKey != unitKey {
+		matchedAction = ""
+		matchedToken = ""
 		updated, err = m.db.GetItem(unitKey)
 		if err != nil {
 			return nil, err

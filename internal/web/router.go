@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"math"
 	"mime"
 	"net/http"
@@ -241,6 +242,54 @@ func ValidateHTTPURL(raw string) (string, error) {
 	return validateSafeURL(raw, false)
 }
 
+func normalizedOrigin(u *url.URL) (scheme, host, port string) {
+	scheme = strings.ToLower(u.Scheme)
+	host = strings.ToLower(u.Hostname())
+	port = u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else if scheme == "http" {
+			port = "80"
+		}
+	}
+	return scheme, host, port
+}
+
+var (
+	errOriginNotConfigured = errors.New("Mattermost server URL is not configured")
+	errOriginMismatch      = errors.New("url must match the configured Mattermost server origin")
+)
+
+func validateSameOriginHTTPURL(raw, allowedBaseURL string) (string, error) {
+	clean, err := ValidateHTTPURL(raw)
+	if err != nil {
+		return "", err
+	}
+	baseRaw := strings.TrimSpace(allowedBaseURL)
+	if baseRaw == "" {
+		return "", errOriginNotConfigured
+	}
+	baseClean, err := ValidateHTTPURL(baseRaw)
+	if err != nil {
+		return "", errOriginNotConfigured
+	}
+	targetU, err := url.Parse(clean)
+	if err != nil {
+		return "", fmt.Errorf("invalid url: %w", err)
+	}
+	baseU, err := url.Parse(baseClean)
+	if err != nil {
+		return "", errOriginNotConfigured
+	}
+	ts, th, tp := normalizedOrigin(targetU)
+	bs, bh, bp := normalizedOrigin(baseU)
+	if ts != bs || th != bh || tp != bp {
+		return "", errOriginMismatch
+	}
+	return clean, nil
+}
+
 // OpenExternalURL validates rawURL and launches it using the OS default handler.
 func OpenExternalURL(rawURL string) error {
 	clean, err := ValidateExternalURL(rawURL)
@@ -375,6 +424,7 @@ func securityHeadersMiddleware() gin.HandlerFunc {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("X-Frame-Options", "DENY")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		c.Next()
 	}
 }
@@ -1374,16 +1424,28 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 				disposition = fmt.Sprintf("%s; filename=%q", dispType, fileID)
 			}
 
+			if stream.Size > maxProxyFileBytes {
+				c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+					"error":  fmt.Sprintf("file exceeds maximum proxy size of %d bytes", maxProxyFileBytes),
+					"detail": fmt.Sprintf("file exceeds maximum proxy size of %d bytes", maxProxyFileBytes),
+					"code":   "file_too_large",
+				})
+				return
+			}
+
 			c.Header("X-Content-Type-Options", "nosniff")
+			c.Header("Cross-Origin-Resource-Policy", "same-origin")
 			c.Header("Cache-Control", "private, max-age=300")
 			c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
 			c.Header("Content-Disposition", disposition)
 			c.Header("Content-Type", outContentType)
-			if stream.Size > 0 && stream.Size <= maxProxyFileBytes {
+			if stream.Size > 0 {
 				c.Header("Content-Length", strconv.FormatInt(stream.Size, 10))
 			}
 			c.Status(http.StatusOK)
-			_, _ = io.Copy(c.Writer, io.LimitReader(stream.Body, maxProxyFileBytes))
+			if _, copyErr := io.Copy(c.Writer, io.LimitReader(stream.Body, maxProxyFileBytes)); copyErr != nil {
+				log.Printf("[WARN] web: file proxy stream interrupted (%s): %s", fileID, mm.SanitizeSecret(copyErr.Error()))
+			}
 		}
 	}
 	api.GET("/files/:file_id", serveProxiedFile(false))
@@ -1624,16 +1686,40 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
 
-	// Reusable dedicated Mattermost window launcher for desktop mode
+	// Reusable dedicated Mattermost window launcher for desktop mode (scoped to configured Mattermost origin)
 	api.POST("/open-window", func(c *gin.Context) {
 		var payload openURLPayload
 		if decErr := decodeJSONBody(c.Request, &payload); decErr != nil {
 			writeDecodeError(c, decErr)
 			return
 		}
-		clean, valErr := ValidateHTTPURL(payload.URL)
+		allowedOrigin := ""
+		if cfg.Connections != nil {
+			allowedOrigin = cfg.Connections.Resolve(cfg.Env).MMURL
+		} else {
+			allowedOrigin = cfg.Env.MMURL
+		}
+		if strings.TrimSpace(allowedOrigin) == "" && cfg.Env.DemoMode {
+			allowedOrigin = "https://demo.mattermost.local"
+		}
+		clean, valErr := validateSameOriginHTTPURL(payload.URL, allowedOrigin)
 		if valErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"detail": valErr.Error()})
+			switch {
+			case errors.Is(valErr, errOriginMismatch):
+				c.JSON(http.StatusForbidden, gin.H{
+					"error":  valErr.Error(),
+					"detail": valErr.Error(),
+					"code":   "origin_mismatch",
+				})
+			case errors.Is(valErr, errOriginNotConfigured):
+				c.JSON(http.StatusConflict, gin.H{
+					"error":  valErr.Error(),
+					"detail": valErr.Error(),
+					"code":   "not_configured",
+				})
+			default:
+				c.JSON(http.StatusBadRequest, gin.H{"detail": valErr.Error()})
+			}
 			return
 		}
 		if openErr := openWindowFn(clean); openErr != nil {
