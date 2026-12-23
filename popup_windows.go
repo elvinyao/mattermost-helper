@@ -15,7 +15,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/wailsapp/go-webview2/pkg/webview2"
+	"github.com/wailsapp/go-webview2/pkg/combridge"
 	"github.com/wailsapp/go-webview2/webviewloader"
 	"golang.org/x/sys/windows"
 )
@@ -131,36 +131,31 @@ var (
 	enumMainWindowActive *enumMainWindowState
 )
 
-// popupCOMHost manages typed WebView2 COM interfaces directly via pkg/webview2 (never pkg/edge,
-// whose errorCallback calls os.Exit(1) on any COM error).
+// popupCOMHost manages WebView2 COM interfaces directly via combridge + webviewloader
+// (never pkg/webview2 which panics in init(), and never pkg/edge which calls os.Exit(1)).
 type popupCOMHost struct {
 	hwnd     windows.Handle
 	popup    *winWebViewPopup
 	initDone atomic.Bool
 	initErr  error
 
-	env        *webview2.ICoreWebView2Environment
-	controller *webview2.ICoreWebView2Controller
-	webview    *webview2.ICoreWebView2
+	env        *wv2Environment
+	controller *wv2Controller
+	webview    *wv2CoreWebView2
 
-	// Keep COM handler structs pinned for the lifetime of the host.
-	ctrlHandler    *webview2.ICoreWebView2CreateCoreWebView2ControllerCompletedHandler
-	accelHandler   *webview2.ICoreWebView2AcceleratorKeyPressedEventHandler
-	msgHandler     *webview2.ICoreWebView2WebMessageReceivedEventHandler
-	processHandler *webview2.ICoreWebView2ProcessFailedEventHandler
+	ctrlHandler    *combridge.ComObject[wv2ControllerCompletedHandler]
+	accelHandler   *combridge.ComObject[wv2AcceleratorKeyPressedHandler]
+	msgHandler     *combridge.ComObject[wv2WebMessageReceivedHandler]
+	processHandler *combridge.ComObject[wv2ProcessFailedHandler]
 
 	hasAccelToken   bool
-	accelToken      webview2.EventRegistrationToken
+	accelToken      int64
 	hasMsgToken     bool
-	msgToken        webview2.EventRegistrationToken
+	msgToken        int64
 	hasProcessToken bool
-	processToken    webview2.EventRegistrationToken
+	processToken    int64
 	closed          bool
 }
-
-func (h *popupCOMHost) QueryInterface(_, _ uintptr) uintptr { return 0 }
-func (h *popupCOMHost) AddRef() uintptr                     { return 1 }
-func (h *popupCOMHost) Release() uintptr                    { return 1 }
 
 func (h *popupCOMHost) markInitDone(err error) {
 	if h.initDone.CompareAndSwap(false, true) {
@@ -174,20 +169,20 @@ func (h *popupCOMHost) EnvironmentCompleted(errorCode webviewloader.HRESULT, cre
 		h.markInitDone(fmt.Errorf("create WebView2 environment failed: 0x%08x", uint32(errorCode)))
 		return 0
 	}
-	if h.closed {
+	if h.closed || h.ctrlHandler == nil {
 		return 0
 	}
-	env := (*webview2.ICoreWebView2Environment)(unsafe.Pointer(createdEnv))
+	env := (*wv2Environment)(unsafe.Pointer(createdEnv))
 	env.AddRef()
 	h.env = env
-	if err := env.CreateCoreWebView2Controller(webview2.HWND(h.hwnd), h.ctrlHandler); err != nil {
+	if err := env.CreateCoreWebView2Controller(h.hwnd, h.ctrlHandler.Ref()); err != nil {
 		h.markInitDone(fmt.Errorf("CreateCoreWebView2Controller failed: %w", err))
 	}
 	return 0
 }
 
-func (h *popupCOMHost) CreateCoreWebView2ControllerCompleted(res uintptr, ctrl *webview2.ICoreWebView2Controller) uintptr {
-	if int32(res) < 0 || ctrl == nil {
+func (h *popupCOMHost) CreateCoreWebView2ControllerCompleted(res int32, ctrl *wv2Controller) uintptr {
+	if res < 0 || ctrl == nil {
 		h.markInitDone(fmt.Errorf("create WebView2 controller failed: 0x%08x", uint32(res)))
 		return 0
 	}
@@ -198,33 +193,39 @@ func (h *popupCOMHost) CreateCoreWebView2ControllerCompleted(res uintptr, ctrl *
 	ctrl.AddRef()
 	h.controller = ctrl
 
+	// GetCoreWebView2 already AddRefs the returned COM out-parameter; do not AddRef again.
 	wv, err := ctrl.GetCoreWebView2()
 	if err != nil || wv == nil {
 		h.markInitDone(fmt.Errorf("GetCoreWebView2 failed: %w", err))
 		return 0
 	}
-	wv.AddRef()
 	h.webview = wv
 
-	if tok, err := ctrl.AddAcceleratorKeyPressed(h.accelHandler); err == nil {
-		h.accelToken = tok
-		h.hasAccelToken = true
-	} else {
-		log.Printf("[WARN] mattermost popup AddAcceleratorKeyPressed failed: %v", err)
+	if h.accelHandler != nil {
+		if tok, err := ctrl.AddAcceleratorKeyPressed(h.accelHandler.Ref()); err == nil {
+			h.accelToken = tok
+			h.hasAccelToken = true
+		} else {
+			log.Printf("[WARN] mattermost popup AddAcceleratorKeyPressed failed: %v", err)
+		}
 	}
-	if tok, err := wv.AddWebMessageReceived(h.msgHandler); err == nil {
-		h.msgToken = tok
-		h.hasMsgToken = true
-	} else {
-		log.Printf("[WARN] mattermost popup AddWebMessageReceived failed: %v", err)
+	if h.msgHandler != nil {
+		if tok, err := wv.AddWebMessageReceived(h.msgHandler.Ref()); err == nil {
+			h.msgToken = tok
+			h.hasMsgToken = true
+		} else {
+			log.Printf("[WARN] mattermost popup AddWebMessageReceived failed: %v", err)
+		}
 	}
-	if tok, err := wv.AddProcessFailed(h.processHandler); err == nil {
-		h.processToken = tok
-		h.hasProcessToken = true
-	} else {
-		log.Printf("[WARN] mattermost popup AddProcessFailed failed: %v", err)
+	if h.processHandler != nil {
+		if tok, err := wv.AddProcessFailed(h.processHandler.Ref()); err == nil {
+			h.processToken = tok
+			h.hasProcessToken = true
+		} else {
+			log.Printf("[WARN] mattermost popup AddProcessFailed failed: %v", err)
+		}
 	}
-	if err := wv.AddScriptToExecuteOnDocumentCreated(popupEscapeInitScript, nil); err != nil {
+	if err := wv.AddScriptToExecuteOnDocumentCreated(popupEscapeInitScript); err != nil {
 		log.Printf("[WARN] mattermost popup AddScriptToExecuteOnDocumentCreated failed: %v", err)
 	}
 
@@ -232,7 +233,7 @@ func (h *popupCOMHost) CreateCoreWebView2ControllerCompleted(res uintptr, ctrl *
 	return 0
 }
 
-func (h *popupCOMHost) AcceleratorKeyPressed(_ *webview2.ICoreWebView2Controller, args *webview2.ICoreWebView2AcceleratorKeyPressedEventArgs) uintptr {
+func (h *popupCOMHost) AcceleratorKeyPressed(_ *wv2Controller, args *wv2AcceleratorKeyPressedEventArgs) uintptr {
 	if h.closed || args == nil {
 		return 0
 	}
@@ -240,11 +241,10 @@ func (h *popupCOMHost) AcceleratorKeyPressed(_ *webview2.ICoreWebView2Controller
 	if err != nil {
 		return 0
 	}
-	if kind == webview2.COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
-		kind == webview2.COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
+	if kind == wv2KeyEventKindKeyDown || kind == wv2KeyEventKindSystemKeyDown {
 		vkey, vErr := args.GetVirtualKey()
 		status, sErr := args.GetPhysicalKeyStatus()
-		if vErr == nil && sErr == nil && !status.WasKeyDown && vkey == vkEscape {
+		if vErr == nil && sErr == nil && status.WasKeyDown == 0 && vkey == vkEscape {
 			_ = args.PutHandled(true)
 			_, _, _ = procPostMessageW.Call(uintptr(h.hwnd), wmMinimize, 0, 0)
 			return 0
@@ -253,7 +253,7 @@ func (h *popupCOMHost) AcceleratorKeyPressed(_ *webview2.ICoreWebView2Controller
 	return 0
 }
 
-func (h *popupCOMHost) WebMessageReceived(_ *webview2.ICoreWebView2, args *webview2.ICoreWebView2WebMessageReceivedEventArgs) uintptr {
+func (h *popupCOMHost) WebMessageReceived(_ *wv2CoreWebView2, args *wv2WebMessageReceivedEventArgs) uintptr {
 	if h.closed || args == nil {
 		return 0
 	}
@@ -264,7 +264,7 @@ func (h *popupCOMHost) WebMessageReceived(_ *webview2.ICoreWebView2, args *webvi
 	return 0
 }
 
-func (h *popupCOMHost) ProcessFailed(_ *webview2.ICoreWebView2, args *webview2.ICoreWebView2ProcessFailedEventArgs) uintptr {
+func (h *popupCOMHost) ProcessFailed(_ *wv2CoreWebView2, args *wv2ProcessFailedEventArgs) uintptr {
 	if h.closed || args == nil {
 		return 0
 	}
@@ -274,33 +274,13 @@ func (h *popupCOMHost) ProcessFailed(_ *webview2.ICoreWebView2, args *webview2.I
 		return 0
 	}
 	log.Printf("[WARN] mattermost popup webview2 process failed: kind=%d", kind)
-	if kind == webview2.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+	if kind == wv2ProcessFailedKindBrowserProcessExited {
 		h.popup.teardownWebViewOnUIThread()
 		if !h.popup.destroyed {
 			_, _, _ = procDestroyWindow.Call(uintptr(h.hwnd))
 		}
 	}
 	return 0
-}
-
-func putWebViewBounds(ctrl *webview2.ICoreWebView2Controller, r webview2.RECT) error {
-	if ctrl == nil {
-		return nil
-	}
-	if runtime.GOARCH == "arm64" {
-		// On Windows ARM64 ABI, 16-byte RECT is passed by value across two 64-bit registers.
-		words := (*[2]uintptr)(unsafe.Pointer(&r))
-		hr, _, _ := ctrl.Vtbl.PutBounds.Call(
-			uintptr(unsafe.Pointer(ctrl)),
-			words[0],
-			words[1],
-		)
-		if windows.Handle(hr) != windows.S_OK {
-			return windows.Errno(hr)
-		}
-		return nil
-	}
-	return ctrl.PutBounds(r)
 }
 
 func (h *popupCOMHost) Resize() {
@@ -312,13 +292,13 @@ func (h *popupCOMHost) Resize() {
 	if ret == 0 {
 		return
 	}
-	bounds := webview2.RECT{
+	bounds := wv2Rect{
 		Left:   cr.Left,
 		Top:    cr.Top,
 		Right:  cr.Right,
 		Bottom: cr.Bottom,
 	}
-	if err := putWebViewBounds(h.controller, bounds); err != nil {
+	if err := h.controller.PutBounds(bounds); err != nil {
 		log.Printf("[WARN] mattermost popup PutBounds failed: %v", err)
 	}
 }
@@ -338,7 +318,7 @@ func (h *popupCOMHost) CloseAndRelease() {
 			_ = h.webview.RemoveProcessFailed(h.processToken)
 			h.hasProcessToken = false
 		}
-		h.webview.Vtbl.CallRelease(unsafe.Pointer(h.webview))
+		h.webview.Release()
 		h.webview = nil
 	}
 	if h.controller != nil {
@@ -349,12 +329,28 @@ func (h *popupCOMHost) CloseAndRelease() {
 		if err := h.controller.Close(); err != nil {
 			log.Printf("[WARN] mattermost popup controller.Close failed: %v", err)
 		}
-		h.controller.Vtbl.CallRelease(unsafe.Pointer(h.controller))
+		h.controller.Release()
 		h.controller = nil
 	}
 	if h.env != nil {
-		h.env.Vtbl.CallRelease(unsafe.Pointer(h.env))
+		h.env.Release()
 		h.env = nil
+	}
+	if h.ctrlHandler != nil {
+		_ = h.ctrlHandler.Close()
+		h.ctrlHandler = nil
+	}
+	if h.accelHandler != nil {
+		_ = h.accelHandler.Close()
+		h.accelHandler = nil
+	}
+	if h.msgHandler != nil {
+		_ = h.msgHandler.Close()
+		h.msgHandler = nil
+	}
+	if h.processHandler != nil {
+		_ = h.processHandler.Close()
+		h.processHandler = nil
 	}
 }
 
@@ -551,7 +547,7 @@ func popupWndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintp
 			}
 		case wmSetFocus:
 			if p.embedded && p.host != nil && p.host.controller != nil {
-				_ = p.host.controller.MoveFocus(webview2.COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+				_ = p.host.controller.MoveFocus(wv2MoveFocusReasonProgrammatic)
 			}
 			return 0
 		case wmKeyDown:
@@ -682,10 +678,10 @@ func (p *winWebViewPopup) runWindowThread(sess *popupSession) {
 		hwnd:  hwnd,
 		popup: p,
 	}
-	host.ctrlHandler = webview2.NewICoreWebView2CreateCoreWebView2ControllerCompletedHandler(host)
-	host.accelHandler = webview2.NewICoreWebView2AcceleratorKeyPressedEventHandler(host)
-	host.msgHandler = webview2.NewICoreWebView2WebMessageReceivedEventHandler(host)
-	host.processHandler = webview2.NewICoreWebView2ProcessFailedEventHandler(host)
+	host.ctrlHandler = combridge.New[wv2ControllerCompletedHandler](host)
+	host.accelHandler = combridge.New[wv2AcceleratorKeyPressedHandler](host)
+	host.msgHandler = combridge.New[wv2WebMessageReceivedHandler](host)
+	host.processHandler = combridge.New[wv2ProcessFailedHandler](host)
 	p.host = host
 
 	if envErr := webviewloader.CreateCoreWebView2EnvironmentWithOptions(
@@ -885,7 +881,7 @@ func (p *winWebViewPopup) handleOpenURLOnUIThread(hwnd windows.Handle) {
 	if navErr := p.host.webview.Navigate(targetURL); navErr != nil {
 		log.Printf("[WARN] mattermost popup navigate failed: %v", navErr)
 	}
-	if err := p.host.controller.MoveFocus(webview2.COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); err != nil {
+	if err := p.host.controller.MoveFocus(wv2MoveFocusReasonProgrammatic); err != nil {
 		log.Printf("[WARN] mattermost popup focus failed: %v", err)
 	}
 }

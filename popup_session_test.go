@@ -2,7 +2,12 @@ package main
 
 import (
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -10,29 +15,143 @@ import (
 	"time"
 )
 
-// TestPopupWindowsNoEdgeOsExitOrRawVtableCast verifies Blocker #1's COM/crash fix:
-// popup_windows.go uses typed pkg/webview2 bindings directly (zero pkg/edge os.Exit(1) traps,
-// zero hardcoded raw COM vtable casts, and releases webview, controller, and environment).
-func TestPopupWindowsNoEdgeOsExitOrRawVtableCast(t *testing.T) {
-	raw, err := os.ReadFile("popup_windows.go")
-	if err != nil {
-		t.Fatalf("read popup_windows.go: %v", err)
-	}
-	src := string(raw)
-
-	if strings.Contains(src, "github.com/wailsapp/go-webview2/pkg/edge") {
-		t.Errorf("popup_windows.go must not import go-webview2/pkg/edge (its errorCallback calls os.Exit(1)); use pkg/webview2 directly")
-	}
-	if strings.Contains(src, "controllerVtblCloseIndex") || strings.Contains(src, "comControllerRaw") {
-		t.Errorf("popup_windows.go must not use hardcoded raw COM vtable casts; use typed webview2.ICoreWebView2Controller.Close()")
-	}
-	if !strings.Contains(src, "github.com/wailsapp/go-webview2/pkg/webview2") {
-		t.Errorf("popup_windows.go must use typed github.com/wailsapp/go-webview2/pkg/webview2 bindings")
-	}
-	for _, want := range []string{"h.controller.Close()", "h.webview.Vtbl.CallRelease", "h.controller.Vtbl.CallRelease", "h.env.Vtbl.CallRelease"} {
-		if !strings.Contains(src, want) {
-			t.Errorf("popup_windows.go missing typed COM cleanup %q", want)
+// TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks verifies that:
+//  1. Windows desktop binaries (amd64 & arm64) NEVER link github.com/wailsapp/go-webview2/pkg/webview2
+//     (whose package init() calls windows.NewCallback with 16-byte `string` args and panics before main(),
+//     and whose generated COM wrappers have fatal ABI bugs).
+//  2. popup_windows.go / popup_webview2_windows.go NEVER import pkg/edge (whose errorCallback calls os.Exit(1)).
+//  3. Every function passed to windows.NewCallback or combridge.RegisterVTable in our Windows files uses
+//     only <=8-byte scalar/pointer parameters (never string, slice, interface, or multi-word structs).
+func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
+	// 1. Real dependency-graph check for both Windows desktop targets.
+	for _, arch := range []string{"amd64", "arm64"} {
+		cmd := exec.Command("go", "list", "-tags", "desktop,production", "-deps", ".")
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=windows", "GOARCH="+arch)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go list -tags desktop,production -deps (windows/%s) failed: %v\n%s", arch, err, string(out))
 		}
+		for _, line := range strings.Split(string(out), "\n") {
+			pkg := strings.TrimSpace(line)
+			if pkg == "github.com/wailsapp/go-webview2/pkg/webview2" {
+				t.Errorf("windows/%s binary links broken package %s (panics in init() before main() on Windows)", arch, pkg)
+			}
+		}
+	}
+
+	// 2. AST audit of all *_windows.go files in package main.
+	winFiles, err := filepath.Glob("*_windows.go")
+	if err != nil || len(winFiles) == 0 {
+		t.Fatalf("glob *_windows.go: %v (files=%v)", err, winFiles)
+	}
+	fset := token.NewFileSet()
+	funcs := make(map[string]*ast.FuncDecl)
+	var parsedFiles []*ast.File
+
+	for _, name := range winFiles {
+		f, pErr := parser.ParseFile(fset, name, nil, 0)
+		if pErr != nil {
+			t.Fatalf("parse %s: %v", name, pErr)
+		}
+		parsedFiles = append(parsedFiles, f)
+
+		for _, imp := range f.Imports {
+			p := strings.Trim(imp.Path.Value, `"`)
+			if p == "github.com/wailsapp/go-webview2/pkg/webview2" {
+				t.Errorf("%s imports broken %s (init() panics on Windows)", name, p)
+			}
+			if p == "github.com/wailsapp/go-webview2/pkg/edge" {
+				t.Errorf("%s imports %s (its errorCallback calls os.Exit(1))", name, p)
+			}
+		}
+		for _, decl := range f.Decls {
+			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Recv == nil {
+				funcs[fd.Name.Name] = fd
+			}
+		}
+	}
+
+	isValidWinCallbackParam := func(expr ast.Expr) bool {
+		switch e := expr.(type) {
+		case *ast.StarExpr:
+			return true // pointer (8 bytes on 64-bit Windows)
+		case *ast.Ident:
+			switch e.Name {
+			case "uintptr", "int8", "uint8", "byte", "int16", "uint16", "int32", "uint32", "int64", "uint64", "int", "uint":
+				return true
+			default:
+				return false // rejects string, bool, multi-word structs, etc.
+			}
+		case *ast.SelectorExpr:
+			switch e.Sel.Name {
+			case "Handle", "HRESULT", "Pointer":
+				return true
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+
+	checkCallbackFn := func(callSite, fnName string) {
+		fd, ok := funcs[fnName]
+		if !ok {
+			t.Errorf("%s references unknown callback func %q", callSite, fnName)
+			return
+		}
+		if fd.Type.Params == nil {
+			return
+		}
+		for _, field := range fd.Type.Params.List {
+			if !isValidWinCallbackParam(field.Type) {
+				t.Errorf("%s callback %s has unsafe Windows callback parameter type %T (must be <=8-byte scalar/pointer, never string)", callSite, fnName, field.Type)
+			}
+		}
+	}
+
+	callbackCount := 0
+	for _, f := range parsedFiles {
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				// Handle generic calls like combridge.RegisterVTable[A, B](...)
+				if idx, ok2 := call.Fun.(*ast.IndexListExpr); ok2 {
+					sel, ok = idx.X.(*ast.SelectorExpr)
+				} else if idx1, ok2 := call.Fun.(*ast.IndexExpr); ok2 {
+					sel, ok = idx1.X.(*ast.SelectorExpr)
+				}
+			}
+			if !ok {
+				return true
+			}
+			pkgIdent, ok := sel.X.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if pkgIdent.Name == "windows" && sel.Sel.Name == "NewCallback" && len(call.Args) == 1 {
+				if id, ok := call.Args[0].(*ast.Ident); ok {
+					callbackCount++
+					checkCallbackFn("windows.NewCallback", id.Name)
+				}
+			}
+			if pkgIdent.Name == "combridge" && sel.Sel.Name == "RegisterVTable" && len(call.Args) >= 2 {
+				for _, arg := range call.Args[1:] {
+					if id, ok := arg.(*ast.Ident); ok {
+						callbackCount++
+						checkCallbackFn("combridge.RegisterVTable", id.Name)
+					}
+				}
+			}
+			return true
+		})
+	}
+	if callbackCount < 7 {
+		t.Errorf("expected >=7 verified Windows callbacks (3 WndProc/Enum + 4 WebView2 COM handlers), found %d", callbackCount)
 	}
 }
 
