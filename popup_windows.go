@@ -68,6 +68,9 @@ const (
 	wmInitDone    = wmApp + 4
 	sizeMinimized = 1
 
+	popupInitAbortTimerID uintptr = 2
+	popupInitAbortDelayMs uintptr = 2000
+
 	popupMinimizeMessage  = "mm_helper:minimize"
 	popupEscapeInitScript = `(function(){if(window.__mmHelperEscHooked){return;}window.__mmHelperEscHooked=true;window.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&!ev.isComposing&&ev.keyCode!==229&&!ev.ctrlKey&&!ev.altKey&&!ev.metaKey){try{if(window.chrome&&window.chrome.webview){window.chrome.webview.postMessage("mm_helper:minimize");}}catch(_){}}},true);})();`
 )
@@ -154,6 +157,7 @@ type popupCOMHost struct {
 	msgToken        int64
 	hasProcessToken bool
 	processToken    int64
+	aborting        bool
 	closed          bool
 }
 
@@ -165,11 +169,16 @@ func (h *popupCOMHost) markInitDone(err error) {
 }
 
 func (h *popupCOMHost) EnvironmentCompleted(errorCode webviewloader.HRESULT, createdEnv *webviewloader.ICoreWebView2Environment) webviewloader.HRESULT {
+	if h.closed || h.aborting {
+		h.markInitDone(errPopupClosed)
+		return 0
+	}
 	if int32(errorCode) < 0 || createdEnv == nil {
 		h.markInitDone(fmt.Errorf("create WebView2 environment failed: 0x%08x", uint32(errorCode)))
 		return 0
 	}
-	if h.closed || h.ctrlHandler == nil {
+	if h.ctrlHandler == nil {
+		h.markInitDone(errPopupClosed)
 		return 0
 	}
 	env := (*wv2Environment)(unsafe.Pointer(createdEnv))
@@ -182,12 +191,15 @@ func (h *popupCOMHost) EnvironmentCompleted(errorCode webviewloader.HRESULT, cre
 }
 
 func (h *popupCOMHost) CreateCoreWebView2ControllerCompleted(res int32, ctrl *wv2Controller) uintptr {
-	if res < 0 || ctrl == nil {
-		h.markInitDone(fmt.Errorf("create WebView2 controller failed: 0x%08x", uint32(res)))
+	if h.closed || h.aborting {
+		if ctrl != nil {
+			_ = ctrl.Close()
+		}
+		h.markInitDone(errPopupClosed)
 		return 0
 	}
-	if h.closed {
-		_ = ctrl.Close()
+	if res < 0 || ctrl == nil {
+		h.markInitDone(fmt.Errorf("create WebView2 controller failed: 0x%08x", uint32(res)))
 		return 0
 	}
 	ctrl.AddRef()
@@ -275,10 +287,8 @@ func (h *popupCOMHost) ProcessFailed(_ *wv2CoreWebView2, args *wv2ProcessFailedE
 	}
 	log.Printf("[WARN] mattermost popup webview2 process failed: kind=%d", kind)
 	if kind == wv2ProcessFailedKindBrowserProcessExited {
-		h.popup.teardownWebViewOnUIThread()
-		if !h.popup.destroyed {
-			_, _, _ = procDestroyWindow.Call(uintptr(h.hwnd))
-		}
+		// Defer COM teardown and window destruction off WebView2's re-entrant callback stack.
+		_, _, _ = procPostMessageW.Call(uintptr(h.hwnd), wmCloseApp, 0, 0)
 	}
 	return 0
 }
@@ -563,12 +573,29 @@ func popupWndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintp
 			p.handleOpenURLOnUIThread(hwnd)
 			return 0
 		case wmCloseApp:
+			// If async WebView2 initialization is still in flight, mark aborting and keep pumping
+			// STA messages briefly so in-flight COM callbacks drain cleanly before CoUninitialize.
+			if !p.embedded && p.host != nil && !p.host.initDone.Load() {
+				if !p.host.aborting {
+					p.host.aborting = true
+					_, _, _ = procSetTimer.Call(uintptr(hwnd), popupInitAbortTimerID, popupInitAbortDelayMs, 0)
+				}
+				return 0
+			}
 			p.teardownWebViewOnUIThread()
 			ret, _, _ := procDestroyWindow.Call(uintptr(hwnd))
 			if ret == 0 {
 				_, _, _ = procPostQuitMessage.Call(0)
 			}
 			return 0
+		case wmTimer:
+			if wParam == popupInitAbortTimerID {
+				_, _, _ = procKillTimer.Call(uintptr(hwnd), popupInitAbortTimerID)
+				if p.host != nil {
+					p.host.markInitDone(errPopupClosed)
+				}
+				return 0
+			}
 		case wmDestroy:
 			p.destroyed = true
 			p.teardownWebViewOnUIThread()
@@ -704,15 +731,16 @@ func (p *winWebViewPopup) runWindowThread(sess *popupSession) {
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
+	_, _, _ = procKillTimer.Call(uintptr(hwnd), popupInitAbortTimerID)
 
-	if host.initErr != nil || host.controller == nil || host.webview == nil || p.mgr.isClosed() || sess.closing.Load() {
+	if host.aborting || host.initErr != nil || host.controller == nil || host.webview == nil || p.mgr.isClosed() || sess.closing.Load() {
 		p.teardownWebViewOnUIThread()
 		if !p.destroyed {
 			_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 		}
 		var finalErr error
 		switch {
-		case p.mgr.isClosed() || sess.closing.Load():
+		case host.aborting || p.mgr.isClosed() || sess.closing.Load():
 			finalErr = errPopupClosed
 		case host.initErr != nil:
 			finalErr = host.initErr

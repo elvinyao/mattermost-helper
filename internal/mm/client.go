@@ -440,6 +440,11 @@ func NewClient(baseURL, token string, verifySSL bool, opts ...Option) (*Client, 
 		}
 		dlCopy := *c.httpClient
 		dlCopy.Timeout = 0
+		if tr, ok := dlCopy.Transport.(*http.Transport); ok && tr.ResponseHeaderTimeout == 0 {
+			trClone := tr.Clone()
+			trClone.ResponseHeaderTimeout = c.timeout
+			dlCopy.Transport = trClone
+		}
 		c.downloadClient = &dlCopy
 	}
 

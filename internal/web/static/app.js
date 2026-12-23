@@ -1740,13 +1740,14 @@
 
       const updatedPostId = (res && res.post_id) || postId;
       const resEmoji = normalizeEmojiShortcode((res && res.emoji_name) || emoji);
-      const serverReactions = Array.isArray(res && res.reactions) ? res.reactions : null;
+      const serverReactions =
+        res && res.reactions_known !== false && Array.isArray(res.reactions) ? res.reactions : null;
       appState.openMessages = appState.openMessages.map((m) => {
         if (!m || m.post_id !== updatedPostId) return m;
-        if (m.is_context && (!serverReactions || (serverReactions.length === 0 && add))) {
+        if (!serverReactions) {
           return { ...m, reactions: applyLocalReactionDelta(m.reactions, resEmoji, add) };
         }
-        return serverReactions ? { ...m, reactions: serverReactions } : m;
+        return { ...m, reactions: serverReactions };
       });
       if (res && res.counts) renderCounts(res.counts);
       if (res && res.item) {

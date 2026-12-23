@@ -59,8 +59,10 @@ func wv2Bool(b bool) uintptr {
 }
 
 func wv2HR(hr uintptr) error {
-	if windows.Handle(hr) != windows.S_OK {
-		return syscall.Errno(hr)
+	// COM HRESULT is a 32-bit signed integer; ignore upper 32 bits and check FAILED(hr).
+	code := uint32(hr)
+	if int32(code) < 0 {
+		return syscall.Errno(code)
 	}
 	return nil
 }

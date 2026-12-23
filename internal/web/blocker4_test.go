@@ -97,4 +97,73 @@ func TestOpenWindowScopedToConfiguredMattermostOrigin(t *testing.T) {
 	if rec.Code != http.StatusBadRequest && rec.Code != http.StatusConflict && rec.Code != http.StatusForbidden {
 		t.Fatalf("expected rejection when Mattermost URL is unconfigured, got %d", rec.Code)
 	}
+
+	// Demo mode must allow https://demo.mattermost.local EVEN WHEN .env / connection.json has a real MMURL.
+	teDemoWithEnv := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.Env.MMURL = "https://real-company.example.com"
+		cfg.Env.DemoMode = true
+	})
+	recDemo := doReq(t, teDemoWithEnv.handler, http.MethodPost, "/api/open-window", map[string]string{"url": "https://demo.mattermost.local/acme/pl/demo1"})
+	if recDemo.Code != http.StatusOK {
+		t.Fatalf("expected 200 in demo mode even with real MMURL in env, got %d (%s)", recDemo.Code, recDemo.Body.String())
+	}
+	recDemoOff := doReq(t, teDemoWithEnv.handler, http.MethodPost, "/api/open-window", map[string]string{"url": "https://real-company.example.com/acme/pl/other"})
+	if recDemoOff.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-demo origin in demo mode, got %d (%s)", recDemoOff.Code, recDemoOff.Body.String())
+	}
+}
+
+func TestFileProxyAbortsChunkedStreamExceedingLimit(t *testing.T) {
+	origLimit := maxProxyFileBytes
+	maxProxyFileBytes = 16
+	defer func() { maxProxyFileBytes = origLimit }()
+
+	te := setupTestRouter(t, nil)
+	const fileID = "filechunked000000000000001"
+	te.sync.proxyFileFn = func(_ context.Context, _ string, _ bool) (*FileStream, error) {
+		return &FileStream{
+			Body:        io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("A"), 32))),
+			ContentType: "application/octet-stream",
+			Filename:    "chunked.bin",
+			Size:        -1, // unknown/chunked Content-Length
+		}, nil
+	}
+
+	aborted := false
+	func() {
+		defer func() {
+			if rec := recover(); rec == http.ErrAbortHandler {
+				aborted = true
+			} else if rec != nil {
+				t.Fatalf("unexpected panic: %v", rec)
+			}
+		}()
+		_ = doReq(t, te.handler, http.MethodGet, "/api/files/"+fileID, nil)
+	}()
+	if !aborted {
+		t.Fatal("expected chunked stream exceeding maxProxyFileBytes to abort via http.ErrAbortHandler instead of returning truncated 200 OK")
+	}
+}
+
+func TestToggleReactionReportsReactionsKnownFalseWhenNil(t *testing.T) {
+	te := setupTestRouter(t, nil)
+	te.sync.reactionFn = func(_ context.Context, _, postID, emoji string, add bool) (*ReactionResult, error) {
+		return &ReactionResult{
+			PostID:    postID,
+			EmojiName: emoji,
+			Added:     add,
+			Reactions: nil, // unknown (e.g. demo context post or GetReactions error)
+		}, nil
+	}
+	rec := doReq(t, te.handler, http.MethodPost, "/api/items/dm:ch-alice/reactions", map[string]any{
+		"post_id": "demo-ctx-before-1",
+		"emoji":   "+1",
+		"action":  "remove",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"reactions_known":false`)) {
+		t.Fatalf("expected reactions_known:false when res.Reactions==nil, got %s", rec.Body.String())
+	}
 }

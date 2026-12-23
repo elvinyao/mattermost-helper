@@ -36,10 +36,11 @@ const (
 	maxReplyRunes       = 16000
 	maxBulkRestoreItems = 500
 	maxBackfillHours    = 720
-	maxProxyFileBytes   = 50 << 20 // 50 MiB
 )
 
 var (
+	// maxProxyFileBytes caps streamed attachment responses at 50 MiB (var for tests).
+	maxProxyFileBytes int64 = 50 << 20
 	// ErrNotFound maps to HTTP 404 in item action endpoints.
 	ErrNotFound = syncmgr.ErrNotFound
 	// ErrNotConnected maps to HTTP 409 in item action endpoints.
@@ -686,7 +687,18 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery(), securityHeadersMiddleware())
+	r.Use(func(c *gin.Context) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				if rec == http.ErrAbortHandler {
+					panic(http.ErrAbortHandler)
+				}
+				log.Printf("[ERROR] web: panic recovered on %s %s: %v", c.Request.Method, c.Request.URL.Path, rec)
+				c.AbortWithStatus(http.StatusInternalServerError)
+			}
+		}()
+		c.Next()
+	}, securityHeadersMiddleware())
 
 	// Embedded Web UI
 	serveIndex := func(c *gin.Context) {
@@ -1345,6 +1357,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			matchedAction = res.MatchedAction
 			matchedToken = res.MatchedToken
 		}
+		reactionsKnown := res != nil && res.Reactions != nil
 		if reactions == nil {
 			reactions = []store.MessageReaction{}
 		}
@@ -1355,14 +1368,15 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			"unit_key": unitKey,
 		})
 		c.JSON(http.StatusOK, gin.H{
-			"item":           item,
-			"post_id":        resPostID,
-			"emoji_name":     resEmoji,
-			"added":          added,
-			"reactions":      reactions,
-			"matched_action": matchedAction,
-			"matched_token":  matchedToken,
-			"counts":         counts,
+			"item":            item,
+			"post_id":         resPostID,
+			"emoji_name":      resEmoji,
+			"added":           added,
+			"reactions":       reactions,
+			"reactions_known": reactionsKnown,
+			"matched_action":  matchedAction,
+			"matched_token":   matchedToken,
+			"counts":          counts,
 		})
 	})
 
@@ -1443,8 +1457,19 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 				c.Header("Content-Length", strconv.FormatInt(stream.Size, 10))
 			}
 			c.Status(http.StatusOK)
-			if _, copyErr := io.Copy(c.Writer, io.LimitReader(stream.Body, maxProxyFileBytes)); copyErr != nil {
+			written, copyErr := io.Copy(c.Writer, io.LimitReader(stream.Body, maxProxyFileBytes))
+			if copyErr != nil {
 				log.Printf("[WARN] web: file proxy stream interrupted (%s): %s", fileID, mm.SanitizeSecret(copyErr.Error()))
+				return
+			}
+			// For unknown/chunked upstream sizes, probe 1 extra byte so oversized files abort
+			// instead of delivering a silently truncated 200 OK body.
+			if stream.Size <= 0 && written == maxProxyFileBytes {
+				var extra [1]byte
+				if n, _ := stream.Body.Read(extra[:]); n > 0 {
+					log.Printf("[WARN] web: chunked file proxy exceeded %d bytes (%s); aborting stream", maxProxyFileBytes, fileID)
+					panic(http.ErrAbortHandler)
+				}
 			}
 		}
 	}
@@ -1694,13 +1719,12 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			return
 		}
 		allowedOrigin := ""
-		if cfg.Connections != nil {
+		if cfg.Env.DemoMode {
+			allowedOrigin = "https://demo.mattermost.local"
+		} else if cfg.Connections != nil {
 			allowedOrigin = cfg.Connections.Resolve(cfg.Env).MMURL
 		} else {
 			allowedOrigin = cfg.Env.MMURL
-		}
-		if strings.TrimSpace(allowedOrigin) == "" && cfg.Env.DemoMode {
-			allowedOrigin = "https://demo.mattermost.local"
 		}
 		clean, valErr := validateSameOriginHTTPURL(payload.URL, allowedOrigin)
 		if valErr != nil {

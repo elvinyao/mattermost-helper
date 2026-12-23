@@ -20,6 +20,8 @@ func TestNotifyWindowsCleansUpTransientTrayIcon(t *testing.T) {
 		"wmTimer",
 		"SetTimer",
 		"KillTimer",
+		"nisHidden",
+		"hideIcon:",
 		"n.lifecycle.HandleCallback",
 		"n.lifecycle.HandleCleanupTimer",
 	} {
@@ -40,12 +42,15 @@ func TestNotifyWindowsCleansUpTransientTrayIcon(t *testing.T) {
 	}
 }
 
-func TestNotifyIconLifecycleRemovesTransientIcon(t *testing.T) {
-	var adds, mods, deletes, resets, cancels, clicks int
+func TestNotifyIconLifecycleHidesTransientIconAndPreservesActionCenter(t *testing.T) {
+	var adds, mods, hides, deletes, resets, cancels, clicks int
+	addOK := true
+	modOK := true
 	lc := &notifyIconLifecycle{
 		actions: notifyIconActions{
-			addIcon:     func() bool { adds++; return true },
-			modifyIcon:  func() bool { mods++; return true },
+			addIcon:     func() bool { adds++; return addOK },
+			modifyIcon:  func() bool { mods++; return modOK },
+			hideIcon:    func() { hides++ },
 			deleteIcon:  func() { deletes++ },
 			resetTimer:  func() { resets++ },
 			cancelTimer: func() { cancels++ },
@@ -53,7 +58,7 @@ func TestNotifyIconLifecycleRemovesTransientIcon(t *testing.T) {
 		},
 	}
 
-	// 1. Show balloon -> adds icon & arms cleanup timer; second rapid balloon modifies & resets timer.
+	// 1. Show balloon -> adds icon & arms timer; second rapid balloon modifies & resets timer.
 	lc.Show()
 	if !lc.iconAdded || adds != 1 || resets != 1 {
 		t.Fatalf("after Show #1: added=%v adds=%d resets=%d", lc.iconAdded, adds, resets)
@@ -63,42 +68,58 @@ func TestNotifyIconLifecycleRemovesTransientIcon(t *testing.T) {
 		t.Fatalf("after Show #2: added=%v adds=%d mods=%d resets=%d", lc.iconAdded, adds, mods, resets)
 	}
 
-	// 2. Balloon timeout removes icon immediately and cancels timer.
+	// 2. Balloon timeout hides icon via NIS_HIDDEN (keeping Action Center toast intact; NO NIM_DELETE!).
 	if !lc.HandleCallback(ninBalloonTimeout) {
 		t.Fatal("expected ninBalloonTimeout to be handled")
 	}
-	if lc.iconAdded || deletes != 1 || cancels != 1 {
-		t.Fatalf("after timeout: added=%v deletes=%d cancels=%d", lc.iconAdded, deletes, cancels)
+	if !lc.iconAdded || hides != 1 || deletes != 0 || cancels != 1 {
+		t.Fatalf("after timeout: added=%v hides=%d deletes=%d cancels=%d", lc.iconAdded, hides, deletes, cancels)
 	}
 
-	// 3. Click fires callback AND removes icon immediately.
+	// 3. Subsequent Show un-hides via modifyIcon (no duplicate NIM_ADD) and click fires callback + hides.
 	lc.Show()
+	if adds != 1 || mods != 2 {
+		t.Fatalf("expected Show after hide to reuse icon via modifyIcon: adds=%d mods=%d", adds, mods)
+	}
 	if !lc.HandleCallback(ninBalloonUserClick) {
 		t.Fatal("expected ninBalloonUserClick to be handled")
 	}
-	if clicks != 1 || lc.iconAdded || deletes != 2 {
-		t.Fatalf("after click: clicks=%d added=%v deletes=%d", clicks, lc.iconAdded, deletes)
+	if clicks != 1 || hides != 2 || deletes != 0 {
+		t.Fatalf("after click: clicks=%d hides=%d deletes=%d", clicks, hides, deletes)
 	}
 
-	// 4. Balloon hide removes icon immediately.
+	// 4. Balloon hide & fallback timer both hide icon without purging Action Center.
 	lc.Show()
-	if !lc.HandleCallback(ninBalloonHide) {
-		t.Fatal("expected ninBalloonHide to be handled")
+	if !lc.HandleCallback(ninBalloonHide) || hides != 3 || deletes != 0 {
+		t.Fatalf("after hide: hides=%d deletes=%d", hides, deletes)
 	}
-	if lc.iconAdded || deletes != 3 {
-		t.Fatalf("after hide: added=%v deletes=%d", lc.iconAdded, deletes)
-	}
-
-	// 5. Fallback cleanup timer removes icon even if Explorer never sent a NIN_BALLOON* callback.
 	lc.Show()
 	lc.HandleCleanupTimer()
-	if lc.iconAdded || deletes != 4 {
-		t.Fatalf("after fallback timer: added=%v deletes=%d", lc.iconAdded, deletes)
+	if hides != 4 || deletes != 0 {
+		t.Fatalf("after fallback timer: hides=%d deletes=%d", hides, deletes)
 	}
 
-	// 6. Repeated Cleanup is idempotent (no duplicate NIM_DELETE).
+	// 5. If both modifyIcon and fallback addIcon fail (e.g. Explorer down), iconAdded resets to false.
+	modOK = false
+	addOK = false
+	lc.Show()
+	if lc.iconAdded {
+		t.Fatal("expected iconAdded == false when both modifyIcon and fallback addIcon fail")
+	}
+
+	// 6. Re-add succeeds once Explorer recovers, and Cleanup() runs NIM_DELETE exactly once on shutdown.
+	addOK = true
+	modOK = true
+	lc.Show()
+	if !lc.iconAdded {
+		t.Fatal("expected iconAdded == true after recovery")
+	}
 	lc.Cleanup()
-	if deletes != 4 {
+	if lc.iconAdded || deletes != 1 {
+		t.Fatalf("after shutdown Cleanup: added=%v deletes=%d", lc.iconAdded, deletes)
+	}
+	lc.Cleanup()
+	if deletes != 1 {
 		t.Fatalf("idempotent Cleanup called deleteIcon again: deletes=%d", deletes)
 	}
 }

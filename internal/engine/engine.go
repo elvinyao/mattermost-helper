@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,11 +27,12 @@ const (
 )
 
 var (
-	fencedCodeRe       = regexp.MustCompile("(?s)```.*?```|~~~.*?~~~")
-	inlineCodeRe       = regexp.MustCompile("`[^`\\n]+`")
-	quoteLineRe        = regexp.MustCompile(`(?m)^[ \t\r\f\v]*>.*$`)
-	broadcastTokenRe   = regexp.MustCompile(`(?i)(?:@(?:all|channel|here)|<!(?:all|channel|here|everyone)(?:\|[^>\r\n]+)?>)`)
-	asciiKeywordRe     = regexp.MustCompile(`^[A-Za-z0-9_.\-]+$`)
+	fencedCodeRe          = regexp.MustCompile("(?s)```.*?```|~~~.*?~~~")
+	inlineCodeRe          = regexp.MustCompile("`[^`\\n]+`")
+	quoteLineRe           = regexp.MustCompile(`(?m)^[ \t\r\f\v]*>.*$`)
+	broadcastTokenRe      = regexp.MustCompile(`(?i)@(?:all|channel|here)`)
+	slackBroadcastTokenRe = regexp.MustCompile(`(?i)<!(?:all|channel|here|everyone)(?:\|[^>\r\n]+)?>`)
+	asciiKeywordRe        = regexp.MustCompile(`^[A-Za-z0-9_.\-]+$`)
 	politeInnerPunctRe = regexp.MustCompile(`[\s.,!?;:~'"()\[\]{}<>。，！？；：～、（）【】《》「」『』\-/]+`)
 
 	emojiUnicodeSymbols = map[string][]string{
@@ -226,6 +228,11 @@ func makePostPreview(text string, files []store.FileAttachment, fileIDs []string
 	return ""
 }
 
+// MakePostPreview formats a single-line truncated inbox preview from message text or file attachments.
+func MakePostPreview(text string, files []store.FileAttachment, fileIDs []string) string {
+	return makePostPreview(text, files, fileIDs, defaultPreviewLimit)
+}
+
 func (e *ActionEngine) postFilesAndReactions(post *model.Post) ([]store.FileAttachment, []store.MessageReaction) {
 	if post == nil || post.Metadata == nil {
 		return nil, nil
@@ -269,9 +276,18 @@ func senderDisplayName(sender *Sender, fallbackID string) string {
 }
 
 // IsIgnoredPostType reports whether a Mattermost post type should be skipped as a
-// system-generated message (preserving normal posts, slack_attachment webhooks, and custom_* plugins).
+// system-generated or ephemeral message (preserving normal posts, slack_attachment webhooks, and custom_* plugins).
 func IsIgnoredPostType(postType string) bool {
-	return model.IsSystemMessagePostType(strings.TrimSpace(postType))
+	t := strings.TrimSpace(postType)
+	if model.IsSystemMessagePostType(t) {
+		return true
+	}
+	switch t {
+	case model.PostTypeAddBotTeamsChannels, model.PostTypeBurnOnRead:
+		return true
+	default:
+		return false
+	}
 }
 
 // IsFromWebhook reports whether post props indicate an incoming webhook message.
@@ -303,6 +319,29 @@ func WebhookOverrideUsername(props map[string]any) string {
 	return override
 }
 
+func formatAttachmentScalar(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(x)
+	case json.Number:
+		return strings.TrimSpace(x.String())
+	case bool:
+		return strconv.FormatBool(x)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	default:
+		return ""
+	}
+}
+
 func extractAttachmentText(props map[string]any, forDisplay bool) string {
 	if len(props) == 0 {
 		return ""
@@ -314,17 +353,13 @@ func extractAttachmentText(props map[string]any, forDisplay bool) string {
 
 	var parts []string
 	appendPart := func(dst *[]string, v any) {
-		if s, ok := v.(string); ok {
-			if trimmed := strings.TrimSpace(s); trimmed != "" {
-				*dst = append(*dst, trimmed)
-			}
+		if trimmed := formatAttachmentScalar(v); trimmed != "" {
+			*dst = append(*dst, trimmed)
 		}
 	}
 	appendField := func(dst *[]string, titleAny, valueAny any) {
-		title, _ := titleAny.(string)
-		val, _ := valueAny.(string)
-		title = strings.TrimSpace(title)
-		val = strings.TrimSpace(val)
+		title := formatAttachmentScalar(titleAny)
+		val := formatAttachmentScalar(valueAny)
 		switch {
 		case title != "" && val != "":
 			*dst = append(*dst, title+": "+val)
@@ -380,6 +415,10 @@ func extractAttachmentText(props map[string]any, forDisplay bool) string {
 			for _, f := range fields {
 				appendField(&attParts, f["title"], f["value"])
 			}
+		case []model.StringInterface:
+			for _, f := range fields {
+				appendField(&attParts, f["title"], f["value"])
+			}
 		case []*model.MessageAttachmentField:
 			for _, f := range fields {
 				if f != nil {
@@ -407,6 +446,10 @@ func extractAttachmentText(props map[string]any, forDisplay bool) string {
 			addAttachment(&atts[i])
 		}
 	case []map[string]any:
+		for _, m := range atts {
+			addMap(m)
+		}
+	case []model.StringInterface:
 		for _, m := range atts {
 			addMap(m)
 		}
@@ -640,8 +683,11 @@ func asciiWordBoundaryCheck(text string, start, end int) bool {
 	return true
 }
 
-func matchesBroadcast(text string) bool {
-	return findWithBoundary(text, broadcastTokenRe, mentionBoundaryCheck)
+func matchesBroadcast(text string, allowSlackSyntax bool) bool {
+	if findWithBoundary(text, broadcastTokenRe, mentionBoundaryCheck) {
+		return true
+	}
+	return allowSlackSyntax && slackBroadcastTokenRe.MatchString(text)
 }
 
 func isASCII(s string) bool {
@@ -1069,7 +1115,11 @@ func (e *ActionEngine) processPost(
 	// Branch A: My own message -> track thread + unified reply rules (or auto-resolve reply).
 	// Incoming webhooks created by my account carry my user_id + props.from_webhook=true and
 	// must flow into Branch B as incoming notifications rather than self-replies.
+	// Plugin/custom posts emitted under my user_id (non-empty post.Type) must not auto-close items.
 	if userID == e.meUserID && !fromWebhook {
+		if strings.TrimSpace(post.Type) != "" {
+			return nil, nil
+		}
 		trackedRoot := rootID
 		if trackedRoot == "" {
 			trackedRoot = postID
@@ -1108,7 +1158,7 @@ func (e *ActionEngine) processPost(
 		}
 
 		settings := e.settingsStore.Load()
-		matchedRule, _, ruleMatched := MatchReplyRule(text, settings.EmojiRules)
+		matchedRule, _, ruleMatched := MatchReplyRule(rawMessage, settings.EmojiRules)
 		if ruleMatched {
 			action := strings.ToLower(strings.TrimSpace(matchedRule.Action))
 			now := nowMs()
@@ -1285,7 +1335,8 @@ func (e *ActionEngine) processPost(
 	}
 
 	// Muted users suppress 1:1 DMs only; channel direct @mentions remain captured.
-	if channelType == "D" && len(mutedUsers) > 0 {
+	// Do not apply the human creator's muted_users entry to incoming webhooks.
+	if channelType == "D" && len(mutedUsers) > 0 && !fromWebhook {
 		normSenderUser := strings.ToLower(strings.TrimLeft(strings.TrimSpace(senderUsername), "@"))
 		normUserID := strings.ToLower(strings.TrimSpace(userID))
 		normSenderID := strings.ToLower(strings.TrimSpace(sender.ID))
@@ -1302,9 +1353,18 @@ func (e *ActionEngine) processPost(
 		}
 	}
 
-	_, vipByUser := vipUsers[strings.ToLower(senderUsername)]
-	_, vipByID := vipUsers[strings.ToLower(userID)]
-	isVIPSender := vipByUser || vipByID
+	// Incoming webhooks carry the human creator's user_id; do NOT inherit the creator's VIP status.
+	// Match vip_users against the webhook's override/display name instead.
+	var isVIPSender bool
+	if fromWebhook {
+		if whName := strings.ToLower(strings.TrimLeft(strings.TrimSpace(WebhookOverrideUsername(post.Props)), "@")); whName != "" {
+			_, isVIPSender = vipUsers[whName]
+		}
+	} else {
+		_, vipByUser := vipUsers[strings.ToLower(senderUsername)]
+		_, vipByID := vipUsers[strings.ToLower(userID)]
+		isVIPSender = vipByUser || vipByID
+	}
 
 	isVIPChannel := false
 	isMutedChannel := false
@@ -1321,20 +1381,29 @@ func (e *ActionEngine) processPost(
 		}
 	}
 
-	stripFn := StripCodeAndQuotes
-	if fromWebhook {
-		stripFn = StripCodeOnly
-	}
-	cleaned := stripFn(rawMessage)
+	isBot := fromBot || fromWebhook || sender.IsBot
 	attachmentText := extractAttachmentText(post.Props, false)
-	cleanedAttachment := stripFn(attachmentText)
-	hasBroadcast := matchesBroadcast(cleaned) || matchesBroadcast(cleanedAttachment)
-	rawHadBroadcast := matchesBroadcast(rawMessage) || matchesBroadcast(attachmentText)
-	hasExplicitMention := e.matchesExplicitUsername(cleaned) || e.matchesExplicitUsername(cleanedAttachment)
+
+	// Broadcast detection allows ">" blockquotes for webhooks (alert callouts) and self-delimited
+	// Slack <!channel>/<!here>/<!everyone> tokens for bots/webhooks or attachment payloads.
+	broadcastStrip := StripCodeAndQuotes
+	if fromWebhook {
+		broadcastStrip = StripCodeOnly
+	}
+	cleanedForBroadcast := broadcastStrip(rawMessage)
+	cleanedAttForBroadcast := broadcastStrip(attachmentText)
+	hasBroadcast := matchesBroadcast(cleanedForBroadcast, isBot) || matchesBroadcast(cleanedAttForBroadcast, true)
+	rawHadBroadcast := matchesBroadcast(rawMessage, isBot) || matchesBroadcast(attachmentText, true)
+
+	// Direct @mention / keyword detection ALWAYS strips code AND ">" quotes on both message and
+	// attachments so quoted comments (e.g. GitHub/Jira webhook echoing "> @me") never bypass ignore_bots.
+	cleanedForMention := StripCodeAndQuotes(rawMessage)
+	cleanedAttForMention := StripCodeAndQuotes(attachmentText)
+	hasExplicitMention := e.matchesExplicitUsername(cleanedForMention) || e.matchesExplicitUsername(cleanedAttForMention)
 	rawHadExplicitMention := e.matchesExplicitUsername(rawMessage) || e.matchesExplicitUsername(attachmentText)
 	hasDirectTextMention := hasExplicitMention ||
-		e.matchesKeywordOrFirstName(cleaned, settings.Keywords) ||
-		e.matchesKeywordOrFirstName(cleanedAttachment, settings.Keywords)
+		e.matchesKeywordOrFirstName(cleanedForMention, settings.Keywords) ||
+		e.matchesKeywordOrFirstName(cleanedAttForMention, settings.Keywords)
 	rawHadDirectMention := rawHadExplicitMention ||
 		e.matchesKeywordOrFirstName(rawMessage, settings.Keywords) ||
 		e.matchesKeywordOrFirstName(attachmentText, settings.Keywords)
@@ -1349,7 +1418,6 @@ func (e *ActionEngine) processPost(
 		!rawHadBroadcast &&
 		!rawHadDirectMention)
 
-	isBot := fromBot || fromWebhook || sender.IsBot
 	if isBot && settings.IgnoreBots && !hasExplicitMention && !isVIPChannel {
 		return nil, nil
 	}
@@ -1388,7 +1456,7 @@ func (e *ActionEngine) processPost(
 			if err := e.db.TouchTrackedThread(rootID, channelID, 0, createAt); err != nil {
 				return nil, err
 			}
-			if isPoliteClosing(text, settings.PoliteClosings) && (existing == nil || existing.State != "reply") {
+			if isPoliteClosing(rawMessage, settings.PoliteClosings) && (existing == nil || existing.State != "reply") {
 				if existing != nil {
 					if err := e.db.AddMessage(store.Message{
 						PostID:     postID,

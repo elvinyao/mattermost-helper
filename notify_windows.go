@@ -35,7 +35,10 @@ const (
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
+	nifState   = 0x00000008
 	nifInfo    = 0x00000010
+
+	nisHidden = 0x00000001
 
 	niifUser      = 0x00000004
 	niifLargeIcon = 0x00000020
@@ -402,15 +405,30 @@ func (n *windowsNotifier) showBalloonOnUIThread(hwnd windows.Handle, title, body
 	n.lifecycle.actions = notifyIconActions{
 		addIcon: func() bool {
 			addNID := nid
-			addNID.UFlags = nifMessage | nifIcon | nifTip | nifInfo
+			addNID.UFlags = nifMessage | nifIcon | nifTip | nifState | nifInfo
+			addNID.DwState = 0
+			addNID.DwStateMask = nisHidden
 			res, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&addNID)))
 			return res != 0
 		},
 		modifyIcon: func() bool {
 			modNID := nid
-			modNID.UFlags = nifInfo | nifIcon | nifMessage
+			modNID.UFlags = nifInfo | nifIcon | nifMessage | nifState
+			modNID.DwState = 0
+			modNID.DwStateMask = nisHidden
 			res, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&modNID)))
 			return res != 0
+		},
+		hideIcon: func() {
+			hideNID := notifyIconDataW{
+				CbSize:      uint32(unsafe.Sizeof(notifyIconDataW{})),
+				HWnd:        hwnd,
+				UID:         winNotifyUID,
+				UFlags:      nifState,
+				DwState:     nisHidden,
+				DwStateMask: nisHidden,
+			}
+			_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&hideNID)))
 		},
 		deleteIcon: func() {
 			delNID := notifyIconDataW{

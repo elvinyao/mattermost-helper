@@ -193,3 +193,172 @@ func TestWebhookSlackAttachmentAndCustomTypeCapturedWhenIgnoreBotsOff(t *testing
 		t.Fatalf("muted channel must still block slack_attachment webhook, got %+v err=%v", got, err)
 	}
 }
+
+func TestWebhookReviewRegressions(t *testing.T) {
+	db, ss, eng := setupEngineEnv(t)
+
+	s := ss.Load()
+	s.IgnoreBots = false
+	s.VIPUsers = []string{"boss", "PagerDutyVIP"}
+	s.MutedUsers = []string{"muted-admin"}
+	if _, err := ss.Save(s); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	chNormal := &store.Channel{ID: "ch-ci", TeamID: "t-1", TeamName: "acme", Type: "O", Name: "ci-builds", DisplayName: "CI Builds"}
+	boss := Sender{ID: "u-boss", Username: "boss", DisplayName: "Boss"}
+
+	// 1. Webhook created by a VIP human ("boss") must NOT inherit boss's VIP status (stays fyi/normal).
+	bossCreatedWH := makePost("p-wh-boss-creator", "@all build #42 passed", func(p *model.Post) {
+		p.UserId = boss.ID
+		p.ChannelId = chNormal.ID
+		p.CreateAt = 1000
+		p.Props = model.StringInterface{
+			"from_webhook":      "true",
+			"override_username": "CI-Bot",
+		}
+	})
+	it, err := eng.ProcessPost(bossCreatedWH, chNormal, boss, []string{testMeID}, false)
+	if err != nil || it == nil || it.State != "fyi" || it.Priority != "normal" {
+		t.Fatalf("webhook created by VIP user must NOT inherit VIP status: got %+v err=%v", it, err)
+	}
+
+	// 2. Webhook whose own override_username matches vip_users ("PagerDutyVIP") DOES escalate to reply/high.
+	vipNamedWH := makePost("p-wh-vip-name", "@all DB down", func(p *model.Post) {
+		p.ChannelId = chNormal.ID
+		p.CreateAt = 1100
+		p.Props = model.StringInterface{
+			"from_webhook":      "true",
+			"override_username": "PagerDutyVIP",
+		}
+	})
+	it, err = eng.ProcessPost(vipNamedWH, chNormal, aliceSender(), []string{testMeID}, false)
+	if err != nil || it == nil || it.State != "reply" || it.Priority != "high" {
+		t.Fatalf("webhook matching override_username in vip_users should escalate: got %+v err=%v", it, err)
+	}
+
+	// 3. Non-system_* Mattermost special post types (add_bot_teams_channels, burn_on_read) are ignored.
+	for _, pt := range []string{model.PostTypeAddBotTeamsChannels, model.PostTypeBurnOnRead} {
+		p := makePost("p-ign-"+pt, "@elvin @all secret", func(p *model.Post) {
+			p.Type = pt
+			p.ChannelId = chNormal.ID
+			p.CreateAt = 1200
+		})
+		if got, err := eng.ProcessPost(p, chNormal, aliceSender(), []string{testMeID}, false); err != nil || got != nil {
+			t.Fatalf("post type %q must be ignored, got %+v err=%v", pt, got, err)
+		}
+	}
+
+	// 4. Plugin custom_* post under my user_id must NOT auto-close an open reply item or trigger MatchReplyRule.
+	openPost := makePost("p-open-root", "@elvin please check", func(p *model.Post) {
+		p.ChannelId = chNormal.ID
+		p.CreateAt = 1300
+	})
+	openItem, err := eng.ProcessPost(openPost, chNormal, aliceSender(), []string{testMeID}, false)
+	if err != nil || openItem == nil || openItem.State != "reply" {
+		t.Fatalf("setup open item failed: %+v err=%v", openItem, err)
+	}
+	myPluginPost := makePost("p-my-plugin", "確認します plugin card", func(p *model.Post) {
+		p.UserId = testMeID
+		p.Type = "custom_jira_card"
+		p.ChannelId = chNormal.ID
+		p.RootId = openPost.Id
+		p.CreateAt = 1400
+	})
+	if got, err := eng.ProcessPost(myPluginPost, chNormal, Sender{ID: testMeID, Username: "elvin"}, nil, false); err != nil || got != nil {
+		t.Fatalf("my custom_* plugin post must not alter open item, got %+v err=%v", got, err)
+	}
+	afterPlugin, _ := db.GetItem(openItem.UnitKey)
+	if afterPlugin == nil || afterPlugin.State != "reply" {
+		t.Fatalf("open item must remain in reply after custom_* plugin post, got %+v", afterPlugin)
+	}
+
+	// 5. MatchReplyRule and isPoliteClosing must inspect rawMessage only, NOT link-unfurl/plugin attachments.
+	myPlainReplyWithCard := makePost("p-my-reply-card", "Done, fixed in prod.", func(p *model.Post) {
+		p.UserId = testMeID
+		p.ChannelId = chNormal.ID
+		p.RootId = openPost.Id
+		p.CreateAt = 1500
+		p.Props = model.StringInterface{
+			"attachments": []model.StringInterface{
+				{"title": "Jira-123", "text": "確認します / お願いします"},
+			},
+		}
+	})
+	resolved, err := eng.ProcessPost(myPlainReplyWithCard, chNormal, Sender{ID: testMeID, Username: "elvin"}, nil, false)
+	if err != nil || resolved == nil || resolved.State != "done" {
+		t.Fatalf("attachment text on my reply must NOT trigger MatchReplyRule (want auto-resolved done), got %+v err=%v", resolved, err)
+	}
+	politeWithCard := makePost("p-polite-card", "了解", func(p *model.Post) {
+		p.ChannelId = chNormal.ID
+		p.RootId = openPost.Id
+		p.CreateAt = 1600
+		p.Props = model.StringInterface{
+			"attachments": []model.StringInterface{
+				{"title": "Status", "fields": []model.StringInterface{{"title": "Code", "value": 200}}},
+			},
+		}
+	})
+	if reopened, err := eng.ProcessPost(politeWithCard, chNormal, aliceSender(), nil, false); err != nil || reopened != nil {
+		t.Fatalf("polite closing with attachment must NOT reopen done item, got %+v err=%v", reopened, err)
+	}
+
+	// 6. Self-delimited <!channel> works even adjacent to ASCII text on webhooks,
+	//    while plain human posts mentioning <!channel> do NOT trigger broadcast FYI.
+	adjSlackWH := makePost("p-wh-adj-slack", "Alert:<!channel>db-down", func(p *model.Post) {
+		p.ChannelId = chNormal.ID
+		p.CreateAt = 1700
+		p.Props = model.StringInterface{"from_webhook": "true"}
+	})
+	if got, err := eng.ProcessPost(adjSlackWH, chNormal, aliceSender(), nil, false); err != nil || got == nil || got.State != "fyi" {
+		t.Fatalf("adjacent <!channel> on webhook should match fyi, got %+v err=%v", got, err)
+	}
+	humanSlackSyntax := makePost("p-human-slack", "Use <!channel> in Slack webhooks instead of tagging everyone", func(p *model.Post) {
+		p.ChannelId = chNormal.ID
+		p.CreateAt = 1800
+	})
+	if got, err := eng.ProcessPost(humanSlackSyntax, chNormal, aliceSender(), nil, false); err != nil || got != nil {
+		t.Fatalf("human discussing <!channel> must NOT trigger broadcast FYI, got %+v err=%v", got, err)
+	}
+
+	// 7. Quoted "> @elvin" inside a webhook attachment must NOT bypass ignore_bots=true.
+	s = ss.Load()
+	s.IgnoreBots = true
+	if _, err := ss.Save(s); err != nil {
+		t.Fatalf("save ignore_bots=true: %v", err)
+	}
+	quotedMentionWH := makePost("p-wh-quoted-me", "", func(p *model.Post) {
+		p.Type = model.PostTypeMessageAttachment
+		p.ChannelId = chNormal.ID
+		p.CreateAt = 1900
+		p.Props = model.StringInterface{
+			"from_webhook": "true",
+			"attachments": []any{
+				map[string]any{"text": "> @elvin quoted PR comment\nBuild succeeded"},
+			},
+		}
+	})
+	if got, err := eng.ProcessPost(quotedMentionWH, chNormal, aliceSender(), []string{testMeID}, false); err != nil || got != nil {
+		t.Fatalf("quoted > @elvin inside webhook attachment must NOT bypass ignore_bots=true, got %+v err=%v", got, err)
+	}
+
+	// 8. Numeric/boolean attachment field values & []model.StringInterface are preserved in EffectivePostText.
+	scalarPost := makePost("p-wh-scalars", "", func(p *model.Post) {
+		p.Props = model.StringInterface{
+			"from_webhook": "true",
+			"attachments": []model.StringInterface{
+				{
+					"title": "HTTP Check",
+					"fields": []model.StringInterface{
+						{"title": "HTTP Status", "value": 502},
+						{"title": "Retryable", "value": true},
+					},
+				},
+			},
+		}
+	})
+	eff := EffectivePostText(scalarPost)
+	if !strings.Contains(eff, "HTTP Status: 502") || !strings.Contains(eff, "Retryable: true") {
+		t.Fatalf("expected scalar attachment field values preserved, got %q", eff)
+	}
+}

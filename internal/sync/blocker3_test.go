@@ -178,14 +178,16 @@ func TestLoadContextBoundsFallbackGetReactionsOnLargeThread(t *testing.T) {
 				rID = rootID
 			}
 			pl.AddOrder(id)
-			// Metadata == nil on all 50 posts to simulate legacy server omitting metadata.
+			// Mark ALL 50 posts HasReactions=true with Metadata==nil so oldest posts would
+			// starve focal/latest under oldest-first budgeting.
 			pl.AddPost(&model.Post{
-				Id:        id,
-				RootId:    rID,
-				UserId:    aliceID,
-				ChannelId: chID,
-				Message:   fmt.Sprintf("reply %d", i),
-				CreateAt:  int64(1000 + i*1000),
+				Id:           id,
+				RootId:       rID,
+				UserId:       aliceID,
+				ChannelId:    chID,
+				Message:      fmt.Sprintf("reply %d", i),
+				CreateAt:     int64(1000 + i*1000),
+				HasReactions: true,
 			})
 		}
 		return pl, nil

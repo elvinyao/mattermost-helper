@@ -146,7 +146,7 @@ type helperStack struct {
 	closed      bool
 }
 
-func startHelperStack(t *testing.T, dataDir string) *helperStack {
+func startHelperStack(t *testing.T, dataDir string, opts ...syncmgr.Option) *helperStack {
 	t.Helper()
 
 	db, err := store.Open(filepath.Join(dataDir, "mm_helper.db"))
@@ -168,7 +168,7 @@ func startHelperStack(t *testing.T, dataDir string) *helperStack {
 	resolved := connStore.Resolve(env)
 
 	broadcaster := web.NewBroadcaster()
-	mgr := syncmgr.NewManager(false, resolved, db, settingsStore, broadcaster.Publish)
+	mgr := syncmgr.NewManager(false, resolved, db, settingsStore, broadcaster.Publish, opts...)
 
 	router, _, err := web.NewRouter(web.RouterConfig{
 		Env:         env,

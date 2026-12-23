@@ -124,3 +124,104 @@ func TestWSEventAndLoadContextPreserveSlackAttachmentWebhooks(t *testing.T) {
 		t.Errorf("unexpected focal webhook message: %+v", ctxRes.Messages[1])
 	}
 }
+
+func TestEnrichStoredPostFilesPreservesSlackAttachmentPreviewAndHandlesEditedFiles(t *testing.T) {
+	db, ss := setupSyncEnv(t)
+	s := ss.Load()
+	s.IgnoreBots = false
+	if _, err := ss.Save(s); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	chID := mmID("chwhfile")
+	ownerID := mmID("uowner2")
+	postID := mmID("pwhfile1")
+	f1 := mmID("fchart01")
+	f2 := mmID("fchart02")
+
+	api := newDefaultMockAPI()
+	api.getChannelsFn = func(context.Context) ([]*model.Channel, error) {
+		return []*model.Channel{
+			{Id: chID, TeamId: "t-eng", Type: model.ChannelTypeOpen, Name: "ops-alerts", DisplayName: "Ops Alerts", LastPostAt: 5000},
+		}, nil
+	}
+	api.getUserFn = func(_ context.Context, _ string) (*model.User, error) {
+		return &model.User{Id: ownerID, Username: "ops", FirstName: "Ops"}, nil
+	}
+	fileInfos := []*model.FileInfo{
+		{Id: f1, Name: "latency-chart.png", Extension: "png", MimeType: "image/png", Size: 2048},
+	}
+	api.getFileInfosFn = func(_ context.Context, _ string) ([]*model.FileInfo, error) {
+		out := make([]*model.FileInfo, len(fileInfos))
+		copy(out, fileInfos)
+		return out, nil
+	}
+
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-live", VerifySSL: true, Source: "env"}
+	mgr := NewManager(false, conn, db, ss, nil, WithClient(api))
+	ctx := context.Background()
+	if res := mgr.SyncNow(ctx); !res.OK {
+		t.Fatalf("SyncNow: %+v", res)
+	}
+
+	// 1. slack_attachment webhook with Message=="" AND an attached chart image:
+	//    enrichStoredPostFiles must attach the file WITHOUT overwriting the alert preview!
+	wsPostJSON, _ := json.Marshal(map[string]any{
+		"id":         postID,
+		"user_id":    ownerID,
+		"channel_id": chID,
+		"type":       model.PostTypeMessageAttachment,
+		"message":    "",
+		"create_at":  4000,
+		"file_ids":   []string{f1},
+		"props": map[string]any{
+			"from_webhook":      "true",
+			"override_username": "Grafana",
+			"attachments": []any{
+				map[string]any{"pretext": "@all Latency spike > 500ms", "title": "checkout-api"},
+			},
+		},
+	})
+	updated, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPosted, 1, map[string]any{
+		"post": string(wsPostJSON),
+	}))
+	if err != nil || updated == nil {
+		t.Fatalf("HandleWSEvent posted: item=%+v err=%v", updated, err)
+	}
+	if !strings.Contains(updated.Preview, "Latency spike") {
+		t.Fatalf("enrichStoredPostFiles overwrote slack_attachment alert preview: got %q", updated.Preview)
+	}
+	msg, _ := db.GetMessage(postID)
+	if msg == nil || len(msg.Files) != 1 || msg.Files[0].ID != f1 {
+		t.Fatalf("expected 1 enriched file on message, got %+v", msg)
+	}
+
+	// 2. post_edited adding a second file_id must re-enrich and store both files.
+	fileInfos = append(fileInfos, &model.FileInfo{Id: f2, Name: "trace.png", Extension: "png", MimeType: "image/png", Size: 1024})
+	wsEditJSON, _ := json.Marshal(map[string]any{
+		"id":         postID,
+		"user_id":    ownerID,
+		"channel_id": chID,
+		"type":       model.PostTypeMessageAttachment,
+		"message":    "",
+		"create_at":  4000,
+		"update_at":  4500,
+		"file_ids":   []string{f1, f2},
+		"props": map[string]any{
+			"from_webhook":      "true",
+			"override_username": "Grafana",
+			"attachments": []any{
+				map[string]any{"pretext": "@all Latency spike > 500ms", "title": "checkout-api"},
+			},
+		},
+	})
+	if _, err := mgr.HandleWSEvent(ctx, makeWSEvent(model.WebsocketEventPostEdited, 2, map[string]any{
+		"post": string(wsEditJSON),
+	})); err != nil {
+		t.Fatalf("HandleWSEvent edited: %v", err)
+	}
+	msg2, _ := db.GetMessage(postID)
+	if msg2 == nil || len(msg2.Files) != 2 {
+		t.Fatalf("expected 2 enriched files after post_edited, got %+v", msg2)
+	}
+}

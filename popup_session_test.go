@@ -39,10 +39,25 @@ func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
 		}
 	}
 
-	// 2. AST audit of all *_windows.go files in package main.
-	winFiles, err := filepath.Glob("*_windows.go")
-	if err != nil || len(winFiles) == 0 {
-		t.Fatalf("glob *_windows.go: %v (files=%v)", err, winFiles)
+	// 2. AST audit of ALL *_windows.go files across the entire repository (skipping .git/bak/dist).
+	var winFiles []string
+	if err := filepath.WalkDir(".", func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "bak", "dist":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), "_windows.go") {
+			winFiles = append(winFiles, path)
+		}
+		return nil
+	}); err != nil || len(winFiles) == 0 {
+		t.Fatalf("walk *_windows.go: %v (files=%v)", err, winFiles)
 	}
 	fset := token.NewFileSet()
 	funcs := make(map[string]*ast.FuncDecl)
@@ -67,6 +82,20 @@ func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
 		for _, decl := range f.Decls {
 			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Recv == nil {
 				funcs[fd.Name.Name] = fd
+			}
+			// Guard against re-entrant COM teardown or DestroyWindow inside ProcessFailed.
+			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Name.Name == "ProcessFailed" && fd.Body != nil {
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					if sel, ok := n.(*ast.SelectorExpr); ok {
+						if sel.Sel.Name == "teardownWebViewOnUIThread" || sel.Sel.Name == "CloseAndRelease" {
+							t.Errorf("%s: ProcessFailed must defer teardown via PostMessageW, not call %s re-entrantly", name, sel.Sel.Name)
+						}
+					}
+					if id, ok := n.(*ast.Ident); ok && id.Name == "procDestroyWindow" {
+						t.Errorf("%s: ProcessFailed must defer DestroyWindow via PostMessageW, not call it re-entrantly", name)
+					}
+					return true
+				})
 			}
 		}
 	}
@@ -94,19 +123,67 @@ func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
 		}
 	}
 
-	checkCallbackFn := func(callSite, fnName string) {
-		fd, ok := funcs[fnName]
-		if !ok {
-			t.Errorf("%s references unknown callback func %q", callSite, fnName)
-			return
-		}
-		if fd.Type.Params == nil {
-			return
-		}
-		for _, field := range fd.Type.Params.List {
-			if !isValidWinCallbackParam(field.Type) {
-				t.Errorf("%s callback %s has unsafe Windows callback parameter type %T (must be <=8-byte scalar/pointer, never string)", callSite, fnName, field.Type)
+	isValidWinCallbackResult := func(expr ast.Expr) bool {
+		switch e := expr.(type) {
+		case *ast.StarExpr:
+			return true
+		case *ast.Ident:
+			switch e.Name {
+			case "uintptr", "int", "uint", "int64", "uint64":
+				return true
+			default:
+				return false // Go compileCallback requires exactly one uintptr-sized non-float result
 			}
+		case *ast.SelectorExpr:
+			return e.Sel.Name == "Handle" || e.Sel.Name == "Pointer"
+		default:
+			return false
+		}
+	}
+
+	checkFuncType := func(callSite, label string, ft *ast.FuncType) {
+		if ft == nil {
+			t.Errorf("%s callback %s has nil FuncType", callSite, label)
+			return
+		}
+		if ft.Params != nil {
+			for _, field := range ft.Params.List {
+				if !isValidWinCallbackParam(field.Type) {
+					t.Errorf("%s callback %s has unsafe Windows callback parameter type %T (must be <=8-byte scalar/pointer, never string)", callSite, label, field.Type)
+				}
+			}
+		}
+		// Go runtime.compileCallback panics unless the callback returns exactly one uintptr-sized value.
+		resultCount := 0
+		var resultType ast.Expr
+		if ft.Results != nil {
+			for _, field := range ft.Results.List {
+				n := len(field.Names)
+				if n == 0 {
+					n = 1
+				}
+				resultCount += n
+				resultType = field.Type
+			}
+		}
+		if resultCount != 1 || !isValidWinCallbackResult(resultType) {
+			t.Errorf("%s callback %s must return exactly one uintptr-sized result (got count=%d type=%T)", callSite, label, resultCount, resultType)
+		}
+	}
+
+	checkCallbackArg := func(callSite string, arg ast.Expr) {
+		switch a := arg.(type) {
+		case *ast.Ident:
+			fd, ok := funcs[a.Name]
+			if !ok {
+				t.Errorf("%s references unknown callback func %q", callSite, a.Name)
+				return
+			}
+			checkFuncType(callSite, a.Name, fd.Type)
+		case *ast.FuncLit:
+			checkFuncType(callSite, "<closure>", a.Type)
+		default:
+			t.Errorf("%s passes unsupported callback expression %T (must be named func or func literal)", callSite, arg)
 		}
 	}
 
@@ -134,17 +211,13 @@ func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
 				return true
 			}
 			if pkgIdent.Name == "windows" && sel.Sel.Name == "NewCallback" && len(call.Args) == 1 {
-				if id, ok := call.Args[0].(*ast.Ident); ok {
-					callbackCount++
-					checkCallbackFn("windows.NewCallback", id.Name)
-				}
+				callbackCount++
+				checkCallbackArg("windows.NewCallback", call.Args[0])
 			}
 			if pkgIdent.Name == "combridge" && sel.Sel.Name == "RegisterVTable" && len(call.Args) >= 2 {
 				for _, arg := range call.Args[1:] {
-					if id, ok := arg.(*ast.Ident); ok {
-						callbackCount++
-						checkCallbackFn("combridge.RegisterVTable", id.Name)
-					}
+					callbackCount++
+					checkCallbackArg("combridge.RegisterVTable", arg)
 				}
 			}
 			return true

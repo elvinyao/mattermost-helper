@@ -9,15 +9,17 @@ const (
 type notifyIconActions struct {
 	addIcon     func() bool
 	modifyIcon  func() bool
+	hideIcon    func()
 	deleteIcon  func()
 	resetTimer  func()
 	cancelTimer func()
 	onClick     func()
 }
 
-// notifyIconLifecycle ensures the transient Shell_NotifyIconW balloon icon is removed as soon
-// as the balloon is clicked, dismissed, times out, or hits the fallback timer — preventing a
-// permanent duplicate tray icon alongside fyne.io/systray.
+// notifyIconLifecycle hides the Shell_NotifyIconW notification icon via NIS_HIDDEN as soon as
+// the balloon is clicked, dismissed, times out, or hits the fallback timer — avoiding a permanent
+// duplicate tray icon alongside fyne.io/systray while preserving Windows Action Center entries
+// (which NIM_DELETE would immediately purge). NIM_DELETE runs cleanly on shutdown via Cleanup().
 type notifyIconLifecycle struct {
 	actions   notifyIconActions
 	iconAdded bool
@@ -39,13 +41,29 @@ func (l *notifyIconLifecycle) Show() {
 		}
 		return
 	}
-	// Explorer may have restarted; re-add transient icon cleanly.
+	// Explorer may have restarted; attempt to re-add and clear iconAdded if re-add fails too.
 	if l.actions.addIcon != nil && l.actions.addIcon() {
 		l.iconAdded = true
 		if l.actions.resetTimer != nil {
 			l.actions.resetTimer()
 		}
+		return
 	}
+	l.iconAdded = false
+}
+
+func (l *notifyIconLifecycle) Hide() {
+	if l.actions.cancelTimer != nil {
+		l.actions.cancelTimer()
+	}
+	if !l.iconAdded {
+		return
+	}
+	if l.actions.hideIcon != nil {
+		l.actions.hideIcon()
+		return
+	}
+	l.Cleanup()
 }
 
 func (l *notifyIconLifecycle) HandleCallback(eventCode uint32) bool {
@@ -54,10 +72,10 @@ func (l *notifyIconLifecycle) HandleCallback(eventCode uint32) bool {
 		if l.actions.onClick != nil {
 			l.actions.onClick()
 		}
-		l.Cleanup()
+		l.Hide()
 		return true
 	case ninBalloonHide, ninBalloonTimeout:
-		l.Cleanup()
+		l.Hide()
 		return true
 	default:
 		return false
@@ -65,7 +83,7 @@ func (l *notifyIconLifecycle) HandleCallback(eventCode uint32) bool {
 }
 
 func (l *notifyIconLifecycle) HandleCleanupTimer() {
-	l.Cleanup()
+	l.Hide()
 }
 
 func (l *notifyIconLifecycle) HandleTaskbarCreated() {

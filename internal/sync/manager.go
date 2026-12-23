@@ -2303,11 +2303,11 @@ func (m *Manager) enrichStoredPostFiles(ctx context.Context, client mm.API, post
 	if post == nil || post.Id == "" || len(post.FileIds) == 0 {
 		return updated, nil
 	}
-	if post.Metadata != nil && len(post.Metadata.Files) > 0 {
+	if post.Metadata != nil && len(post.Metadata.Files) >= len(post.FileIds) {
 		return updated, nil
 	}
 	stored, err := m.db.GetMessage(post.Id)
-	if err != nil || stored == nil || len(stored.Files) > 0 {
+	if err != nil || stored == nil || len(stored.Files) >= len(post.FileIds) {
 		return updated, nil
 	}
 	if err := m.enrichPostFiles(ctx, client, post); err != nil {
@@ -2323,11 +2323,9 @@ func (m *Manager) enrichStoredPostFiles(ctx context.Context, client mm.API, post
 	if err := m.db.UpdateMessageFiles(post.Id, files); err != nil {
 		log.Printf("[WARN] sync: UpdateMessageFiles(%s) failed: %s", post.Id, mm.SanitizeSecret(err.Error()))
 	}
-	if updated != nil && strings.TrimSpace(post.Message) == "" && updated.LatestPostID == post.Id {
-		preview := fmt.Sprintf("[📎 %d files]", len(files))
-		if len(files) == 1 && strings.TrimSpace(files[0].Name) != "" {
-			preview = "[📎 " + strings.TrimSpace(files[0].Name) + "]"
-		}
+	// Only replace preview with file placeholder when the post has neither message text nor attachment text.
+	if updated != nil && strings.TrimSpace(engine.EffectivePostText(post)) == "" && updated.LatestPostID == post.Id {
+		preview := engine.MakePostPreview("", files, post.FileIds)
 		if refreshed, uErr := m.db.UpdateItem(updated.UnitKey, map[string]any{"preview": preview}); uErr == nil && refreshed != nil {
 			updated = refreshed
 		}
@@ -2413,6 +2411,39 @@ func (m *Manager) postToMessage(ctx context.Context, client mm.API, p *model.Pos
 		Reactions:  reactions,
 		IsContext:  isContext,
 	}, gotReactions, nil
+}
+
+// selectFallbackReactionIDs picks up to budget posts lacking Metadata to enrich via
+// fallback GetReactions, prioritizing focalPostID first, then newest posts with HasReactions,
+// then newest remaining posts so old thread posts never starve the focal message.
+func selectFallbackReactionIDs(posts []*model.Post, focalPostID string, budget int) map[string]struct{} {
+	selected := make(map[string]struct{})
+	if budget <= 0 || len(posts) == 0 {
+		return selected
+	}
+	if focalPostID != "" {
+		for _, p := range posts {
+			if p != nil && p.Id == focalPostID && p.Metadata == nil {
+				selected[p.Id] = struct{}{}
+				break
+			}
+		}
+	}
+	for i := len(posts) - 1; i >= 0 && len(selected) < budget; i-- {
+		p := posts[i]
+		if p == nil || p.Id == "" || p.Metadata != nil || !p.HasReactions {
+			continue
+		}
+		selected[p.Id] = struct{}{}
+	}
+	for i := len(posts) - 1; i >= 0 && len(selected) < budget; i-- {
+		p := posts[i]
+		if p == nil || p.Id == "" || p.Metadata != nil {
+			continue
+		}
+		selected[p.Id] = struct{}{}
+	}
+	return selected
 }
 
 // LoadContext loads either the full thread or surrounding channel context for an inbox item.
@@ -2580,14 +2611,17 @@ func (m *Manager) LoadContext(ctx context.Context, unitKey, mode string) (*Conte
 	}
 
 	rxBudget := maxFallbackReactionFetches
-	recentCutoff := len(filtered) - maxFallbackReactionFetches
-	if recentCutoff < 0 {
-		recentCutoff = 0
+	wantChannelPreview := strings.TrimSpace(item.ChannelID) != "" && focalPostID != "" &&
+		(mode == "channel" || ((mode == "" || mode == "auto") && strings.TrimSpace(item.RootID) == "" && len(filtered) <= 1))
+	threadRxBudget := rxBudget
+	if wantChannelPreview && threadRxBudget > 10 {
+		threadRxBudget -= 10 // reserve up to 10 fallback reaction slots for surrounding channel context
 	}
+	fallbackRxIDs := selectFallbackReactionIDs(filtered, focalPostID, threadRxBudget)
 
-	for i, p := range filtered {
+	for _, p := range filtered {
 		m.cachePost(p)
-		allowRxFallback := p.Id == focalPostID || p.HasReactions || i >= recentCutoff
+		_, allowRxFallback := fallbackRxIDs[p.Id]
 		msg, gotReactions, mErr := m.postToMessage(ctx, client, p, unitKey, meID, meDisplay, false, allowRxFallback, &rxBudget)
 		if mErr != nil {
 			return nil, mErr
@@ -2807,7 +2841,7 @@ func (m *Manager) ToggleReaction(ctx context.Context, unitKey, postID, emojiName
 		}
 
 		var updated *store.Item
-		if !isDemoContext {
+		if !isDemoContext && add && matchedAction != "" {
 			m.stateMu.RLock()
 			mmURL := m.conn.MMURL
 			demoMeID := "u-me"
@@ -2911,7 +2945,7 @@ func (m *Manager) ToggleReaction(ctx context.Context, unitKey, postID, emojiName
 	}
 
 	var updated *store.Item
-	if !add || matchedAction != "" {
+	if add && matchedAction != "" {
 		storedMsg, _ := m.db.GetMessage(targetPostID)
 		post := m.getCachedPost(targetPostID)
 		var sender *engine.Sender
@@ -2926,11 +2960,9 @@ func (m *Manager) ToggleReaction(ctx context.Context, unitKey, postID, emojiName
 		} else if post == nil {
 			if targetPostID == item.LatestPostID || targetPostID == item.RootID {
 				post, sender = buildPostFromItem(nil)
-			} else if add {
-				if fetched, fErr := client.GetPost(ctx, targetPostID); fErr == nil && fetched != nil {
-					post = fetched
-					m.cachePost(fetched)
-				}
+			} else if fetched, fErr := client.GetPost(ctx, targetPostID); fErr == nil && fetched != nil {
+				post = fetched
+				m.cachePost(fetched)
 			}
 		}
 
@@ -2947,7 +2979,7 @@ func (m *Manager) ToggleReaction(ctx context.Context, unitKey, postID, emojiName
 			}
 		}
 
-		updated, err = eng.ProcessReaction(rx, post, ch, sender, !add, 0)
+		updated, err = eng.ProcessReaction(rx, post, ch, sender, false, 0)
 		if err != nil {
 			return nil, err
 		}

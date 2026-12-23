@@ -9,9 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -19,10 +17,8 @@ import (
 
 	"github.com/mattermost/mattermost/server/public/model"
 
-	"mattermost-helper/internal/config"
 	"mattermost-helper/internal/store"
 	syncmgr "mattermost-helper/internal/sync"
-	"mattermost-helper/internal/web"
 )
 
 func postIncomingWebhook(t *testing.T, mmURL, hookID string, payload map[string]any) {
@@ -296,7 +292,7 @@ func TestLiveMattermostNotificationPatterns(t *testing.T) {
 	// Start mattermost-helper stack with a live desktop-notification collector hooked in.
 	dataDir := t.TempDir()
 	notifier := &notifyCollector{}
-	stack := startHelperStackWithNotify(t, dataDir, notifier.Record)
+	stack := startHelperStack(t, dataDir, syncmgr.WithNotificationHandler(notifier.Record))
 	defer stack.Close()
 
 	// Connect helper to live Mattermost via real PAT.
@@ -977,6 +973,21 @@ func TestLiveMattermostNotificationPatterns(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("P29 polite closing: %v", err)
 	}
+	// Post a sentinel after "了解" so WS drains past it, then assert p24 stayed `done` before posting the real follow-up.
+	p29PoliteSent, _, err := boot.aliceClient.CreatePost(ctx, &model.Post{
+		ChannelId: chAlerts.Id,
+		Message:   "@" + boot.meUser.Username + " P29 polite sentinel " + uniq,
+	})
+	if err != nil {
+		t.Fatalf("P29 polite sentinel: %v", err)
+	}
+	waitForItem(t, stack.server.URL, "thread:"+p29PoliteSent.Id, "P29 polite sentinel", func(it *store.Item) (bool, string) {
+		return it.State == "reply", "want reply"
+	})
+	_, p29AfterPolite := getItemDetail(t, stack.server.URL, p24Detail.Item.UnitKey)
+	if p29AfterPolite == nil || p29AfterPolite.Item.State != "done" {
+		t.Fatalf("P29 polite closing '了解' must NOT reopen done item, got %+v", p29AfterPolite)
+	}
 	// Follow up with a substantive question from alice -> wakes up to reply/thread.
 	p29Follow, _, err := boot.aliceClient.CreatePost(ctx, &model.Post{
 		ChannelId: chAlerts.Id,
@@ -1016,57 +1027,4 @@ func TestLiveMattermostNotificationPatterns(t *testing.T) {
 	}
 
 	t.Logf("PASS ALL 30 LIVE MATTERMOST NOTIFICATION PATTERNS (P01-P30)!")
-}
-
-func startHelperStackWithNotify(t *testing.T, dataDir string, onNotify func(syncmgr.NotificationEvent)) *helperStack {
-	t.Helper()
-
-	db, err := store.Open(filepath.Join(dataDir, "mm_helper.db"))
-	if err != nil {
-		t.Fatalf("store.Open(%s): %v", dataDir, err)
-	}
-
-	settingsStore := config.NewSettingsStore(dataDir)
-	_ = settingsStore.Load()
-	connStore := config.NewConnectionStore(dataDir)
-
-	env := config.EnvConfig{
-		DataDir:   dataDir,
-		Host:      "127.0.0.1",
-		Port:      0,
-		DemoMode:  false,
-		VerifySSL: true,
-	}
-	resolved := connStore.Resolve(env)
-
-	broadcaster := web.NewBroadcaster()
-	mgr := syncmgr.NewManager(false, resolved, db, settingsStore, broadcaster.Publish, syncmgr.WithNotificationHandler(onNotify))
-
-	router, _, err := web.NewRouter(web.RouterConfig{
-		Env:         env,
-		DB:          db,
-		Settings:    settingsStore,
-		Connections: connStore,
-		Sync:        syncAdapter{m: mgr},
-		Broadcaster: broadcaster,
-		DesktopMode: false,
-	})
-	if err != nil {
-		_ = db.Close()
-		t.Fatalf("web.NewRouter: %v", err)
-	}
-
-	srv := httptest.NewServer(router)
-	ctx, cancel := context.WithCancel(context.Background())
-	mgr.Start(ctx)
-
-	return &helperStack{
-		db:          db,
-		settings:    settingsStore,
-		connections: connStore,
-		broadcaster: broadcaster,
-		syncMgr:     mgr,
-		server:      srv,
-		cancel:      cancel,
-	}
 }
