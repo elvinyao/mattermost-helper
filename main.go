@@ -355,7 +355,10 @@ func main() {
 	appCtx, appCancel := context.WithCancel(context.Background())
 	manager.Start(appCtx)
 
-	var stopOnce sync.Once
+	var (
+		stopOnce sync.Once
+		trayWG   sync.WaitGroup
+	)
 	stopFn := func() {
 		stopOnce.Do(func() {
 			appCancel()
@@ -365,6 +368,7 @@ func main() {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = srv.Shutdown(shutdownCtx)
+			trayWG.Wait()
 			manager.Stop()
 			_ = db.Close()
 		})
@@ -385,10 +389,15 @@ func main() {
 
 	var traySyncing atomic.Bool
 	triggerTraySync := func() {
+		if appCtx.Err() != nil {
+			return
+		}
 		if !traySyncing.CompareAndSwap(false, true) {
 			return
 		}
+		trayWG.Add(1)
 		go func() {
+			defer trayWG.Done()
 			defer traySyncing.Store(false)
 			syncCtx, cancel := context.WithTimeout(appCtx, 60*time.Second)
 			defer cancel()

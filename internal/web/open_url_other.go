@@ -7,9 +7,18 @@ import (
 	"runtime"
 )
 
-func buildOpenURLCmd(cleanURL string) *exec.Cmd {
+func openExternalURLPlatform(cleanURL string) error {
+	var cmd *exec.Cmd
 	if runtime.GOOS == "darwin" {
-		return exec.Command("open", cleanURL)
+		cmd = exec.Command("open", cleanURL)
+	} else {
+		cmd = exec.Command("xdg-open", cleanURL)
 	}
-	return exec.Command("xdg-open", cleanURL)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }

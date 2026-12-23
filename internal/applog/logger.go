@@ -20,7 +20,7 @@ const (
 
 var (
 	urlUserinfoRe   = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*)://[^/\s?#@]+@`)
-	bearerSecretRe  = regexp.MustCompile(`(?i)\bBearer\s+[^\s"',;}\]]+`)
+	bearerSecretRe  = regexp.MustCompile(`(?i)\b(Bearer|Token)\s+[^\s"',;}\]]+`)
 	jsonSecretRe    = regexp.MustCompile(`(?i)"([^"]*(?:token|secret|password|passwd)[^"]*)"\s*:\s*"(?:\\.|[^"\\])*"`)
 	kvSecretRe      = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:token|secret|password|passwd)[a-z0-9_.-]*)\s*=\s*("[^"]*"|'[^']*'|[^\s&"',;}\]]+)`)
 	persistKeywords = []string{"warn", "error", "fatal", "panic", "failed"}
@@ -33,7 +33,7 @@ func Sanitize(s string) string {
 		return ""
 	}
 	out := urlUserinfoRe.ReplaceAllString(s, "${1}://[REDACTED]@")
-	out = bearerSecretRe.ReplaceAllString(out, "Bearer [REDACTED]")
+	out = bearerSecretRe.ReplaceAllString(out, "${1} [REDACTED]")
 	out = jsonSecretRe.ReplaceAllString(out, `"${1}":"[REDACTED]"`)
 	out = kvSecretRe.ReplaceAllString(out, "${1}=[REDACTED]")
 	return out
@@ -132,22 +132,35 @@ func (w *stdLogWriter) Write(p []byte) (int, error) {
 		_, _ = io.WriteString(w.logger.stderr, sanitized)
 	}
 
-	// Check each line so mixed multi-line writes only persist warning/error/fatal/panic/failed lines.
+	// If line 1 matches a persisted level/keyword (e.g. log.Printf("[ERROR] ...\n%s", stack)),
+	// keep the entire multi-line record intact so panic stack traces are never stripped.
+	// Otherwise filter line-by-line for mixed writes that begin with informational lines.
+	firstLine := sanitized
+	if idx := strings.IndexByte(sanitized, '\n'); idx >= 0 {
+		firstLine = sanitized[:idx+1]
+	}
 	var persist strings.Builder
-	remaining := sanitized
-	for len(remaining) > 0 {
-		var line string
-		if idx := strings.IndexByte(remaining, '\n'); idx >= 0 {
-			line = remaining[:idx+1]
-			remaining = remaining[idx+1:]
-		} else {
-			line = remaining
-			remaining = ""
+	if shouldPersistLine(firstLine) {
+		persist.WriteString(sanitized)
+		if !strings.HasSuffix(sanitized, "\n") {
+			persist.WriteByte('\n')
 		}
-		if shouldPersistLine(line) {
-			persist.WriteString(line)
-			if !strings.HasSuffix(line, "\n") {
-				persist.WriteByte('\n')
+	} else {
+		remaining := sanitized
+		for len(remaining) > 0 {
+			var line string
+			if idx := strings.IndexByte(remaining, '\n'); idx >= 0 {
+				line = remaining[:idx+1]
+				remaining = remaining[idx+1:]
+			} else {
+				line = remaining
+				remaining = ""
+			}
+			if shouldPersistLine(line) {
+				persist.WriteString(line)
+				if !strings.HasSuffix(line, "\n") {
+					persist.WriteByte('\n')
+				}
 			}
 		}
 	}
@@ -225,7 +238,7 @@ func (l *Logger) ensureOpenLocked() error {
 	if l.file != nil {
 		return nil
 	}
-	if err := os.MkdirAll(l.dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(l.dataDir, 0o700); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, logFilePerm)

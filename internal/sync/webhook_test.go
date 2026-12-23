@@ -3,12 +3,16 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mattermost/mattermost/server/public/model"
 
 	"mattermost-helper/internal/config"
+	"mattermost-helper/internal/mm"
 )
 
 func TestWSEventAndLoadContextPreserveSlackAttachmentWebhooks(t *testing.T) {
@@ -279,5 +283,131 @@ func TestEnrichStoredPostFilesPreservesSlackAttachmentPreviewAndHandlesEditedFil
 	msg7, _ := db.GetMessage(postID)
 	if msg7 == nil || len(msg7.Files) != 0 {
 		t.Fatalf("expected stored files cleared when edit removes all attachments, got %+v", msg7)
+	}
+}
+
+func TestFirstHelloCatchUpClosesDialGapAndBotPersistenceAndPostDeleted(t *testing.T) {
+	// 1. Messages arriving between initial SyncNow() and first WS hello (including across dial failure)
+	// MUST be caught up automatically on first hello (never silently missed).
+	db, ss := setupSyncEnv(t)
+	api := newDefaultMockAPI()
+
+	gapPostID := mmID("pgapmsg1")
+	chID := mmID("chgap111")
+	aliceID := mmID("ualice11")
+	var phase atomic.Int32
+	var dialAttempts atomic.Int32
+
+	api.getChannelsFn = func(context.Context) ([]*model.Channel, error) {
+		lastAt := int64(1000)
+		if phase.Load() >= 1 {
+			lastAt = 3000
+		}
+		return []*model.Channel{
+			{Id: chID, TeamId: "t-eng", Type: model.ChannelTypeOpen, Name: "ops", DisplayName: "Ops", LastPostAt: lastAt},
+		}, nil
+	}
+	api.getPostsSinceFn = func(_ context.Context, _ string, since int64) (*model.PostList, error) {
+		pl := model.NewPostList()
+		if phase.Load() >= 1 && since <= 3000 {
+			pl.AddOrder(gapPostID)
+			pl.AddPost(&model.Post{
+				Id:        gapPostID,
+				UserId:    aliceID,
+				ChannelId: chID,
+				Message:   "@elvin urgent gap message",
+				CreateAt:  3000,
+				UpdateAt:  3000,
+			})
+		}
+		return pl, nil
+	}
+	api.getUserFn = func(_ context.Context, uid string) (*model.User, error) {
+		return &model.User{Id: uid, Username: "alice", FirstName: "Alice", LastName: "Chen"}, nil
+	}
+	api.dialWSFn = func(ctx context.Context, _ string, _ int64) (mm.WSConn, error) {
+		attempt := dialAttempts.Add(1)
+		if attempt == 1 {
+			// New post arrives while WS dial fails and backs off!
+			phase.Store(1)
+			return nil, errors.New("temporary dial error")
+		}
+		ws := newFakeWSConn()
+		ws.events <- makeWSEvent(model.WebsocketEventHello, 0, map[string]any{"connection_id": "conn-first"})
+		go func() {
+			<-ctx.Done()
+			_ = ws.Close()
+		}()
+		return ws, nil
+	}
+
+	conn := config.ResolvedConnection{MMURL: "https://chat.example.com", MMToken: "pat-gap", VerifySSL: true, Source: "env"}
+	mgr := NewManager(
+		false, conn, db, ss, nil,
+		WithClient(api),
+		WithMaintenanceInterval(time.Hour),
+		WithSleepFunc(func(ctx context.Context, d time.Duration) error {
+			if d >= time.Hour {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}),
+	)
+	mgr.Start(context.Background())
+	waitFor(t, 2*time.Second, func() bool {
+		it, _ := db.GetItem("thread:" + gapPostID)
+		return it != nil && it.State == "reply"
+	})
+	mgr.Stop()
+
+	// 2. Cached bot user keeps IsBot=true across a fresh Manager restart (empty botUserIDs map)
+	// so ignore_bots=true still filters bot posts lacking props.from_bot.
+	botID := mmID("ubotacct")
+	botPost1 := mmID("pbotrst1")
+	botPost2 := mmID("pbotrst2")
+	botAPI := newDefaultMockAPI()
+	botAPI.getUserFn = func(_ context.Context, uid string) (*model.User, error) {
+		if uid == botID {
+			return &model.User{Id: botID, Username: "ci-bot", FirstName: "CI", LastName: "Bot", IsBot: true}, nil
+		}
+		return &model.User{Id: uid, Username: "alice"}, nil
+	}
+	botAPI.getChannelFn = func(_ context.Context, cid string) (*model.Channel, error) {
+		return &model.Channel{Id: cid, TeamId: "t-eng", Type: model.ChannelTypeOpen, Name: "ops", DisplayName: "Ops"}, nil
+	}
+
+	// Run 1: learns botID is a bot and persists users.is_bot=1 in SQLite.
+	mgr1 := NewManager(false, conn, db, ss, nil, WithClient(botAPI), WithMaintenanceInterval(time.Hour))
+	rawBot1, _ := json.Marshal(map[string]any{
+		"id": botPost1, "user_id": botID, "channel_id": chID, "message": "@all build ok", "create_at": 4000,
+	})
+	if it, err := mgr1.HandleWSEvent(context.Background(), makeWSEvent(model.WebsocketEventPosted, 1, map[string]any{"post": string(rawBot1)})); err != nil || it != nil {
+		t.Fatalf("run 1 bot broadcast must be ignored under ignore_bots=true, got %+v err=%v", it, err)
+	}
+
+	// Run 2 (fresh Manager with empty in-memory botUserIDs): hits SQLite user cache (0 extra GetUser calls) and STILL ignores bot!
+	beforeGetUser := botAPI.getUserCalls.Load()
+	mgr2 := NewManager(false, conn, db, ss, nil, WithClient(botAPI), WithMaintenanceInterval(time.Hour))
+	rawBot2, _ := json.Marshal(map[string]any{
+		"id": botPost2, "user_id": botID, "channel_id": chID, "message": "@all build ok #2", "create_at": 4100,
+	})
+	if it, err := mgr2.HandleWSEvent(context.Background(), makeWSEvent(model.WebsocketEventPosted, 2, map[string]any{"post": string(rawBot2)})); err != nil || it != nil {
+		t.Fatalf("run 2 after restart must STILL ignore cached bot user under ignore_bots=true, got %+v err=%v", it, err)
+	}
+	if botAPI.getUserCalls.Load() != beforeGetUser {
+		t.Fatalf("expected SQLite user cache hit on restart, got %d extra GetUser calls", botAPI.getUserCalls.Load()-beforeGetUser)
+	}
+
+	// 3. post_deleted removes the deleted message and auto-closes an unannotated single-message reply item.
+	rawDel, _ := json.Marshal(map[string]any{"id": gapPostID, "channel_id": chID})
+	if _, err := mgr2.HandleWSEvent(context.Background(), makeWSEvent(model.WebsocketEventPostDeleted, 3, map[string]any{"post": string(rawDel)})); err != nil {
+		t.Fatalf("HandleWSEvent post_deleted: %v", err)
+	}
+	if msg, _ := db.GetMessage(gapPostID); msg != nil {
+		t.Fatalf("expected deleted message removed from SQLite, got %+v", msg)
+	}
+	if it, _ := db.GetItem("thread:" + gapPostID); it == nil || it.State != "done" || it.NeedsReply {
+		t.Fatalf("expected single-message reply item auto-closed to done after post_deleted, got %+v", it)
 	}
 }

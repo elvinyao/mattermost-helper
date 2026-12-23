@@ -69,10 +69,12 @@ const (
 	sizeMinimized = 1
 
 	popupInitAbortTimerID uintptr = 2
-	popupInitAbortDelayMs uintptr = 2000
+	popupInitAbortDelayMs uintptr = 5000
 
 	popupMinimizeMessage  = "mm_helper:minimize"
-	popupEscapeInitScript = `(function(){if(window.__mmHelperEscHooked){return;}window.__mmHelperEscHooked=true;window.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&!ev.isComposing&&ev.keyCode!==229&&!ev.ctrlKey&&!ev.altKey&&!ev.metaKey){try{if(window.chrome&&window.chrome.webview){window.chrome.webview.postMessage("mm_helper:minimize");}}catch(_){}}},true);})();`
+	// Listen in bubble phase so Mattermost modals/popovers and Japanese/Chinese IME composition
+	// handle Escape first; only an unhandled, unmodified Escape minimizes the popup window.
+	popupEscapeInitScript = `(function(){if(window.__mmHelperEscHooked){return;}window.__mmHelperEscHooked=true;window.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&!ev.defaultPrevented&&!ev.isComposing&&ev.keyCode!==229&&!ev.ctrlKey&&!ev.altKey&&!ev.metaKey&&!ev.shiftKey){try{if(window.chrome&&window.chrome.webview){window.chrome.webview.postMessage("mm_helper:minimize");}}catch(_){}}},false);})();`
 )
 
 type winRect struct {
@@ -245,23 +247,10 @@ func (h *popupCOMHost) CreateCoreWebView2ControllerCompleted(res int32, ctrl *wv
 	return 0
 }
 
-func (h *popupCOMHost) AcceleratorKeyPressed(_ *wv2Controller, args *wv2AcceleratorKeyPressedEventArgs) uintptr {
-	if h.closed || args == nil {
-		return 0
-	}
-	kind, err := args.GetKeyEventKind()
-	if err != nil {
-		return 0
-	}
-	if kind == wv2KeyEventKindKeyDown || kind == wv2KeyEventKindSystemKeyDown {
-		vkey, vErr := args.GetVirtualKey()
-		status, sErr := args.GetPhysicalKeyStatus()
-		if vErr == nil && sErr == nil && status.WasKeyDown == 0 && vkey == vkEscape {
-			_ = args.PutHandled(true)
-			_, _, _ = procPostMessageW.Call(uintptr(h.hwnd), wmMinimize, 0, 0)
-			return 0
-		}
-	}
+func (h *popupCOMHost) AcceleratorKeyPressed(_ *wv2Controller, _ *wv2AcceleratorKeyPressedEventArgs) uintptr {
+	// Never hijack vkEscape at the browser accelerator level: Chromium fires this before DOM/IME
+	// keydown, which breaks Japanese/Chinese IME cancellation, Mattermost modals, and Ctrl/Alt+Esc.
+	// Unhandled Escape minimization is delegated to popupEscapeInitScript via WebMessageReceived.
 	return 0
 }
 
@@ -591,6 +580,7 @@ func popupWndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintp
 		case wmTimer:
 			if wParam == popupInitAbortTimerID {
 				_, _, _ = procKillTimer.Call(uintptr(hwnd), popupInitAbortTimerID)
+				log.Printf("[WARN] mattermost popup init abort timed out waiting for WebView2 COM callback")
 				if p.host != nil {
 					p.host.markInitDone(errPopupClosed)
 				}

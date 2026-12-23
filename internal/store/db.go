@@ -33,6 +33,7 @@ type User struct {
 	ID          string `json:"id"`
 	Username    string `json:"username"`
 	DisplayName string `json:"display_name"`
+	IsBot       bool   `json:"is_bot"`
 	UpdatedAt   int64  `json:"updated_at"`
 }
 
@@ -195,6 +196,7 @@ CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL DEFAULT '',
     display_name TEXT NOT NULL DEFAULT '',
+    is_bot INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
 );
 
@@ -237,7 +239,7 @@ func Open(dbPath string) (*DB, error) {
 	if dbPath != ":memory:" {
 		parent := filepath.Dir(dbPath)
 		if parent != "" && parent != "." {
-			if err := os.MkdirAll(parent, 0o755); err != nil {
+			if err := os.MkdirAll(parent, 0o700); err != nil {
 				return nil, fmt.Errorf("create db directory: %w", err)
 			}
 		}
@@ -271,6 +273,13 @@ func Open(dbPath string) (*DB, error) {
 	if err := migrateSchema(sqlDB); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
+
+	if dbPath != ":memory:" {
+		// Restrict plaintext SQLite DB (plus WAL/SHM sidecars if present) to owner-only permissions.
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			_ = os.Chmod(p, 0o600)
+		}
 	}
 
 	return &DB{
@@ -357,6 +366,39 @@ func migrateSchema(sqlDB *sql.DB) error {
 			return err
 		}
 	}
+
+	userRows, err := sqlDB.Query("PRAGMA table_info(users)")
+	if err != nil {
+		return err
+	}
+	hasIsBot := false
+	for userRows.Next() {
+		var (
+			cid     int
+			name    string
+			colType string
+			notNull int
+			dfltVal sql.NullString
+			pk      int
+		)
+		if scanErr := userRows.Scan(&cid, &name, &colType, &notNull, &dfltVal, &pk); scanErr != nil {
+			_ = userRows.Close()
+			return scanErr
+		}
+		if strings.EqualFold(name, "is_bot") {
+			hasIsBot = true
+		}
+	}
+	userRowsErr := userRows.Err()
+	_ = userRows.Close()
+	if userRowsErr != nil {
+		return userRowsErr
+	}
+	if !hasIsBot {
+		if _, err := sqlDB.Exec("ALTER TABLE users ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -406,8 +448,8 @@ func (db *DB) UpsertUser(userID, username, displayName string) error {
 	defer db.mu.Unlock()
 
 	_, err := db.sql.Exec(
-		`INSERT INTO users (id, username, display_name, updated_at)
-		 VALUES (?, ?, ?, ?)
+		`INSERT INTO users (id, username, display_name, is_bot, updated_at)
+		 VALUES (?, ?, ?, 0, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		   username = excluded.username,
 		   display_name = excluded.display_name,
@@ -417,21 +459,43 @@ func (db *DB) UpsertUser(userID, username, displayName string) error {
 	return err
 }
 
+// UpsertUserWithBot inserts or updates a cached Mattermost user including its persistent is_bot flag.
+func (db *DB) UpsertUserWithBot(userID, username, displayName string, isBot bool) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	_, err := db.sql.Exec(
+		`INSERT INTO users (id, username, display_name, is_bot, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+		   username = excluded.username,
+		   display_name = excluded.display_name,
+		   is_bot = excluded.is_bot,
+		   updated_at = excluded.updated_at`,
+		userID, username, displayName, boolToInt(isBot), nowMs(),
+	)
+	return err
+}
+
 func (db *DB) GetUser(userID string) (*User, error) {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 
-	var u User
+	var (
+		u     User
+		isBot int
+	)
 	err := db.sql.QueryRow(
-		"SELECT id, username, display_name, updated_at FROM users WHERE id = ?",
+		"SELECT id, username, display_name, COALESCE(is_bot, 0), updated_at FROM users WHERE id = ?",
 		userID,
-	).Scan(&u.ID, &u.Username, &u.DisplayName, &u.UpdatedAt)
+	).Scan(&u.ID, &u.Username, &u.DisplayName, &isBot, &u.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	u.IsBot = isBot != 0
 	return &u, nil
 }
 
@@ -441,7 +505,7 @@ func (db *DB) ListUsers() ([]User, error) {
 	defer db.mu.RUnlock()
 
 	rows, err := db.sql.Query(
-		`SELECT id, username, display_name, updated_at
+		`SELECT id, username, display_name, COALESCE(is_bot, 0), updated_at
 		 FROM users ORDER BY LOWER(username) ASC, id ASC`,
 	)
 	if err != nil {
@@ -451,10 +515,14 @@ func (db *DB) ListUsers() ([]User, error) {
 
 	users := make([]User, 0)
 	for rows.Next() {
-		var u User
-		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.UpdatedAt); err != nil {
+		var (
+			u     User
+			isBot int
+		)
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &isBot, &u.UpdatedAt); err != nil {
 			return nil, err
 		}
+		u.IsBot = isBot != 0
 		users = append(users, u)
 	}
 	return users, rows.Err()
@@ -836,48 +904,38 @@ func coerceString(key string, v any) (string, error) {
 	return s, nil
 }
 
-// UpdateItem applies a validated partial patch map to an existing item.
-// Returns (nil, nil) if the item does not exist.
-func (db *DB) UpdateItem(unitKey string, patch map[string]any) (*Item, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
+// BulkItemUpdate describes a validated partial update to apply within BulkUpdateItems.
+type BulkItemUpdate struct {
+	UnitKey string
+	Patch   map[string]any
+}
 
-	existing, err := db.getItemUnlocked(unitKey)
-	if err != nil {
-		return nil, err
-	}
-	if existing == nil {
-		return nil, nil
-	}
-	if len(patch) == 0 {
-		return existing, nil
-	}
-
+func prepareItemUpdate(unitKey string, patch map[string]any) (string, []any, error) {
 	cleaned := make(map[string]any, len(patch)+1)
 	for key, raw := range patch {
 		switch key {
 		case "state":
 			s, err := coerceString(key, raw)
 			if err != nil || !IsValidState(s) {
-				return nil, fmt.Errorf("invalid state: %v", raw)
+				return "", nil, fmt.Errorf("invalid state: %v", raw)
 			}
 			cleaned[key] = s
 		case "prev_state":
 			s, err := coerceString(key, raw)
 			if err != nil || !IsValidState(s) {
-				return nil, fmt.Errorf("invalid prev_state: %v", raw)
+				return "", nil, fmt.Errorf("invalid prev_state: %v", raw)
 			}
 			cleaned[key] = s
 		case "priority":
 			s, err := coerceString(key, raw)
 			if err != nil || !IsValidPriority(s) {
-				return nil, fmt.Errorf("invalid priority: %v", raw)
+				return "", nil, fmt.Errorf("invalid priority: %v", raw)
 			}
 			cleaned[key] = s
 		case "needs_reply", "waiting_overdue":
 			b, err := coerceBoolInt(key, raw)
 			if err != nil {
-				return nil, err
+				return "", nil, err
 			}
 			cleaned[key] = b
 		case "tag", "title", "note", "trigger_kind", "channel_id", "channel_name",
@@ -885,19 +943,19 @@ func (db *DB) UpdateItem(unitKey string, patch map[string]any) (*Item, error) {
 			"sender_name", "preview", "desktop_url", "web_url":
 			s, err := coerceString(key, raw)
 			if err != nil {
-				return nil, err
+				return "", nil, err
 			}
 			cleaned[key] = s
 		case "unread_count":
 			n, err := coerceInt64(key, raw)
 			if err != nil {
-				return nil, err
+				return "", nil, err
 			}
 			cleaned[key] = int(n)
 		case "trigger_at", "last_activity_at":
 			n, err := coerceInt64(key, raw)
 			if err != nil {
-				return nil, err
+				return "", nil, err
 			}
 			cleaned[key] = n
 		case "updated_at":
@@ -906,18 +964,18 @@ func (db *DB) UpdateItem(unitKey string, patch map[string]any) (*Item, error) {
 			} else {
 				n, err := coerceInt64(key, raw)
 				if err != nil {
-					return nil, err
+					return "", nil, err
 				}
 				cleaned[key] = n
 			}
 		case "snooze_until", "waiting_since", "due_at":
 			v, err := coerceNullableInt64(key, raw)
 			if err != nil {
-				return nil, err
+				return "", nil, err
 			}
 			cleaned[key] = v
 		default:
-			return nil, fmt.Errorf("unknown item field: %q", key)
+			return "", nil, fmt.Errorf("unknown item field: %q", key)
 		}
 	}
 
@@ -938,12 +996,85 @@ func (db *DB) UpdateItem(unitKey string, patch map[string]any) (*Item, error) {
 		params = append(params, cleaned[k])
 	}
 	params = append(params, unitKey)
+	return "UPDATE items SET " + strings.Join(assignments, ", ") + " WHERE unit_key = ?", params, nil
+}
 
-	query := "UPDATE items SET " + strings.Join(assignments, ", ") + " WHERE unit_key = ?"
+// UpdateItem applies a validated partial patch map to an existing item.
+// Returns (nil, nil) if the item does not exist.
+func (db *DB) UpdateItem(unitKey string, patch map[string]any) (*Item, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	existing, err := db.getItemUnlocked(unitKey)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		return nil, nil
+	}
+	if len(patch) == 0 {
+		return existing, nil
+	}
+
+	query, params, err := prepareItemUpdate(unitKey, patch)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := db.sql.Exec(query, params...); err != nil {
 		return nil, err
 	}
 	return db.getItemUnlocked(unitKey)
+}
+
+// BulkUpdateItems atomically applies multiple item patches inside a single SQLite transaction.
+func (db *DB) BulkUpdateItems(entries []BulkItemUpdate) (int, error) {
+	type preparedSQL struct {
+		query  string
+		params []any
+	}
+	stmts := make([]preparedSQL, 0, len(entries))
+	for _, entry := range entries {
+		if len(entry.Patch) == 0 {
+			continue
+		}
+		q, params, err := prepareItemUpdate(entry.UnitKey, entry.Patch)
+		if err != nil {
+			return 0, err
+		}
+		stmts = append(stmts, preparedSQL{query: q, params: params})
+	}
+	if len(stmts) == 0 {
+		return 0, nil
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	updated := 0
+	for _, st := range stmts {
+		res, execErr := tx.Exec(st.query, st.params...)
+		if execErr != nil {
+			return 0, execErr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			updated++
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	tx = nil
+	return updated, nil
 }
 
 func (db *DB) ListItems(state, query string) ([]Item, error) {
@@ -1444,20 +1575,74 @@ func (db *DB) AutoArchiveOldFYI(cutoffMs int64) (int, error) {
 
 // BulkClearFYI archives all current FYI items to done in a single statement.
 func (db *DB) BulkClearFYI() (int, error) {
+	items, err := db.BulkClearFYIWithItems()
+	return len(items), err
+}
+
+// BulkClearFYIWithItems atomically snapshots and archives all current FYI items to done in
+// a single transaction so Undo snapshots always match the exact rows cleared.
+func (db *DB) BulkClearFYIWithItems() ([]Item, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
-	res, err := db.sql.Exec(
-		`UPDATE items
-		 SET state = 'done', needs_reply = 0, unread_count = 0, waiting_overdue = 0, snooze_until = NULL, updated_at = ?
-		 WHERE state = 'fyi'`,
-		nowMs(),
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	rows, err := tx.Query(
+		"SELECT " + itemSelectCols + ` FROM items WHERE state = 'fyi' ORDER BY last_activity_at DESC`,
 	)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	n, err := res.RowsAffected()
-	return int(n), err
+	items := make([]Item, 0)
+	for rows.Next() {
+		it, scanErr := scanItem(rows)
+		if scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		items = append(items, it)
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return nil, rowsErr
+	}
+
+	if len(items) > 0 {
+		if _, err := tx.Exec(
+			`UPDATE items
+			 SET state = 'done', needs_reply = 0, unread_count = 0, waiting_overdue = 0, snooze_until = NULL, updated_at = ?
+			 WHERE state = 'fyi'`,
+			nowMs(),
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	tx = nil
+	return items, nil
+}
+
+// DeleteMessage deletes a single stored message row by post_id.
+func (db *DB) DeleteMessage(postID string) error {
+	if postID == "" {
+		return nil
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	_, err := db.sql.Exec("DELETE FROM messages WHERE post_id = ?", postID)
+	return err
 }
 
 // PurgeOldDone deletes unprotected done items updated at or before cutoffMs along with their

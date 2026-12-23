@@ -552,6 +552,11 @@ func (m *Manager) Stop() {
 	m.workerWG.Wait()
 	m.maintWG.Wait()
 
+	// Drain any in-flight SyncNow / Backfill / HandleWSEvent / ReplyToItem mutation before returning
+	// so callers can safely close the SQLite database right after Stop().
+	m.syncMu.Lock()
+	m.syncMu.Unlock()
+
 	m.closeOwnedClient()
 }
 
@@ -847,7 +852,7 @@ func (m *Manager) getSender(ctx context.Context, client mm.API, userID, fallback
 	cached, err := m.db.GetUser(userID)
 	if err == nil && cached != nil {
 		m.stateMu.RLock()
-		isBot := m.botUserIDs[userID]
+		isBot := cached.IsBot || m.botUserIDs[userID]
 		m.stateMu.RUnlock()
 		return engine.SenderFromStoreUser(cached, isBot), nil
 	}
@@ -883,7 +888,7 @@ func (m *Manager) getSender(ctx context.Context, client mm.API, userID, fallback
 		m.botUserIDs[userID] = true
 		m.stateMu.Unlock()
 	}
-	_ = m.db.UpsertUser(userID, username, display)
+	_ = m.db.UpsertUserWithBot(userID, username, display, user.IsBot)
 
 	return engine.Sender{
 		ID:          userID,
@@ -1150,6 +1155,9 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 		}
 	}
 
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+
 	m.stateMu.RLock()
 	configured := m.conn.IsConfigured()
 	gen := m.generation
@@ -1161,9 +1169,6 @@ func (m *Manager) SyncNow(ctx context.Context) SyncResult {
 			Error: "Mattermost connection is not configured",
 		}
 	}
-
-	m.syncMu.Lock()
-	defer m.syncMu.Unlock()
 
 	client, err := m.ensureClientLocked()
 	if err != nil {
@@ -1730,6 +1735,10 @@ func (m *Manager) HandleWSResponse(resp *model.WebSocketResponse) error {
 
 // HandleWSEvent processes a single decoded Mattermost WebSocket event.
 func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent) (*store.Item, error) {
+	return m.handleWSEvent(ctx, event, 0, false)
+}
+
+func (m *Manager) handleWSEvent(ctx context.Context, event *model.WebSocketEvent, gen uint64, checkGen bool) (*store.Item, error) {
 	if event == nil {
 		return nil, nil
 	}
@@ -1745,6 +1754,10 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 		newConnID := stringField(data, "connection_id")
 
 		m.stateMu.Lock()
+		if checkGen && m.generation != gen {
+			m.stateMu.Unlock()
+			return nil, nil
+		}
 		connChanged := m.wsConnID != "" && newConnID != "" && newConnID != m.wsConnID
 		if connChanged || m.wsConnID == "" {
 			m.wsConnID = newConnID
@@ -1796,6 +1809,8 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 
 	switch eventType {
 	case model.WebsocketEventPosted, model.WebsocketEventPostEdited:
+		m.syncMu.Lock()
+		defer m.syncMu.Unlock()
 		client, err := m.ensureClientLocked()
 		if err != nil {
 			return nil, err
@@ -1887,7 +1902,53 @@ func (m *Manager) HandleWSEvent(ctx context.Context, event *model.WebSocketEvent
 		}
 		return updated, nil
 
+	case model.WebsocketEventPostDeleted:
+		m.syncMu.Lock()
+		defer m.syncMu.Unlock()
+		post := parsePostField(data["post"])
+		if post == nil || post.Id == "" {
+			return nil, nil
+		}
+		storedMsg, gErr := m.db.GetMessage(post.Id)
+		if gErr != nil || storedMsg == nil {
+			return nil, nil
+		}
+		if dErr := m.db.DeleteMessage(post.Id); dErr != nil {
+			return nil, dErr
+		}
+		var updated *store.Item
+		if item, iErr := m.db.GetItem(storedMsg.UnitKey); iErr == nil && item != nil && item.LatestPostID == post.Id {
+			remaining, rErr := m.db.ListMessages(storedMsg.UnitKey, maxThreadMessages)
+			if rErr == nil {
+				if len(remaining) > 0 {
+					last := remaining[len(remaining)-1]
+					updated, _ = m.db.UpdateItem(storedMsg.UnitKey, map[string]any{
+						"latest_post_id": last.PostID,
+						"preview":        engine.MakePostPreview(last.Text, last.Files, nil),
+					})
+				} else if (item.State == "reply" || item.State == "fyi") &&
+					strings.TrimSpace(item.Note) == "" &&
+					strings.TrimSpace(item.Tag) == "" &&
+					item.DueAt == nil {
+					updated, _ = m.db.UpdateItem(storedMsg.UnitKey, map[string]any{
+						"state":        "done",
+						"needs_reply":  false,
+						"unread_count": 0,
+					})
+				}
+			}
+		}
+		m.emitChange(map[string]any{
+			"type":     "refresh",
+			"reason":   string(eventType),
+			"unit_key": storedMsg.UnitKey,
+			"sync":     m.Status(),
+		})
+		return updated, nil
+
 	case model.WebsocketEventReactionAdded, model.WebsocketEventReactionRemoved:
+		m.syncMu.Lock()
+		defer m.syncMu.Unlock()
 		client, err := m.ensureClientLocked()
 		if err != nil {
 			return nil, err
@@ -2245,8 +2306,10 @@ func (m *Manager) ReplyToItem(ctx context.Context, unitKey, text string) (*Reply
 		meSender.DisplayName = me.DisplayName
 	}
 
+	m.syncMu.Lock()
 	updated, err := eng.ProcessPost(created, resolvedCh, meSender, nil, false)
 	if err != nil {
+		m.syncMu.Unlock()
 		return nil, err
 	}
 	if created.ChannelId != "" && created.CreateAt > 0 {
@@ -2255,9 +2318,11 @@ func (m *Manager) ReplyToItem(ctx context.Context, unitKey, text string) (*Reply
 	if updated == nil {
 		updated, err = m.db.GetItem(unitKey)
 		if err != nil {
+			m.syncMu.Unlock()
 			return nil, err
 		}
 	}
+	m.syncMu.Unlock()
 
 	m.emitChange(map[string]any{
 		"type":     "refresh",
@@ -3287,6 +3352,15 @@ func (m *Manager) runLiveLoop(ctx context.Context, client mm.API, gen uint64) {
 		}
 		m.stateMu.Unlock()
 		m.emitChange(map[string]any{"type": "status", "sync": m.Status()})
+	} else {
+		// Always run one watermark catch-up once the first WS `hello` arrives so messages
+		// posted in the gap between initial SyncNow() and WS subscription (including across
+		// any dial retry backoffs) are never silently missed.
+		m.stateMu.Lock()
+		if m.generation == gen {
+			m.needsInitialSync = true
+		}
+		m.stateMu.Unlock()
 	}
 
 	for ctx.Err() == nil {
@@ -3415,7 +3489,7 @@ func (m *Manager) consumeWS(ctx context.Context, ws mm.WSConn, gen uint64) (auth
 				return false, lErr
 			}
 
-			if _, err := m.HandleWSEvent(ctx, ev); err != nil {
+			if _, err := m.handleWSEvent(ctx, ev, gen, true); err != nil {
 				if ctx.Err() != nil {
 					return false, ctx.Err()
 				}

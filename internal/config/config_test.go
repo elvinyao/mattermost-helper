@@ -157,8 +157,16 @@ func TestConnectionStore(t *testing.T) {
 		t.Fatalf("unexpected env view: %+v", vEnv)
 	}
 
-	// Invalid URLs must be rejected.
-	for _, bad := range []string{"ftp://example.com", "javascript:alert(1)", "not-a-url", "https://", "https://ex ample.com"} {
+	// Invalid URLs (including embedded userinfo and control characters) must be rejected.
+	for _, bad := range []string{
+		"ftp://example.com",
+		"javascript:alert(1)",
+		"not-a-url",
+		"https://",
+		"https://ex ample.com",
+		"https://user:pass@example.com",
+		"https://example.com/\x00bad",
+	} {
 		if _, err := cs.Save(bad, "tok-12345", false, true); err == nil {
 			t.Errorf("expected error for invalid URL %q", bad)
 		}
@@ -203,13 +211,27 @@ func TestConnectionStore(t *testing.T) {
 		t.Fatalf("ResolvedConnection.String leaked token: %s", rUI.String())
 	}
 
-	// Saving with empty token and clearToken=false preserves existing token!
-	saved2, err := cs.Save("https://ui2.example.com", "", false, true)
+	// Saving with empty token and clearToken=false on the SAME origin preserves existing token.
+	saved2, err := cs.Save("HTTPS://UI.EXAMPLE.COM:443/subpath", "", false, true)
 	if err != nil {
-		t.Fatalf("Save preserve token failed: %v", err)
+		t.Fatalf("Save preserve token on same origin failed: %v", err)
 	}
-	if saved2.MMURL != "https://ui2.example.com" || saved2.MMToken != "ui-pat-abcd" || !*saved2.VerifySSL {
-		t.Fatalf("expected token preserved, got %+v", saved2)
+	if saved2.MMURL != "https://UI.EXAMPLE.COM:443/subpath" || saved2.MMToken != "ui-pat-abcd" || !*saved2.VerifySSL {
+		t.Fatalf("expected token preserved on same origin, got %+v", saved2)
+	}
+
+	// Changing to a DIFFERENT origin without supplying a new token MUST NOT carry the old PAT!
+	savedCross, err := cs.Save("https://attacker.example.com", "", false, true)
+	if err != nil {
+		t.Fatalf("Save cross-origin URL failed: %v", err)
+	}
+	if savedCross.MMToken != "" {
+		t.Fatalf("cross-origin URL change leaked old token: %q", savedCross.MMToken)
+	}
+
+	// Restore token on ui2.example.com for remaining PublicView/clearToken assertions.
+	if _, err := cs.Save("https://ui2.example.com", "ui-pat-abcd", false, true); err != nil {
+		t.Fatalf("Save ui2 token failed: %v", err)
 	}
 
 	// PublicView never exposes raw token.

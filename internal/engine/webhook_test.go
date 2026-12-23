@@ -435,4 +435,69 @@ func TestWebhookReviewRegressions(t *testing.T) {
 	if err != nil || resolvedMe == nil || resolvedMe.State != "done" {
 		t.Fatalf("/me self-reply should auto-resolve open reply item to done, got %+v err=%v", resolvedMe, err)
 	}
+
+	// 12. Brief confirmation ("ok" / "好的" / "👍") wakes a `waiting` item instead of being swallowed by polite closings.
+	waitRoot := makePost("p-wait-root", "Can we deploy v2 tonight? 麻烦确认", func(p *model.Post) {
+		p.UserId = testMeID
+		p.ChannelId = chNormal.ID
+		p.CreateAt = 2600
+	})
+	waitItem, err := eng.ProcessPost(waitRoot, chNormal, Sender{ID: testMeID, Username: "elvin"}, nil, false)
+	if err != nil || waitItem == nil || waitItem.State != "waiting" {
+		t.Fatalf("setup waiting item failed: %+v err=%v", waitItem, err)
+	}
+	okReply := makePost("p-wait-ok", "ok", func(p *model.Post) {
+		p.UserId = aliceSender().ID
+		p.ChannelId = chNormal.ID
+		p.RootId = waitRoot.Id
+		p.CreateAt = 2700
+	})
+	wokenWait, err := eng.ProcessPost(okReply, chNormal, aliceSender(), nil, false)
+	if err != nil || wokenWait == nil || wokenWait.State != "reply" {
+		t.Fatalf("brief confirmation 'ok' must wake a waiting item to reply, got %+v err=%v", wokenWait, err)
+	}
+
+	// 13. Replying to a snoozed item without matching a reply rule auto-resolves it instead of letting it wake later.
+	snzRoot := makePost("p-snz-root", "@elvin check metrics", func(p *model.Post) {
+		p.ChannelId = chNormal.ID
+		p.CreateAt = 2800
+	})
+	snzItem, err := eng.ProcessPost(snzRoot, chNormal, aliceSender(), []string{testMeID}, false)
+	if err != nil || snzItem == nil {
+		t.Fatalf("setup snzItem failed: %v", err)
+	}
+	until := int64(99_000)
+	if _, err := db.UpdateItem(snzItem.UnitKey, map[string]any{"state": "snoozed", "prev_state": "reply", "snooze_until": until}); err != nil {
+		t.Fatalf("snooze update: %v", err)
+	}
+	snzReply := makePost("p-snz-reply", "Metrics look healthy, all set.", func(p *model.Post) {
+		p.UserId = testMeID
+		p.ChannelId = chNormal.ID
+		p.RootId = snzRoot.Id
+		p.CreateAt = 2900
+	})
+	snzResolved, err := eng.ProcessPost(snzReply, chNormal, Sender{ID: testMeID, Username: "elvin"}, nil, false)
+	if err != nil || snzResolved == nil || snzResolved.State != "done" || snzResolved.SnoozeUntil != nil {
+		t.Fatalf("replying to snoozed reply item should resolve to done with nil snooze_until, got %+v err=%v", snzResolved, err)
+	}
+
+	// 14. Waking a snoozed waiting item (whose waiting_since was cleared on snooze) sets waiting_since so overdue tracking resumes.
+	snzWaitKey := "thread:p-snz-wait"
+	snzUntil := int64(5000)
+	if _, err := db.UpsertItem(store.Item{
+		UnitKey:     snzWaitKey,
+		State:       "snoozed",
+		PrevState:   "waiting",
+		TriggerKind: "reply_rule",
+		SnoozeUntil: &snzUntil,
+	}); err != nil {
+		t.Fatalf("seed snoozed waiting item: %v", err)
+	}
+	if _, err := eng.RunMaintenanceTick(6000); err != nil {
+		t.Fatalf("RunMaintenanceTick wake: %v", err)
+	}
+	woken, err := db.GetItem(snzWaitKey)
+	if err != nil || woken == nil || woken.State != "waiting" || woken.WaitingSince == nil || *woken.WaitingSince != 6000 {
+		t.Fatalf("woken snoozed waiting item must restore waiting_since=6000, got %+v err=%v", woken, err)
+	}
 }

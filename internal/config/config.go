@@ -368,11 +368,17 @@ func MaskToken(token string) string {
 	return "••••" + string(runes[len(runes)-4:])
 }
 
-// ValidateMMURL validates that raw is either empty or an http/https URL with a host.
+// ValidateMMURL validates that raw is either empty or an http/https URL with a host,
+// no control characters, no whitespace, and no embedded userinfo credentials.
 func ValidateMMURL(raw string) (string, error) {
 	cleaned := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if cleaned == "" {
 		return "", nil
+	}
+	for _, r := range cleaned {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid mm_url: must not contain control characters")
+		}
 	}
 	if strings.ContainsAny(cleaned, " \t\r\n") {
 		return "", fmt.Errorf("invalid mm_url: must not contain whitespace")
@@ -385,11 +391,44 @@ func ValidateMMURL(raw string) (string, error) {
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("invalid mm_url scheme %q: must be http or https", u.Scheme)
 	}
-	if u.Host == "" {
+	if u.Host == "" || u.Hostname() == "" {
 		return "", fmt.Errorf("invalid mm_url: host is required")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("invalid mm_url: userinfo is not allowed")
 	}
 	u.Scheme = scheme
 	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// SameOriginURL reports whether two HTTP(S) URLs share the same normalized (scheme, host, port).
+func SameOriginURL(a, b string) bool {
+	ca, errA := ValidateMMURL(a)
+	cb, errB := ValidateMMURL(b)
+	if errA != nil || errB != nil || ca == "" || cb == "" {
+		return false
+	}
+	ua, errA := url.Parse(ca)
+	ub, errB := url.Parse(cb)
+	if errA != nil || errB != nil {
+		return false
+	}
+	norm := func(u *url.URL) (string, string, string) {
+		s := strings.ToLower(u.Scheme)
+		h := strings.ToLower(u.Hostname())
+		p := u.Port()
+		if p == "" {
+			if s == "https" {
+				p = "443"
+			} else if s == "http" {
+				p = "80"
+			}
+		}
+		return s, h, p
+	}
+	sa, ha, pa := norm(ua)
+	sb, hb, pb := norm(ub)
+	return sa == sb && ha == hb && pa == pb
 }
 
 // ConnectionStore manages <data_dir>/connection.json atomically with 0600 permissions.
@@ -436,7 +475,9 @@ func (s *ConnectionStore) loadUnlocked() (ConnectionFile, bool, error) {
 }
 
 // Save validates and persists connection settings atomically (mode 0600).
-// If mmToken is empty and clearToken is false, any previously saved token is preserved.
+// If mmToken is empty and clearToken is false, a previously saved token is preserved
+// ONLY when mmURL targets the same origin as the previously saved URL (preventing
+// accidental or malicious PAT exfiltration when changing servers).
 func (s *ConnectionStore) Save(mmURL, mmToken string, clearToken bool, verifySSL bool) (ConnectionFile, error) {
 	cleanURL, err := ValidateMMURL(mmURL)
 	if err != nil {
@@ -447,16 +488,22 @@ func (s *ConnectionStore) Save(mmURL, mmToken string, clearToken bool, verifySSL
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var existingToken string
+	var (
+		existingURL   string
+		existingToken string
+	)
 	if existing, ok, loadErr := s.loadUnlocked(); loadErr == nil && ok {
+		existingURL = existing.MMURL
 		existingToken = existing.MMToken
 	}
 
-	finalToken := existingToken
+	finalToken := ""
 	if clearToken {
 		finalToken = ""
 	} else if cleanToken != "" {
 		finalToken = cleanToken
+	} else if existingToken != "" && (existingURL == "" || SameOriginURL(existingURL, cleanURL)) {
+		finalToken = existingToken
 	}
 
 	v := verifySSL
@@ -805,14 +852,14 @@ func (s *SettingsStore) Save(settings UserSettings) (UserSettings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := writeFileAtomic(s.dataDir, s.path, ".settings.", payload, 0o644); err != nil {
+	if err := writeFileAtomic(s.dataDir, s.path, ".settings.", payload, 0o600); err != nil {
 		return UserSettings{}, err
 	}
 	return validated, nil
 }
 
 func writeFileAtomic(dir, targetPath, prefix string, payload []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, prefix+"*.tmp")

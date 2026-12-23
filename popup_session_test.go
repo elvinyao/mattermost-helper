@@ -106,6 +106,15 @@ func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
 					return true
 				})
 			}
+			// Guard against hijacking Esc at the WebView2 accelerator level (breaks IME & modals).
+			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Name.Name == "AcceleratorKeyPressed" && fd.Body != nil {
+				ast.Inspect(fd.Body, func(n ast.Node) bool {
+					if id, ok := n.(*ast.Ident); ok && id.Name == "vkEscape" {
+						t.Errorf("%s: AcceleratorKeyPressed must not hijack vkEscape (breaks IME/modals); delegate via bubble-phase WebMessageReceived", name)
+					}
+					return true
+				})
+			}
 		}
 	}
 

@@ -3,8 +3,10 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -956,5 +958,80 @@ func TestMessageFilesReactionsMigrationAndDelta(t *testing.T) {
 	}
 	if len(demoMsg.Reactions) < 2 || demoMsg.Reactions[0].EmojiName != "eyes" || demoMsg.Reactions[1].EmojiName != "+1" || !demoMsg.Reactions[1].Me {
 		t.Fatalf("unexpected demo-p-101 reactions: %+v", demoMsg.Reactions)
+	}
+}
+
+func TestUserIsBotPersistencePermissionsAndAtomicBulkOps(t *testing.T) {
+	// 1. Legacy DB missing users.is_bot migrates idempotently and persists is_bot across reopen.
+	dbPath := filepath.Join(t.TempDir(), "sub", "mm_helper.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);`); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if info, statErr := os.Stat(dbPath); statErr == nil && info.Mode().Perm() != 0o600 {
+			t.Fatalf("db perm = %o, want 0600", info.Mode().Perm())
+		}
+	}
+	if err := db.UpsertUserWithBot("u-bot-1", "alertbot", "Alert Bot", true); err != nil {
+		t.Fatalf("UpsertUserWithBot: %v", err)
+	}
+	// Plain UpsertUser preserves existing is_bot flag on conflict.
+	if err := db.UpsertUser("u-bot-1", "alertbot", "Alert Bot v2"); err != nil {
+		t.Fatalf("UpsertUser: %v", err)
+	}
+	_ = db.Close()
+
+	db2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer db2.Close()
+
+	u, err := db2.GetUser("u-bot-1")
+	if err != nil || u == nil || !u.IsBot || u.DisplayName != "Alert Bot v2" {
+		t.Fatalf("expected persisted is_bot=true after reopen, got %+v err=%v", u, err)
+	}
+
+	// 2. BulkClearFYIWithItems atomically snapshots and clears FYI items.
+	_, _ = db2.UpsertItem(Item{UnitKey: "thread:f1", State: "fyi", TriggerKind: "broadcast"})
+	_, _ = db2.UpsertItem(Item{UnitKey: "thread:r1", State: "reply", TriggerKind: "mention"})
+	cleared, err := db2.BulkClearFYIWithItems()
+	if err != nil || len(cleared) != 1 || cleared[0].UnitKey != "thread:f1" {
+		t.Fatalf("BulkClearFYIWithItems = (%+v, %v)", cleared, err)
+	}
+	f1After, _ := db2.GetItem("thread:f1")
+	if f1After == nil || f1After.State != "done" {
+		t.Fatalf("expected thread:f1 archived to done, got %+v", f1After)
+	}
+
+	// 3. BulkUpdateItems rolls back all updates if any entry fails validation.
+	if _, err := db2.BulkUpdateItems([]BulkItemUpdate{
+		{UnitKey: "thread:f1", Patch: map[string]any{"state": "fyi"}},
+		{UnitKey: "thread:r1", Patch: map[string]any{"state": "not-a-valid-state"}},
+	}); err == nil {
+		t.Fatalf("expected BulkUpdateItems error on invalid state")
+	}
+	f1StillDone, _ := db2.GetItem("thread:f1")
+	if f1StillDone == nil || f1StillDone.State != "done" {
+		t.Fatalf("BulkUpdateItems must remain atomic on validation failure, got %+v", f1StillDone)
+	}
+	n, err := db2.BulkUpdateItems([]BulkItemUpdate{
+		{UnitKey: "thread:f1", Patch: map[string]any{"state": "fyi"}},
+	})
+	if err != nil || n != 1 {
+		t.Fatalf("BulkUpdateItems valid = (%d, %v)", n, err)
 	}
 }

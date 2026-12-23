@@ -68,6 +68,7 @@ func TestBackfillEndpointValidationErrorsAndBroadcast(t *testing.T) {
 		}
 	}
 	badJSONReq := httptest.NewRequest(http.MethodPost, "/api/sync/backfill", strings.NewReader("{bad"))
+	badJSONReq.Host = "127.0.0.1:8787"
 	badJSONReq.Header.Set("Content-Type", "application/json")
 	badJSONRec := httptest.NewRecorder()
 	te.handler.ServeHTTP(badJSONRec, badJSONReq)
@@ -203,6 +204,7 @@ func TestBulkClearDoneEndpoint(t *testing.T) {
 	}
 
 	req415 := httptest.NewRequest(http.MethodPost, "/api/items/bulk-clear-done", nil)
+	req415.Host = "127.0.0.1:8787"
 	req415.Header.Set("Content-Type", "text/plain")
 	rec415 := httptest.NewRecorder()
 	te.handler.ServeHTTP(rec415, req415)

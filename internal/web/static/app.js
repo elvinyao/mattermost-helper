@@ -1393,7 +1393,10 @@
         body: JSON.stringify({ message }),
       });
       appState.replyDrafts.delete(unitKey);
-      els.drawerReply.value = "";
+      const stillOpen = appState.openKey === unitKey;
+      if (stillOpen) {
+        els.drawerReply.value = "";
+      }
       if (res.counts) renderCounts(res.counts);
       if (res.matched_action && EMOJI_ACTIONS.includes(res.matched_action)) {
         const actionLabel = t(`emojiAction.${res.matched_action}`);
@@ -1402,7 +1405,9 @@
         showToast(t("toast.replySent"));
       }
       if (res.item) {
-        appState.openItem = res.item;
+        if (stillOpen) {
+          appState.openItem = res.item;
+        }
         if (res.item.state !== appState.view) {
           appState.items = appState.items.filter((it) => it.unit_key !== unitKey);
           if (appState.selectedKey === unitKey) appState.selectedKey = null;
@@ -1411,7 +1416,9 @@
         }
         renderList();
       }
-      await refreshOpenDetail(false, { scrollToBottom: true });
+      if (stillOpen) {
+        await refreshOpenDetail(false, { scrollToBottom: true });
+      }
     } catch (err) {
       if (err && (err.code === "outcome_unknown" || err.status === 504)) {
         showToast(t("toast.replyOutcomeUnknown"), { tone: "warning", duration: 6500 });
@@ -3269,6 +3276,7 @@
 
   /* SSE */
   function connectEvents() {
+    let hasConnectedOnce = false;
     const es = new EventSource("/api/events");
     es.onmessage = (ev) => {
       try {
@@ -3282,13 +3290,21 @@
           appState.windowOpen = msg.window_open;
           syncWindowOpenUI();
         }
-        if (msg.type === "refresh") scheduleRefresh();
+        if (msg.type === "connected") {
+          if (hasConnectedOnce) {
+            scheduleRefresh();
+          }
+          hasConnectedOnce = true;
+        } else if (msg.type === "refresh") {
+          scheduleRefresh();
+        }
       } catch {
         // ignore malformed keepalive
       }
     };
     es.onerror = () => {
-      if (appState.sync.state !== "demo" && appState.sync.state !== "unconfigured") {
+      const curState = String((appState.sync && appState.sync.state) || "").toLowerCase();
+      if (curState !== "demo" && curState !== "unconfigured" && curState !== "auth_error") {
         renderSyncStatus({ ...appState.sync, state: "reconnecting", error: null, error_code: "stream_disconnected" });
       }
     };

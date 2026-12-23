@@ -45,8 +45,8 @@ const (
 var (
 	mmIDRe         = regexp.MustCompile(`^[a-z0-9]{26}$`)
 	emojiNameRe    = regexp.MustCompile(`^[a-z0-9_+-]{1,64}$`)
-	urlUserinfoRe  = regexp.MustCompile(`(?i)(https?|wss?)://[^/\s?#@]+@`)
-	bearerSecretRe = regexp.MustCompile(`(?i)\bBearer\s+[^\s"',;}\]]+`)
+	urlUserinfoRe  = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*)://[^/\s?#@]+@`)
+	bearerSecretRe = regexp.MustCompile(`(?i)\b(Bearer|Token)\s+[^\s"',;}\]]+`)
 	jsonSecretRe   = regexp.MustCompile(`(?i)"([^"]*(?:token|secret|password|passwd)[^"]*)"\s*:\s*"(?:\\.|[^"\\])*"`)
 	kvSecretRe     = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:token|secret|password|passwd)[a-z0-9_.-]*)\s*=\s*("[^"]*"|'[^']*'|[^\s&"',;}\]]+)`)
 )
@@ -82,7 +82,7 @@ func SanitizeSecret(s string) string {
 		return ""
 	}
 	out := urlUserinfoRe.ReplaceAllString(s, "${1}://[REDACTED]@")
-	out = bearerSecretRe.ReplaceAllString(out, "Bearer [REDACTED]")
+	out = bearerSecretRe.ReplaceAllString(out, "${1} [REDACTED]")
 	out = jsonSecretRe.ReplaceAllString(out, `"${1}":"[REDACTED]"`)
 	out = kvSecretRe.ReplaceAllString(out, "${1}=[REDACTED]")
 	return out
@@ -1486,6 +1486,48 @@ func (w *modelWSConn) Close() error {
 	return nil
 }
 
+// wsStatusSniffConn peeks the first HTTP status line ("HTTP/1.x NNN ...") from the real
+// WebSocket upgrade response without buffering or mutating any stream bytes.
+type wsStatusSniffConn struct {
+	net.Conn
+	status *atomic.Int32
+	done   bool
+	line   []byte
+}
+
+func newWSStatusSniffConn(c net.Conn, status *atomic.Int32) net.Conn {
+	return &wsStatusSniffConn{Conn: c, status: status}
+}
+
+func (c *wsStatusSniffConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if !c.done && n > 0 {
+		for i := 0; i < n && len(c.line) < 64; i++ {
+			b := p[i]
+			c.line = append(c.line, b)
+			if b == '\n' {
+				c.parseLine()
+				c.done = true
+				break
+			}
+		}
+		if !c.done && len(c.line) >= 64 {
+			c.parseLine()
+			c.done = true
+		}
+	}
+	return n, err
+}
+
+func (c *wsStatusSniffConn) parseLine() {
+	parts := strings.SplitN(strings.TrimSpace(string(c.line)), " ", 3)
+	if len(parts) >= 2 && strings.HasPrefix(strings.ToUpper(parts[0]), "HTTP/") {
+		if code, err := strconv.Atoi(parts[1]); err == nil && code >= 100 && code <= 599 {
+			c.status.Store(int32(code))
+		}
+	}
+}
+
 // DialWebSocket opens a Mattermost v4 WebSocket connection using the official SDK client,
 // with proxy + custom TLS config and Reliable WebSocket query params when connID != "".
 func (c *Client) DialWebSocket(ctx context.Context, connID string, seq int64) (WSConn, error) {
@@ -1504,9 +1546,10 @@ func (c *Client) DialWebSocket(ctx context.Context, connID string, seq int64) (W
 
 	// Abort an in-flight WebSocket HTTP upgrade if ctx cancels after TCP dial succeeds.
 	var (
-		connMu      sync.Mutex
-		dialedConn  net.Conn
-		handshakeOK bool
+		connMu        sync.Mutex
+		dialedConn    net.Conn
+		handshakeOK   bool
+		sniffedStatus atomic.Int32
 	)
 	doneCh := make(chan struct{})
 	defer close(doneCh)
@@ -1522,28 +1565,58 @@ func (c *Client) DialWebSocket(ctx context.Context, connID string, seq int64) (W
 		}
 	}()
 
+	dialRaw := func(_ context.Context, network, addr string) (net.Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		nd := &net.Dialer{Timeout: c.timeout, KeepAlive: 30 * time.Second}
+		conn, err := nd.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		connMu.Lock()
+		if ctx.Err() != nil {
+			connMu.Unlock()
+			_ = conn.Close()
+			return nil, ctx.Err()
+		}
+		dialedConn = conn
+		connMu.Unlock()
+		return conn, nil
+	}
+
+	isTLS := strings.HasPrefix(strings.ToLower(wsBase), "wss://")
 	dialer := &websocket.Dialer{
 		Proxy:            http.ProxyFromEnvironment,
 		HandshakeTimeout: c.timeout,
 		TLSClientConfig:  tlsClone,
-		NetDialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			nd := &net.Dialer{Timeout: c.timeout, KeepAlive: 30 * time.Second}
-			conn, err := nd.DialContext(ctx, network, addr)
+		NetDialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			raw, err := dialRaw(dctx, network, addr)
 			if err != nil {
 				return nil, err
 			}
-			connMu.Lock()
-			if ctx.Err() != nil {
-				connMu.Unlock()
-				_ = conn.Close()
-				return nil, ctx.Err()
+			if !isTLS {
+				return newWSStatusSniffConn(raw, &sniffedStatus), nil
 			}
-			dialedConn = conn
-			connMu.Unlock()
-			return conn, nil
+			return raw, nil
+		},
+		NetDialTLSContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			raw, err := dialRaw(dctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			cfg := tlsClone.Clone()
+			if cfg.ServerName == "" {
+				if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+					cfg.ServerName = host
+				}
+			}
+			tlsConn := tls.Client(raw, cfg)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				_ = raw.Close()
+				return nil, err
+			}
+			return newWSStatusSniffConn(tlsConn, &sniffedStatus), nil
 		},
 	}
 
@@ -1572,6 +1645,22 @@ func (c *Client) DialWebSocket(ctx context.Context, connID string, seq int64) (W
 			return nil, ctx.Err()
 		}
 		if errors.Is(err, websocket.ErrBadHandshake) {
+			if code := int(sniffedStatus.Load()); code > 0 {
+				if code == http.StatusUnauthorized || code == http.StatusForbidden {
+					return nil, &AuthError{
+						StatusCode: code,
+						Message:    fmt.Sprintf("WebSocket handshake rejected (%d)", code),
+						Err:        err,
+					}
+				}
+				return nil, &MattermostError{
+					StatusCode: code,
+					Message:    fmt.Sprintf("WebSocket handshake failed (%d): %s", code, extractErrorDetail(err, code)),
+					Err:        err,
+				}
+			}
+			// Fallback only when an HTTP CONNECT proxy bypassed NetDialTLSContext;
+			// accept only 401 here so non-Upgrade WAF 403s never permanently halt sync.
 			if authErr := c.checkHandshakeAuthError(ctx, connID, seq); authErr != nil {
 				return nil, authErr
 			}
@@ -1590,8 +1679,8 @@ func (c *Client) DialWebSocket(ctx context.Context, connID string, seq int64) (W
 	return &modelWSConn{wsc: wsc}, nil
 }
 
-// checkHandshakeAuthError probes the WebSocket URL via HTTP when gorilla/websocket returns
-// ErrBadHandshake (since model.NewWebSocketClient discards the *http.Response status code).
+// checkHandshakeAuthError probes the WebSocket URL via HTTP only as a proxy fallback when
+// the real upgrade status could not be observed directly; only 401 is treated as AuthError.
 func (c *Client) checkHandshakeAuthError(ctx context.Context, connID string, seq int64) *AuthError {
 	probeURL := c.baseURL + model.APIURLSuffix + "/websocket"
 	if connID != "" {
@@ -1615,7 +1704,7 @@ func (c *Client) checkHandshakeAuthError(ctx context.Context, connID string, seq
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 	}()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+	if resp.StatusCode == http.StatusUnauthorized {
 		return &AuthError{
 			StatusCode: resp.StatusCode,
 			Message:    fmt.Sprintf("WebSocket handshake rejected (%d)", resp.StatusCode),

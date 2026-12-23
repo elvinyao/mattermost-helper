@@ -113,7 +113,10 @@ func TestStdLogKeywordsLevelsPanicAndSecretRedaction(t *testing.T) {
 	lg.Error("error direct Bearer pat-direct-999")
 	lg.LogPanic("panic with token=tok-panic-000", []byte("goroutine 1 [running]:\nmain.go:42 Bearer pat-stack-111\n"))
 
-	// Multi-line write through StdLogWriter only persists matching lines.
+	// Multi-line error write beginning with [ERROR] (e.g. recovered panic stack trace) preserves full stack.
+	stdLog.Printf("[ERROR] web: panic recovered on GET /api/x: Token pat-tok-hdr-555\ngoroutine 42 [running]:\nmattermost-helper/internal/web.serve()\n\t/workspace/internal/web/router.go:701 +0x42")
+
+	// Multi-line write through StdLogWriter starting with an info line only persists matching lines.
 	n, err := lg.StdLogWriter().Write([]byte("plain info line\n[ERROR] multi-line boom Bearer pat-multi-222\nanother info line\n"))
 	if err != nil {
 		t.Fatalf("StdLogWriter.Write failed: %v", err)
@@ -151,6 +154,7 @@ func TestStdLogKeywordsLevelsPanicAndSecretRedaction(t *testing.T) {
 		"tok-panic-000",
 		"pat-stack-111",
 		"pat-multi-222",
+		"pat-tok-hdr-555",
 	}
 	for _, s := range secrets {
 		if strings.Contains(disk, s) {
@@ -172,6 +176,9 @@ func TestStdLogKeywordsLevelsPanicAndSecretRedaction(t *testing.T) {
 		"[PANIC] panic with token=[REDACTED]",
 		"main.go:42 Bearer [REDACTED]",
 		"[ERROR] multi-line boom Bearer [REDACTED]",
+		"[ERROR] web: panic recovered on GET /api/x: Token [REDACTED]",
+		"goroutine 42 [running]:",
+		"/workspace/internal/web/router.go:701 +0x42",
 	}
 	for _, want := range mustContain {
 		if !strings.Contains(disk, want) {

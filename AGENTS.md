@@ -46,7 +46,9 @@ bash .agent/run.sh cleanup
   - Every `windows.NewCallback` / `combridge.RegisterVTable` target must take only pointer-sized scalar params and return one pointer-sized type (`uintptr`, `int`, `uint`, `*T`, `Handle`, `Pointer`).
   - COM `HRESULT` is 32-bit signed (`int32(uint32(hr)) < 0`, via `wv2HR`), never `int64(hr)`.
   - Never perform COM teardown or `DestroyWindow` re-entrantly inside `ProcessFailed` — defer via `PostMessage(wmCloseApp)`.
+  - Never hijack `vkEscape` inside `AcceleratorKeyPressed` (breaks Japanese/Chinese IME and Mattermost modals) — minimize only on unhandled bubble-phase `Escape` in `popupEscapeInitScript`.
   - Mid-init STA abort must drain pending callbacks instead of tearing down mid-callback.
+- **External URL launching (`internal/web/open_url_windows.go`)**: Always use Win32 `ShellExecuteW` directly — never `cmd /c start`, which triggers `%VAR%` expansion and breaks query strings (`&`), percent-encoded UTF-8 (`%`), and parentheses.
 - **Native notifications (`notify_lifecycle.go` / `notify_windows.go`)**:
   - Keep state machine transitions in platform-neutral `notify_lifecycle.go` so Linux `-race` tests cover them.
   - `Shell_NotifyIconW(NIF_INFO)` hides its transient icon via `NIS_HIDDEN`; if `hideIcon` returns `false`, reset `iconAdded = false` so the next `Show()` recovers after Explorer restarts.
@@ -56,9 +58,11 @@ bash .agent/run.sh cleanup
 - **Webhook identity & filter symmetry**:
   - Webhooks carry the *creator's* `UserId` + `props.from_webhook == "true"`. Branch A (self-replies) MUST require `!fromWebhook` and allow `model.PostTypeMe` (`"me"`) while ignoring plugin/custom posts.
   - Resolve webhook names via `WebhookOverrideUsername(post.Props)` (`override_username` → `webhook_display_name`, skipping generic `"webhook"`).
-  - `ignore_bots=true` still allows explicit `@me` (excluding quoted `> @me`), `isVIPChannel`, and `isVIPSender`.
+  - `ignore_bots=true` still allows explicit `@me` (excluding quoted `> @me`), `isVIPChannel`, and `isVIPSender`. Persist `users.is_bot` in SQLite so bot filtering survives restarts and `Reload()`.
   - `muted_users` applies to 1:1 DMs only; for webhooks it matches `WebhookOverrideUsername`, never the human creator's mute status.
   - `muted_channels` suppresses broadcasts (`@all`/`@channel`/`@here`) and noise, allowing only direct human `@me` mentions.
+  - Polite-closing suppression exempts both `reply` and `waiting` states so brief confirmations (`ok`/`好的`/`👍`) wake `waiting` items; waking a snoozed `waiting` item restores `waiting_since`.
+- **Sync ordering & gap prevention**: Run one watermark catch-up on the first WS `hello` (`needsInitialSync = true` after initial `SyncNow`) so messages arriving during dial/backoff are never missed. Serialize WS post/reaction/delete mutations with `m.syncMu` and drain `syncMu`/tray sync before `db.Close()`.
 - **Deep links**: Always construct `/<team_name>/pl/<post_id>` (works for channels, DMs, and GMs); use `/_redirect/pl/<post_id>` only when the user belongs to no team.
 - **Backfill safety**: `ProcessPost` is not idempotent for incoming posts (replaying reopens `done` items and inflates `unread_count`). Backfill must skip posts already stored in `messages` or not newer than the item's latest activity, and cap its lookback window at `done_retention_days * 24h`.
 - **File enrichment (`enrichStoredPostFiles`)**: Compare exact sorted file-ID sets (not slice lengths) so 2→1, 1→1 swaps, and attachment removals sync accurately. Cache fetched signatures in bounded `fileFetchSig` only after `UpdateMessageFiles` succeeds to avoid infinite re-fetches on posts with deleted files (`DeleteAt > 0`).
@@ -67,11 +71,13 @@ bash .agent/run.sh cleanup
 ### 3. API, WebSocket & Security (`internal/mm/`, `internal/web/`, `internal/applog/`)
 - **WebSocket HTTP/2 ALPN bug**: `http.Transport` with `ForceAttemptHTTP2` mutates a shared `tls.Config` to advertise `h2`. `DialWebSocket` MUST clone `tls.Config` and force `NextProtos = ["http/1.1"]`.
 - **Typed errors & non-retry**: Keep `AuthError` (401), `PermissionError` (403), and `RateLimitError` (429) distinct. Never retry `CreatePost` on uncertain network errors — surface `OutcomeUnknownError` (HTTP 504 `outcome_unknown`) so replies are never duplicated.
-- **Secret redaction**: Sanitize every error log, panic trace, and `applog` write with `mm.SanitizeSecret`. Never log raw PATs, `Bearer` headers, or URL credentials.
+- **Secret redaction & logging**: Sanitize every error log, HTTP error response, panic trace, and `applog` write with `mm.SanitizeSecret` (including both `Bearer` and `Token` auth schemes). `StdLogWriter` must persist full multi-line records when line 1 matches a persisted level/keyword so panic stack traces reach `data/error.log`. Keep `data/` (`0700`) and `mm_helper.db`/`settings.json`/`connection.json`/`error.log` (`0600`).
 - **Web router boundaries**:
-  - State-changing `/api/*` routes require `requireSameOriginMiddleware` (`Sec-Fetch-Site`, `Origin`/`Referer`) and `application/json` (HTTP 415 otherwise).
-  - `POST /api/open-window` must validate the target URL against the configured Mattermost server origin (`validateSameOriginHTTPURL`).
-  - `/api/files/:file_id` must keep `Cross-Origin-Resource-Policy: same-origin`, `Content-Security-Policy: default-src 'none'; sandbox`, `nosniff`, inline-image MIME allowlist, and `RouterConfig.MaxProxyFileBytes` (413 for known oversized files; `panic(http.ErrAbortHandler)` to abort oversized chunked streams; no mutable package-level limit var).
+  - `requireAllowedHostMiddleware` rejects DNS-rebound `Host` headers on all routes before handlers run.
+  - State-changing `/api/*` routes require `requireSameOriginMiddleware` (`Sec-Fetch-Site`, `Origin`/`Referer`) and `application/json` (including rejecting empty `Content-Type` on browser-originated requests; HTTP 415 otherwise).
+  - `PUT /api/connection` and `ConnectionStore.Save` must NEVER carry an existing PAT across an origin change (`config.SameOriginURL`).
+  - `POST /api/open-url` is gated to desktop mode (`cfg.DesktopMode || cfg.OpenURL != nil`); `POST /api/open-window` validates target URL against the configured Mattermost server origin (`validateSameOriginHTTPURL`).
+  - `/api/files/:file_id` must keep `Cross-Origin-Resource-Policy: same-origin`, `Content-Security-Policy: default-src 'none'; sandbox`, `nosniff`, inline-image MIME allowlist, and `RouterConfig.MaxProxyFileBytes` (413 for known oversized files; `io.CopyN` + `panic(http.ErrAbortHandler)` to abort oversized chunked streams; no mutable package-level limit var).
   - Custom recovery middleware re-panics `http.ErrAbortHandler`, logs sanitized `debug.Stack()`, and checks `!c.Writer.Written()` before writing 500.
 - **Frontend UI (`internal/web/static/`)**:
   - CSP forbids inline scripts/styles and external images (`img-src 'self' data:`); Markdown renderer must strip raw HTML and never emit external `<img>` tags.

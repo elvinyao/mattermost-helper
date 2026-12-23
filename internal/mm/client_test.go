@@ -1892,3 +1892,40 @@ func TestClientDrawerEndpointsWriteSafetyAndDownloadFile(t *testing.T) {
 		t.Fatalf("DownloadFile 429 expected *MattermostError(429) & *RateLimitError, got %T: %v", err, err)
 	}
 }
+
+func TestSanitizeSecretRedactsTokenSchemeAndWSHandshakeNoProbeWAF403(t *testing.T) {
+	if got := SanitizeSecret("Authorization: Token pat-token-999 failed"); got != "Authorization: Token [REDACTED] failed" {
+		t.Fatalf("SanitizeSecret missed Token scheme: %q", got)
+	}
+
+	// Server returns 502 on real WebSocket Upgrade, and 403 on plain non-Upgrade GET (simulating WAF).
+	// DialWebSocket MUST observe 502 directly from the Upgrade response (1 request total) and return
+	// transient *MattermostError, NEVER issuing a second GET probe that gets misclassified as *AuthError!
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, "pat-test", true, WithHTTPClient(srv.Client()))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	_, err = client.DialWebSocket(context.Background(), "", 0)
+	var authErr *AuthError
+	var mmErr *MattermostError
+	if errors.As(err, &authErr) {
+		t.Fatalf("non-Upgrade WAF 403 must NOT trigger *AuthError: %v", err)
+	}
+	if !errors.As(err, &mmErr) || mmErr.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected *MattermostError(502), got %T: %v", err, err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected exactly 1 WS handshake request (no second HTTP probe), got %d", hits.Load())
+	}
+}

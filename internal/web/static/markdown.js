@@ -2,6 +2,8 @@
   "use strict";
 
   const MAX_NEST_DEPTH = 4;
+  const MAX_MARKDOWN_CHARS = 65536;
+  const MAX_INLINE_SCAN = 2048;
   const BARE_URL_RE = /^https?:\/\/[^\s<>]+/i;
   const MENTION_RE = /^@(all|channel|here|[A-Za-z0-9][A-Za-z0-9._-]{0,63})(?![A-Za-z0-9._-])/;
   const DOMAIN_LABEL_RE =
@@ -43,6 +45,7 @@
 
   function extractLabelHost(label) {
     const clean = String(label || "")
+      .replace(/\\([\\`*_~[\]()#+-])/g, "$1")
       .trim()
       .replace(/^[*_~`]+|[*_~`]+$/g, "")
       .trim();
@@ -153,7 +156,8 @@
   function parseBracketed(str, startIdx) {
     if (str[startIdx] !== "[") return null;
     let depth = 0;
-    for (let i = startIdx; i < str.length; i += 1) {
+    const limit = Math.min(str.length, startIdx + MAX_INLINE_SCAN);
+    for (let i = startIdx; i < limit; i += 1) {
       const ch = str[i];
       if (ch === "\\") {
         i += 1;
@@ -173,7 +177,8 @@
   function parseParenTarget(str, openIdx) {
     if (str[openIdx] !== "(") return null;
     let depth = 0;
-    for (let i = openIdx; i < str.length; i += 1) {
+    const limit = Math.min(str.length, openIdx + MAX_INLINE_SCAN);
+    for (let i = openIdx; i < limit; i += 1) {
       const ch = str[i];
       if (ch === "\\") {
         i += 1;
@@ -236,19 +241,42 @@
     return Boolean(ch) && /[A-Za-z0-9_]/.test(ch);
   }
 
+  function findClosingBackticks(str, startIdx, ticks) {
+    let i = startIdx;
+    const limit = Math.min(str.length, startIdx + MAX_INLINE_SCAN);
+    while (i < limit) {
+      if (str[i] === "`") {
+        let run = 1;
+        while (i + run < str.length && str[i + run] === "`") run += 1;
+        if (run === ticks) {
+          return i;
+        }
+        i += run;
+        continue;
+      }
+      i += 1;
+    }
+    return -1;
+  }
+
   function findClosingDelim(str, startIdx, delim) {
     let i = startIdx;
-    while (i < str.length) {
+    const limit = Math.min(str.length, startIdx + MAX_INLINE_SCAN);
+    while (i < limit) {
       if (str[i] === "\\") {
         i += 2;
         continue;
       }
       if (str[i] === "`") {
-        const nextTick = str.indexOf("`", i + 1);
-        if (nextTick > i) {
-          i = nextTick + 1;
+        let ticks = 1;
+        while (i + ticks < str.length && str[i + ticks] === "`") ticks += 1;
+        const closeTicks = findClosingBackticks(str, i + ticks, ticks);
+        if (closeTicks >= 0) {
+          i = closeTicks + ticks;
           continue;
         }
+        i += ticks;
+        continue;
       }
       if (str.startsWith(delim, i)) {
         return i;
@@ -285,12 +313,12 @@
         continue;
       }
 
-      // Inline code (`...` or ``...``)
+      // Inline code (`...` or ``...``): require exact-length closing backtick run;
+      // on unclosed runs emit the entire run literally so multi-backtick opens never re-enter.
       if (ch === "`") {
         let ticks = 1;
         while (text[i + ticks] === "`") ticks += 1;
-        const closeDelim = "`".repeat(ticks);
-        const closeIdx = text.indexOf(closeDelim, i + ticks);
+        const closeIdx = findClosingBackticks(text, i + ticks, ticks);
         if (closeIdx > i + ticks) {
           flushBuf();
           const codeEl = document.createElement("code");
@@ -300,6 +328,9 @@
           i = closeIdx + ticks;
           continue;
         }
+        buf += text.slice(i, i + ticks);
+        i += ticks;
+        continue;
       }
 
       // External Markdown image: ![alt](url) -> NEVER create <img>, render safe link pill or plain text
@@ -702,6 +733,14 @@
     const normalized = String(text || "").replace(/\r\n?/g, "\n");
     if (!normalized.trim()) {
       return document.createDocumentFragment();
+    }
+    if (normalized.length > MAX_MARKDOWN_CHARS) {
+      const frag = document.createDocumentFragment();
+      const pre = document.createElement("p");
+      pre.className = "md-p";
+      pre.textContent = normalized;
+      frag.appendChild(pre);
+      return frag;
     }
     return renderBlocks(normalized.split("\n"), opts, 0);
   }

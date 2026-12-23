@@ -10,6 +10,7 @@ import (
 	"log"
 	"math"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -204,7 +205,7 @@ func validateSafeURL(raw string, allowMattermost bool) (string, error) {
 			return "", errors.New("url contains control characters")
 		}
 	}
-	if strings.ContainsAny(cleaned, " \t\r\n&|<>^\"'`;$()!%\\") {
+	if strings.ContainsAny(cleaned, " \t\r\n<>\"'`\\|") {
 		return "", errors.New("url contains disallowed characters")
 	}
 	u, err := url.Parse(cleaned)
@@ -291,20 +292,14 @@ func validateSameOriginHTTPURL(raw, allowedBaseURL string) (string, error) {
 	return clean, nil
 }
 
-// OpenExternalURL validates rawURL and launches it using the OS default handler.
+// OpenExternalURL validates rawURL and launches it using the OS default handler
+// (ShellExecuteW on Windows, open on macOS, xdg-open on Linux — never via a shell).
 func OpenExternalURL(rawURL string) error {
 	clean, err := ValidateExternalURL(rawURL)
 	if err != nil {
 		return err
 	}
-	cmd := buildOpenURLCmd(clean)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go func() {
-		_ = cmd.Wait()
-	}()
-	return nil
+	return openExternalURLPlatform(clean)
 }
 
 // RouterConfig configures the Gin HTTP/SSE server.
@@ -484,6 +479,53 @@ func requireSameOriginMiddleware() gin.HandlerFunc {
 	}
 }
 
+func extractHostWithoutPort(rawHost string) string {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return ""
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	}
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	return strings.ToLower(strings.TrimSuffix(h, "."))
+}
+
+func isAllowedHostHeader(rawHost, bindHost string) bool {
+	host := extractHostWithoutPort(rawHost)
+	if host == "" {
+		return false
+	}
+	switch host {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+	cleanBind := extractHostWithoutPort(bindHost)
+	if cleanBind == "0.0.0.0" || cleanBind == "::" {
+		return net.ParseIP(host) != nil
+	}
+	if cleanBind != "" && host == cleanBind {
+		return true
+	}
+	return false
+}
+
+// requireAllowedHostMiddleware rejects DNS-rebound Host headers (e.g. evil.example:8787)
+// before any read or write route executes.
+func requireAllowedHostMiddleware(bindHost string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !isAllowedHostHeader(c.Request.Host, bindHost) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"error":  "invalid host header",
+				"detail": "invalid host header",
+				"code":   "invalid_host",
+			})
+			return
+		}
+		c.Next()
+	}
+}
+
 func checkJSONContentType(raw string) error {
 	ct := strings.TrimSpace(raw)
 	if ct == "" {
@@ -494,6 +536,28 @@ func checkJSONContentType(raw string) error {
 		return errUnsupportedMediaType
 	}
 	return nil
+}
+
+func checkRequestJSONContentType(req *http.Request) error {
+	if req == nil {
+		return nil
+	}
+	ct := strings.TrimSpace(req.Header.Get("Content-Type"))
+	if ct == "" {
+		// Require explicit application/json on browser-originated requests to block no-cors POSTs.
+		if strings.TrimSpace(req.Header.Get("Origin")) != "" || strings.TrimSpace(req.Header.Get("Sec-Fetch-Site")) != "" {
+			return errUnsupportedMediaType
+		}
+		return nil
+	}
+	return checkJSONContentType(ct)
+}
+
+func safeErrMsg(err error) string {
+	if err == nil {
+		return ""
+	}
+	return mm.SanitizeSecret(err.Error())
 }
 
 func writeDecodeError(c *gin.Context, err error) {
@@ -567,9 +631,10 @@ func writeSyncActionError(c *gin.Context, err error) {
 			"code":   "not_connected",
 		})
 	default:
+		msg := safeErrMsg(err)
 		c.JSON(http.StatusBadGateway, gin.H{
-			"error":  err.Error(),
-			"detail": err.Error(),
+			"error":  msg,
+			"detail": msg,
 		})
 	}
 }
@@ -604,11 +669,11 @@ func contentTypeForPath(name string, data []byte) string {
 }
 
 func decodeOptionalJSONBody(req *http.Request, dst any) error {
-	if err := checkJSONContentType(req.Header.Get("Content-Type")); err != nil {
-		return err
-	}
 	if req == nil || req.Body == nil {
-		return nil
+		return checkRequestJSONContentType(req)
+	}
+	if err := checkRequestJSONContentType(req); err != nil {
+		return err
 	}
 	limited := io.LimitReader(req.Body, maxRequestBodyBytes)
 	raw, err := io.ReadAll(limited)
@@ -625,7 +690,7 @@ func decodeJSONBody(req *http.Request, dst any) error {
 	if req == nil || req.Body == nil {
 		return errors.New("request body is empty")
 	}
-	if err := checkJSONContentType(req.Header.Get("Content-Type")); err != nil {
+	if err := checkRequestJSONContentType(req); err != nil {
 		return err
 	}
 	limited := io.LimitReader(req.Body, maxRequestBodyBytes)
@@ -712,7 +777,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			}
 		}()
 		c.Next()
-	}, securityHeadersMiddleware())
+	}, requireAllowedHostMiddleware(cfg.Env.Host), securityHeadersMiddleware())
 
 	// Embedded Web UI
 	serveIndex := func(c *gin.Context) {
@@ -796,21 +861,17 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	})
 
 	api.POST("/items/bulk-clear-fyi", func(c *gin.Context) {
-		if ctErr := checkJSONContentType(c.GetHeader("Content-Type")); ctErr != nil {
+		if ctErr := checkRequestJSONContentType(c.Request); ctErr != nil {
 			writeDecodeError(c, ctErr)
 			return
 		}
-		fyiItems, listErr := cfg.DB.ListItemsFiltered("fyi", "", "", "")
-		if listErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"detail": listErr.Error()})
-			return
-		}
-		cleared, clearErr := cfg.DB.BulkClearFYI()
+		fyiItems, clearErr := cfg.DB.BulkClearFYIWithItems()
 		if clearErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"detail": clearErr.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": safeErrMsg(clearErr)})
 			return
 		}
-		if cleared == 0 || fyiItems == nil {
+		cleared := len(fyiItems)
+		if fyiItems == nil {
 			fyiItems = []store.Item{}
 		}
 		if cleared > 0 {
@@ -821,7 +882,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		}
 		counts, countErr := cfg.DB.CountsByState()
 		if countErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"detail": countErr.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": safeErrMsg(countErr)})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{
@@ -832,13 +893,13 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	})
 
 	api.POST("/items/bulk-clear-done", func(c *gin.Context) {
-		if ctErr := checkJSONContentType(c.GetHeader("Content-Type")); ctErr != nil {
+		if ctErr := checkRequestJSONContentType(c.Request); ctErr != nil {
 			writeDecodeError(c, ctErr)
 			return
 		}
 		deleted, clearErr := cfg.DB.BulkClearDone()
 		if clearErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"detail": clearErr.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": safeErrMsg(clearErr)})
 			return
 		}
 		if deleted > 0 {
@@ -873,11 +934,8 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			return
 		}
 
-		// Validate all entries before applying any updates.
-		prepared := make([]struct {
-			unitKey string
-			updates map[string]any
-		}, 0, len(payload.Items))
+		// Validate all entries before applying any updates atomically in one transaction.
+		prepared := make([]store.BulkItemUpdate, 0, len(payload.Items))
 
 		for i, entry := range payload.Items {
 			unitKey := strings.TrimSpace(entry.UnitKey)
@@ -943,25 +1001,13 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 					upd["due_at"] = *entry.DueAt.Value
 				}
 			}
-			prepared = append(prepared, struct {
-				unitKey string
-				updates map[string]any
-			}{unitKey: unitKey, updates: upd})
+			prepared = append(prepared, store.BulkItemUpdate{UnitKey: unitKey, Patch: upd})
 		}
 
-		restored := 0
-		for _, p := range prepared {
-			if len(p.updates) == 0 {
-				continue
-			}
-			item, updErr := cfg.DB.UpdateItem(p.unitKey, p.updates)
-			if updErr != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"detail": updErr.Error()})
-				return
-			}
-			if item != nil {
-				restored++
-			}
+		restored, updErr := cfg.DB.BulkUpdateItems(prepared)
+		if updErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": safeErrMsg(updErr)})
+			return
 		}
 
 		if restored > 0 {
@@ -1476,11 +1522,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 				log.Printf("[WARN] web: file proxy stream interrupted (%s): %s", fileID, mm.SanitizeSecret(copyErr.Error()))
 				return
 			}
-			// For unknown/chunked upstream sizes, probe 1 extra byte so oversized files abort
-			// instead of delivering a silently truncated 200 OK body.
+			// For unknown/chunked upstream sizes, probe 1 extra byte (looping across zero-byte reads)
+			// so oversized files abort instead of delivering a silently truncated 200 OK body.
 			if stream.Size <= 0 && written == maxProxyBytes {
-				var extra [1]byte
-				if n, _ := stream.Body.Read(extra[:]); n > 0 {
+				if n, _ := io.CopyN(io.Discard, stream.Body, 1); n > 0 {
 					log.Printf("[WARN] web: chunked file proxy exceeded %d bytes (%s); aborting stream", maxProxyBytes, fileID)
 					panic(http.ErrAbortHandler)
 				}
@@ -1492,7 +1537,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 
 	// Manual sync trigger
 	api.POST("/sync", func(c *gin.Context) {
-		if ctErr := checkJSONContentType(c.GetHeader("Content-Type")); ctErr != nil {
+		if ctErr := checkRequestJSONContentType(c.Request); ctErr != nil {
 			writeDecodeError(c, ctErr)
 			return
 		}
@@ -1503,7 +1548,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		if cfg.Sync != nil {
 			result, syncErr = cfg.Sync.SyncNow(c.Request.Context())
 			if syncErr != nil {
-				c.JSON(http.StatusBadGateway, gin.H{"detail": syncErr.Error()})
+				c.JSON(http.StatusBadGateway, gin.H{"detail": safeErrMsg(syncErr)})
 				return
 			}
 		}
@@ -1568,9 +1613,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 					"code":   "auth_error",
 				})
 			default:
+				msg := safeErrMsg(bfErr)
 				c.JSON(http.StatusBadGateway, gin.H{
-					"error":  bfErr.Error(),
-					"detail": bfErr.Error(),
+					"error":  msg,
+					"detail": msg,
 				})
 			}
 			return
@@ -1676,16 +1722,20 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			verifySSL = *payload.VerifySSL
 		}
 
-		// Preserve active env token if connection.json doesn't exist yet and user didn't replace or clear it.
+		// Preserve active env token if connection.json doesn't exist yet and user didn't replace
+		// or clear it — ONLY when targeting the same Mattermost origin (never forward an env PAT
+		// to a different host).
 		effectiveToken := strings.TrimSpace(payload.MMToken)
 		if !payload.ClearToken && effectiveToken == "" {
 			if _, exists, loadErr := cfg.Connections.Load(); loadErr == nil && !exists {
-				effectiveToken = strings.TrimSpace(cfg.Env.MMToken)
+				if strings.TrimSpace(cfg.Env.MMURL) == "" || config.SameOriginURL(cfg.Env.MMURL, payload.MMURL) {
+					effectiveToken = strings.TrimSpace(cfg.Env.MMToken)
+				}
 			}
 		}
 
 		if _, saveErr := cfg.Connections.Save(payload.MMURL, effectiveToken, payload.ClearToken, verifySSL); saveErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"detail": saveErr.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"detail": safeErrMsg(saveErr)})
 			return
 		}
 
@@ -1708,6 +1758,14 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 
 	// External URL launcher for desktop mode
 	api.POST("/open-url", func(c *gin.Context) {
+		if !cfg.DesktopMode && cfg.OpenURL == nil {
+			c.JSON(http.StatusForbidden, gin.H{
+				"error":  "open-url is only available in desktop mode",
+				"detail": "open-url is only available in desktop mode",
+				"code":   "desktop_only",
+			})
+			return
+		}
 		var payload openURLPayload
 		if decErr := decodeJSONBody(c.Request, &payload); decErr != nil {
 			writeDecodeError(c, decErr)
@@ -1719,7 +1777,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			return
 		}
 		if openErr := openURLFn(clean); openErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"detail": openErr.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": safeErrMsg(openErr)})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true})
@@ -1761,7 +1819,7 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 			return
 		}
 		if openErr := openWindowFn(clean); openErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"detail": openErr.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": safeErrMsg(openErr)})
 			return
 		}
 		open := isWindowOpen()
@@ -1777,13 +1835,13 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 
 	// Force-close dedicated reusable Mattermost window for desktop mode
 	api.POST("/close-window", func(c *gin.Context) {
-		if ctErr := checkJSONContentType(c.GetHeader("Content-Type")); ctErr != nil {
+		if ctErr := checkRequestJSONContentType(c.Request); ctErr != nil {
 			writeDecodeError(c, ctErr)
 			return
 		}
 		if cfg.CloseWindow != nil {
 			if closeErr := cfg.CloseWindow(); closeErr != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"detail": closeErr.Error()})
+				c.JSON(http.StatusInternalServerError, gin.H{"detail": safeErrMsg(closeErr)})
 				return
 			}
 		}

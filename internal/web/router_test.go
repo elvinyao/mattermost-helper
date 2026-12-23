@@ -378,6 +378,7 @@ func doReq(t *testing.T, h http.Handler, method, target string, body any) *httpt
 		r = bytes.NewReader(raw)
 	}
 	req := httptest.NewRequest(method, target, r)
+	req.Host = "127.0.0.1:8787"
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -996,6 +997,7 @@ func TestToggleReactionEndpoint(t *testing.T) {
 	}
 
 	req415 := httptest.NewRequest(http.MethodPost, "/api/items/dm:ch-alice/reactions", strings.NewReader(`{"post_id":"p1","emoji":"+1","action":"add"}`))
+	req415.Host = "127.0.0.1:8787"
 	req415.Header.Set("Content-Type", "text/plain")
 	rec415 := httptest.NewRecorder()
 	te.handler.ServeHTTP(rec415, req415)
@@ -1350,14 +1352,14 @@ func TestLocalhostCSRFGuardAndContentType(t *testing.T) {
 			method:  http.MethodPost,
 			target:  "/api/sync",
 			host:    "localhost:8787",
-			headers: map[string]string{"Sec-Fetch-Site": "SAME-ORIGIN", "Origin": "http://LOCALHOST:8787"},
+			headers: map[string]string{"Sec-Fetch-Site": "SAME-ORIGIN", "Origin": "http://LOCALHOST:8787", "Content-Type": "application/json"},
 		},
 		{
 			name:    "Sec-Fetch-Site none",
 			method:  http.MethodPost,
 			target:  "/api/sync",
 			host:    "127.0.0.1:8787",
-			headers: map[string]string{"Sec-Fetch-Site": "none"},
+			headers: map[string]string{"Sec-Fetch-Site": "none", "Content-Type": "application/json"},
 		},
 		{
 			name:    "matching Referer without Origin",
@@ -1593,10 +1595,10 @@ func TestConnectionHotReloadTokenPreservationAndNeverLeaksPAT(t *testing.T) {
 		t.Fatalf("unexpected initial view: %+v", view)
 	}
 
-	// Updating URL/verify_ssl without token preserves env token instead of wiping it.
+	// Updating verify_ssl on the SAME origin without token preserves env token.
 	verifyFalse := false
 	putPreserveEnv := doReq(t, te.handler, http.MethodPut, "/api/connection", map[string]any{
-		"mm_url":     "https://updated.mattermost.local",
+		"mm_url":     "https://env.mattermost.local",
 		"mm_token":   "",
 		"verify_ssl": verifyFalse,
 	})
@@ -1607,7 +1609,20 @@ func TestConnectionHotReloadTokenPreservationAndNeverLeaksPAT(t *testing.T) {
 		t.Fatalf("raw env PAT leaked in PUT /api/connection!")
 	}
 	if len(te.sync.reloadCalls) != 1 || te.sync.reloadCalls[0].MMToken != envPAT || te.sync.reloadCalls[0].VerifySSL != false {
-		t.Fatalf("expected reload with preserved env token, got %+v", te.sync.reloadCalls)
+		t.Fatalf("expected reload with preserved env token on same origin, got %+v", te.sync.reloadCalls)
+	}
+
+	// Changing to a DIFFERENT origin without supplying a new token MUST clear the token (never leak PAT to new host).
+	putCrossOrigin := doReq(t, te.handler, http.MethodPut, "/api/connection", map[string]any{
+		"mm_url":     "https://attacker.mattermost.local",
+		"mm_token":   "",
+		"verify_ssl": true,
+	})
+	if putCrossOrigin.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", putCrossOrigin.Code, putCrossOrigin.Body.String())
+	}
+	if len(te.sync.reloadCalls) != 2 || te.sync.reloadCalls[1].MMToken != "" {
+		t.Fatalf("cross-origin PUT /api/connection must NOT carry previous PAT, got %+v", te.sync.reloadCalls)
 	}
 
 	// Save a new secret PAT and verify hot reload & complete redaction across ALL endpoints.
@@ -1622,8 +1637,8 @@ func TestConnectionHotReloadTokenPreservationAndNeverLeaksPAT(t *testing.T) {
 	if strings.Contains(putNew.Body.String(), secretPAT) {
 		t.Fatalf("raw PAT leaked in PUT /api/connection response!")
 	}
-	if len(te.sync.reloadCalls) != 2 || te.sync.reloadCalls[1].MMURL != "https://chat.company.example" || te.sync.reloadCalls[1].MMToken != secretPAT {
-		t.Fatalf("unexpected reload #2: %+v", te.sync.reloadCalls)
+	if len(te.sync.reloadCalls) != 3 || te.sync.reloadCalls[2].MMURL != "https://chat.company.example" || te.sync.reloadCalls[2].MMToken != secretPAT {
+		t.Fatalf("unexpected reload #3: %+v", te.sync.reloadCalls)
 	}
 
 	for _, endpoint := range []string{"/api/health", "/api/connection", "/api/settings", "/api/items", "/"} {
@@ -1651,8 +1666,8 @@ func TestConnectionHotReloadTokenPreservationAndNeverLeaksPAT(t *testing.T) {
 	if clearResp.Connection.HasToken || clearResp.Connection.TokenHint != "" {
 		t.Fatalf("expected token cleared, got %+v", clearResp.Connection)
 	}
-	if len(te.sync.reloadCalls) != 3 || te.sync.reloadCalls[2].MMToken != "" {
-		t.Fatalf("expected reload #3 with empty token, got %+v", te.sync.reloadCalls)
+	if len(te.sync.reloadCalls) != 4 || te.sync.reloadCalls[3].MMToken != "" {
+		t.Fatalf("expected reload #4 with empty token, got %+v", te.sync.reloadCalls)
 	}
 
 	// Invalid URL rejected with 400.
@@ -1690,6 +1705,10 @@ func TestOpenURLValidationAndOpener(t *testing.T) {
 		"https://chat.example.com/eng/pl/abc123",
 		"http://127.0.0.1:8065/_redirect/pl/xyz789",
 		"mattermost://chat.example.com/eng/pl/abc123",
+		"https://jira.example.com/issues?project=OPS&status=open",
+		"https://docs.example.com/wiki/%E8%A8%AD%E8%A8%88",
+		"https://en.wikipedia.org/wiki/Go_(programming_language)",
+		"https://docs.example.com/wiki/設計",
 	}
 	for _, u := range allowed {
 		rec := doReq(t, te.handler, http.MethodPost, "/api/open-url", map[string]string{"url": u})
@@ -1709,11 +1728,11 @@ func TestOpenURLValidationAndOpener(t *testing.T) {
 		"https://",
 		"mattermost:///no-host",
 		"https://user:pass@chat.example.com/pl/1",
-		"https://chat.example.com/pl/1&calc.exe",
 		"https://chat.example.com/pl/1|whoami",
-		"https://chat.example.com/pl/1;ls",
-		"https://chat.example.com/pl/1%20calc",
 		"https://chat.example.com/pl/1`id`",
+		"https://chat.example.com/pl/1\"quote",
+		"https://chat.example.com/pl/1<tag>",
+		"https://chat.example.com/pl/1\\back",
 		"https://chat.example.com/pl/1\ncalc",
 		"https://chat.example.com/pl/1 with space",
 	}
@@ -1777,11 +1796,9 @@ func TestOpenWindowValidationAndOpener(t *testing.T) {
 		"https://",
 		"http:///no-host",
 		"https://user:pass@chat.example.com/pl/1",
-		"https://chat.example.com/pl/1&calc.exe",
 		"https://chat.example.com/pl/1|whoami",
-		"https://chat.example.com/pl/1;ls",
-		"https://chat.example.com/pl/1%20calc",
 		"https://chat.example.com/pl/1`id`",
+		"https://chat.example.com/pl/1<tag>",
 		"https://chat.example.com/pl/1\ncalc",
 		"https://chat.example.com/pl/1 with space",
 	}

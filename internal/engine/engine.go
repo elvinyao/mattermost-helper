@@ -34,6 +34,7 @@ var (
 	slackBroadcastTokenRe = regexp.MustCompile(`(?i)<!(?:all|channel|here|everyone)(?:\|[^>\r\n]+)?>`)
 	asciiKeywordRe        = regexp.MustCompile(`^[A-Za-z0-9_.\-]+$`)
 	politeInnerPunctRe = regexp.MustCompile(`[\s.,!?;:~'"()\[\]{}<>。，！？；：～、（）【】《》「」『』\-/]+`)
+	keywordReCache     sync.Map // map[string]*regexp.Regexp
 
 	emojiUnicodeSymbols = map[string][]string{
 		"pushpin":                {"📌"},
@@ -707,18 +708,25 @@ func isASCII(s string) bool {
 	return true
 }
 
+func cachedCaseInsensitiveLiteralRe(kw string) *regexp.Regexp {
+	if cached, ok := keywordReCache.Load(kw); ok {
+		return cached.(*regexp.Regexp)
+	}
+	compiled := regexp.MustCompile("(?i)" + regexp.QuoteMeta(kw))
+	actual, _ := keywordReCache.LoadOrStore(kw, compiled)
+	return actual.(*regexp.Regexp)
+}
+
 func matchesKeyword(cleanedText, keyword string) bool {
 	kw := strings.TrimSpace(keyword)
 	if kw == "" {
 		return false
 	}
 	if strings.HasPrefix(kw, "@") {
-		re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(kw))
-		return findWithBoundary(cleanedText, re, mentionBoundaryCheck)
+		return findWithBoundary(cleanedText, cachedCaseInsensitiveLiteralRe(kw), mentionBoundaryCheck)
 	}
 	if isASCII(kw) && asciiKeywordRe.MatchString(kw) {
-		re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(kw))
-		return findWithBoundary(cleanedText, re, asciiWordBoundaryCheck)
+		return findWithBoundary(cleanedText, cachedCaseInsensitiveLiteralRe(kw), asciiWordBoundaryCheck)
 	}
 	return strings.Contains(strings.ToLower(cleanedText), strings.ToLower(kw))
 }
@@ -746,8 +754,7 @@ func replyRuleActionRank(action string) int {
 
 func matchesReplyKeyword(cleaned, cleanedLower, kw string) bool {
 	if isASCII(kw) && asciiKeywordRe.MatchString(kw) {
-		re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(kw))
-		return findWithBoundary(cleaned, re, asciiWordBoundaryCheck)
+		return findWithBoundary(cleaned, cachedCaseInsensitiveLiteralRe(kw), asciiWordBoundaryCheck)
 	}
 	return strings.Contains(cleanedLower, strings.ToLower(kw))
 }
@@ -1310,6 +1317,24 @@ func (e *ActionEngine) processPost(
 			}
 			return nil, nil
 		}
+		if existing.State == "snoozed" {
+			if existing.PrevState == "task" {
+				return e.db.UpdateItem(unitKey, map[string]any{
+					"state":            "task",
+					"needs_reply":      false,
+					"snooze_until":     nil,
+					"unread_count":     0,
+					"last_activity_at": lastActivity,
+				})
+			}
+			return e.db.UpdateItem(unitKey, map[string]any{
+				"state":            "done",
+				"needs_reply":      false,
+				"snooze_until":     nil,
+				"unread_count":     0,
+				"last_activity_at": lastActivity,
+			})
+		}
 		return nil, nil
 	}
 
@@ -1473,7 +1498,10 @@ func (e *ActionEngine) processPost(
 			if err := e.db.TouchTrackedThread(rootID, channelID, 0, createAt); err != nil {
 				return nil, err
 			}
-			if isPoliteClosing(rawMessage, settings.PoliteClosings) && (existing == nil || existing.State != "reply") {
+			// Never suppress brief confirmations ("ok", "好的", "👍") when we are actively
+			// waiting for a reply (state == "waiting") or already in reply state.
+			if isPoliteClosing(rawMessage, settings.PoliteClosings) &&
+				(existing == nil || (existing.State != "reply" && existing.State != "waiting")) {
 				if existing != nil {
 					if err := e.db.AddMessage(store.Message{
 						PostID:     postID,
@@ -1942,6 +1970,8 @@ func (e *ActionEngine) RunMaintenanceTick(now int64) (int, error) {
 		}
 		if target == "reply" {
 			patch["needs_reply"] = true
+		} else if target == "waiting" && item.WaitingSince == nil {
+			patch["waiting_since"] = now
 		}
 		if _, err := e.db.UpdateItem(item.UnitKey, patch); err != nil {
 			return changed, err
