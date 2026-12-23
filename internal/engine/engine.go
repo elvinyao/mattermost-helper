@@ -331,10 +331,18 @@ func formatAttachmentScalar(v any) string {
 		return strconv.FormatBool(x)
 	case int:
 		return strconv.Itoa(x)
+	case int32:
+		return strconv.FormatInt(int64(x), 10)
 	case int64:
 		return strconv.FormatInt(x, 10)
+	case uint:
+		return strconv.FormatUint(uint64(x), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(x), 10)
 	case uint64:
 		return strconv.FormatUint(x, 10)
+	case float32:
+		return strconv.FormatFloat(float64(x), 'f', -1, 32)
 	case float64:
 		return strconv.FormatFloat(x, 'f', -1, 64)
 	default:
@@ -1115,9 +1123,9 @@ func (e *ActionEngine) processPost(
 	// Branch A: My own message -> track thread + unified reply rules (or auto-resolve reply).
 	// Incoming webhooks created by my account carry my user_id + props.from_webhook=true and
 	// must flow into Branch B as incoming notifications rather than self-replies.
-	// Plugin/custom posts emitted under my user_id (non-empty post.Type) must not auto-close items.
+	// Plugin/custom posts emitted under my user_id must not auto-close items, while /me still works.
 	if userID == e.meUserID && !fromWebhook {
-		if strings.TrimSpace(post.Type) != "" {
+		if pt := strings.TrimSpace(post.Type); pt != "" && pt != model.PostTypeMe {
 			return nil, nil
 		}
 		trackedRoot := rootID
@@ -1335,20 +1343,29 @@ func (e *ActionEngine) processPost(
 	}
 
 	// Muted users suppress 1:1 DMs only; channel direct @mentions remain captured.
-	// Do not apply the human creator's muted_users entry to incoming webhooks.
-	if channelType == "D" && len(mutedUsers) > 0 && !fromWebhook {
-		normSenderUser := strings.ToLower(strings.TrimLeft(strings.TrimSpace(senderUsername), "@"))
-		normUserID := strings.ToLower(strings.TrimSpace(userID))
-		normSenderID := strings.ToLower(strings.TrimSpace(sender.ID))
-		if _, muted := mutedUsers[normSenderUser]; muted {
-			return nil, nil
-		}
-		if _, muted := mutedUsers[normUserID]; muted {
-			return nil, nil
-		}
-		if normSenderID != "" {
-			if _, muted := mutedUsers[normSenderID]; muted {
+	// For incoming webhooks, match muted_users against the webhook's override/display name
+	// rather than the human creator's user_id.
+	if channelType == "D" && len(mutedUsers) > 0 {
+		if fromWebhook {
+			if whName := strings.ToLower(strings.TrimLeft(strings.TrimSpace(WebhookOverrideUsername(post.Props)), "@")); whName != "" {
+				if _, muted := mutedUsers[whName]; muted {
+					return nil, nil
+				}
+			}
+		} else {
+			normSenderUser := strings.ToLower(strings.TrimLeft(strings.TrimSpace(senderUsername), "@"))
+			normUserID := strings.ToLower(strings.TrimSpace(userID))
+			normSenderID := strings.ToLower(strings.TrimSpace(sender.ID))
+			if _, muted := mutedUsers[normSenderUser]; muted {
 				return nil, nil
+			}
+			if _, muted := mutedUsers[normUserID]; muted {
+				return nil, nil
+			}
+			if normSenderID != "" {
+				if _, muted := mutedUsers[normSenderID]; muted {
+					return nil, nil
+				}
 			}
 		}
 	}
@@ -1418,7 +1435,7 @@ func (e *ActionEngine) processPost(
 		!rawHadBroadcast &&
 		!rawHadDirectMention)
 
-	if isBot && settings.IgnoreBots && !hasExplicitMention && !isVIPChannel {
+	if isBot && settings.IgnoreBots && !hasExplicitMention && !isVIPChannel && !isVIPSender {
 		return nil, nil
 	}
 

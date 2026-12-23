@@ -60,15 +60,24 @@ func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
 		t.Fatalf("walk *_windows.go: %v (files=%v)", err, winFiles)
 	}
 	fset := token.NewFileSet()
-	funcs := make(map[string]*ast.FuncDecl)
-	var parsedFiles []*ast.File
+	type parsedWinFile struct {
+		dir  string
+		path string
+		file *ast.File
+	}
+	funcsByDir := make(map[string]map[string]*ast.FuncDecl)
+	var parsedFiles []parsedWinFile
 
 	for _, name := range winFiles {
 		f, pErr := parser.ParseFile(fset, name, nil, 0)
 		if pErr != nil {
 			t.Fatalf("parse %s: %v", name, pErr)
 		}
-		parsedFiles = append(parsedFiles, f)
+		dir := filepath.Dir(name)
+		if funcsByDir[dir] == nil {
+			funcsByDir[dir] = make(map[string]*ast.FuncDecl)
+		}
+		parsedFiles = append(parsedFiles, parsedWinFile{dir: dir, path: name, file: f})
 
 		for _, imp := range f.Imports {
 			p := strings.Trim(imp.Path.Value, `"`)
@@ -81,7 +90,7 @@ func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
 		}
 		for _, decl := range f.Decls {
 			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Recv == nil {
-				funcs[fd.Name.Name] = fd
+				funcsByDir[dir][fd.Name.Name] = fd
 			}
 			// Guard against re-entrant COM teardown or DestroyWindow inside ProcessFailed.
 			if fd, ok := decl.(*ast.FuncDecl); ok && fd.Name.Name == "ProcessFailed" && fd.Body != nil {
@@ -129,7 +138,7 @@ func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
 			return true
 		case *ast.Ident:
 			switch e.Name {
-			case "uintptr", "int", "uint", "int64", "uint64":
+			case "uintptr", "int", "uint":
 				return true
 			default:
 				return false // Go compileCallback requires exactly one uintptr-sized non-float result
@@ -171,12 +180,12 @@ func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
 		}
 	}
 
-	checkCallbackArg := func(callSite string, arg ast.Expr) {
+	checkCallbackArg := func(dir, callSite string, arg ast.Expr) {
 		switch a := arg.(type) {
 		case *ast.Ident:
-			fd, ok := funcs[a.Name]
+			fd, ok := funcsByDir[dir][a.Name]
 			if !ok {
-				t.Errorf("%s references unknown callback func %q", callSite, a.Name)
+				t.Errorf("%s references unknown callback func %q in %s", callSite, a.Name, dir)
 				return
 			}
 			checkFuncType(callSite, a.Name, fd.Type)
@@ -188,8 +197,8 @@ func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
 	}
 
 	callbackCount := 0
-	for _, f := range parsedFiles {
-		ast.Inspect(f, func(n ast.Node) bool {
+	for _, pf := range parsedFiles {
+		ast.Inspect(pf.file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -212,12 +221,12 @@ func TestPopupWindowsNoBrokenWebView2PackageOrInvalidCallbacks(t *testing.T) {
 			}
 			if pkgIdent.Name == "windows" && sel.Sel.Name == "NewCallback" && len(call.Args) == 1 {
 				callbackCount++
-				checkCallbackArg("windows.NewCallback", call.Args[0])
+				checkCallbackArg(pf.dir, "windows.NewCallback", call.Args[0])
 			}
 			if pkgIdent.Name == "combridge" && sel.Sel.Name == "RegisterVTable" && len(call.Args) >= 2 {
 				for _, arg := range call.Args[1:] {
 					callbackCount++
-					checkCallbackArg("combridge.RegisterVTable", arg)
+					checkCallbackArg(pf.dir, "combridge.RegisterVTable", arg)
 				}
 			}
 			return true

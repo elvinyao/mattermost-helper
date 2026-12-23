@@ -342,7 +342,7 @@ func TestWebhookReviewRegressions(t *testing.T) {
 		t.Fatalf("quoted > @elvin inside webhook attachment must NOT bypass ignore_bots=true, got %+v err=%v", got, err)
 	}
 
-	// 8. Numeric/boolean attachment field values & []model.StringInterface are preserved in EffectivePostText.
+	// 8. Numeric/boolean attachment field values (including int32/uint32/float32) & []model.StringInterface are preserved.
 	scalarPost := makePost("p-wh-scalars", "", func(p *model.Post) {
 		p.Props = model.StringInterface{
 			"from_webhook": "true",
@@ -350,7 +350,8 @@ func TestWebhookReviewRegressions(t *testing.T) {
 				{
 					"title": "HTTP Check",
 					"fields": []model.StringInterface{
-						{"title": "HTTP Status", "value": 502},
+						{"title": "HTTP Status", "value": int32(502)},
+						{"title": "LatencyMs", "value": float32(12.5)},
 						{"title": "Retryable", "value": true},
 					},
 				},
@@ -358,7 +359,80 @@ func TestWebhookReviewRegressions(t *testing.T) {
 		}
 	})
 	eff := EffectivePostText(scalarPost)
-	if !strings.Contains(eff, "HTTP Status: 502") || !strings.Contains(eff, "Retryable: true") {
+	if !strings.Contains(eff, "HTTP Status: 502") || !strings.Contains(eff, "LatencyMs: 12.5") || !strings.Contains(eff, "Retryable: true") {
 		t.Fatalf("expected scalar attachment field values preserved, got %q", eff)
+	}
+
+	// 9. VIP webhook ("PagerDutyVIP") and VIP bot ("alertbot") bypass IgnoreBots=true (just like vip_channels).
+	s = ss.Load()
+	s.IgnoreBots = true
+	s.VIPUsers = []string{"PagerDutyVIP", "alertbot"}
+	s.MutedUsers = []string{"muted-admin", "NoisyDMHook"}
+	if _, err := ss.Save(s); err != nil {
+		t.Fatalf("save VIP bot/webhook settings: %v", err)
+	}
+	vipWHUnderIgnore := makePost("p-wh-vip-ignore-on", "@all prod outage", func(p *model.Post) {
+		p.ChannelId = chNormal.ID
+		p.CreateAt = 2000
+		p.Props = model.StringInterface{"from_webhook": "true", "override_username": "PagerDutyVIP"}
+	})
+	if got, err := eng.ProcessPost(vipWHUnderIgnore, chNormal, aliceSender(), []string{testMeID}, false); err != nil || got == nil || got.State != "reply" || got.Priority != "high" {
+		t.Fatalf("VIP webhook in vip_users must pass even when IgnoreBots=true, got %+v err=%v", got, err)
+	}
+	vipBotUnderIgnore := makePost("p-bot-vip-ignore-on", "@all disk full", func(p *model.Post) {
+		p.UserId = "u-alertbot"
+		p.ChannelId = chNormal.ID
+		p.CreateAt = 2100
+	})
+	if got, err := eng.ProcessPost(vipBotUnderIgnore, chNormal, Sender{ID: "u-alertbot", Username: "alertbot", IsBot: true}, []string{testMeID}, false); err != nil || got == nil || got.State != "reply" || got.Priority != "high" {
+		t.Fatalf("VIP bot in vip_users must pass even when IgnoreBots=true, got %+v err=%v", got, err)
+	}
+
+	// 10. Webhook 1:1 DM matches muted_users by override_username, NOT human creator.
+	s = ss.Load()
+	s.IgnoreBots = false
+	if _, err := ss.Save(s); err != nil {
+		t.Fatalf("save ignore_bots=false: %v", err)
+	}
+	dmCh := &store.Channel{ID: "dm-wh", TeamID: "t-1", TeamName: "acme", Type: "D", Name: "u-me__u-muted-admin"}
+	mutedAdmin := Sender{ID: "u-muted-admin", Username: "muted-admin"}
+	mutedWHdm := makePost("p-wh-dm-muted", "spam digest", func(p *model.Post) {
+		p.UserId = aliceSender().ID
+		p.ChannelId = dmCh.ID
+		p.CreateAt = 2200
+		p.Props = model.StringInterface{"from_webhook": "true", "override_username": "NoisyDMHook"}
+	})
+	if got, err := eng.ProcessPost(mutedWHdm, dmCh, aliceSender(), nil, false); err != nil || got != nil {
+		t.Fatalf("webhook DM matching muted_users by override_username must be blocked, got %+v err=%v", got, err)
+	}
+	allowedWHdm := makePost("p-wh-dm-allowed", "real alert", func(p *model.Post) {
+		p.UserId = mutedAdmin.ID
+		p.ChannelId = dmCh.ID
+		p.CreateAt = 2300
+		p.Props = model.StringInterface{"from_webhook": "true", "override_username": "ImportantHook"}
+	})
+	if got, err := eng.ProcessPost(allowedWHdm, dmCh, mutedAdmin, nil, false); err != nil || got == nil || got.State != "reply" {
+		t.Fatalf("webhook DM created by muted human with non-muted override_username should be allowed, got %+v err=%v", got, err)
+	}
+
+	// 11. /me self-reply (post.Type == "me") in Branch A still auto-resolves an open reply item.
+	openForMe := makePost("p-open-me", "@elvin check this", func(p *model.Post) {
+		p.ChannelId = chNormal.ID
+		p.CreateAt = 2400
+	})
+	itMe, err := eng.ProcessPost(openForMe, chNormal, aliceSender(), []string{testMeID}, false)
+	if err != nil || itMe == nil || itMe.State != "reply" {
+		t.Fatalf("setup openForMe failed: %+v err=%v", itMe, err)
+	}
+	slashMeReply := makePost("p-slash-me", "is on it", func(p *model.Post) {
+		p.UserId = testMeID
+		p.Type = model.PostTypeMe
+		p.ChannelId = chNormal.ID
+		p.RootId = openForMe.Id
+		p.CreateAt = 2500
+	})
+	resolvedMe, err := eng.ProcessPost(slashMeReply, chNormal, Sender{ID: testMeID, Username: "elvin"}, nil, false)
+	if err != nil || resolvedMe == nil || resolvedMe.State != "done" {
+		t.Fatalf("/me self-reply should auto-resolve open reply item to done, got %+v err=%v", resolvedMe, err)
 	}
 }

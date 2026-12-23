@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -20,13 +22,13 @@ func TestFileProxyRejectsOversizedFileWith413(t *testing.T) {
 			Body:        io.NopCloser(bytes.NewReader([]byte("prefix"))),
 			ContentType: "application/octet-stream",
 			Filename:    "huge.zip",
-			Size:        maxProxyFileBytes + 1024,
+			Size:        defaultMaxProxyFileBytes + 1024,
 		}, nil
 	}
 
 	rec := doReq(t, te.handler, http.MethodGet, "/api/files/"+fileID, nil)
 	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected 413 for oversized file (%d bytes), got %d (%s)", maxProxyFileBytes+1024, rec.Code, rec.Body.String())
+		t.Fatalf("expected 413 for oversized file (%d bytes), got %d (%s)", defaultMaxProxyFileBytes+1024, rec.Code, rec.Body.String())
 	}
 }
 
@@ -114,11 +116,9 @@ func TestOpenWindowScopedToConfiguredMattermostOrigin(t *testing.T) {
 }
 
 func TestFileProxyAbortsChunkedStreamExceedingLimit(t *testing.T) {
-	origLimit := maxProxyFileBytes
-	maxProxyFileBytes = 16
-	defer func() { maxProxyFileBytes = origLimit }()
-
-	te := setupTestRouter(t, nil)
+	te := setupTestRouter(t, func(cfg *RouterConfig) {
+		cfg.MaxProxyFileBytes = 16
+	})
 	const fileID = "filechunked000000000000001"
 	te.sync.proxyFileFn = func(_ context.Context, _ string, _ bool) (*FileStream, error) {
 		return &FileStream{
@@ -141,7 +141,31 @@ func TestFileProxyAbortsChunkedStreamExceedingLimit(t *testing.T) {
 		_ = doReq(t, te.handler, http.MethodGet, "/api/files/"+fileID, nil)
 	}()
 	if !aborted {
-		t.Fatal("expected chunked stream exceeding maxProxyFileBytes to abort via http.ErrAbortHandler instead of returning truncated 200 OK")
+		t.Fatal("expected chunked stream exceeding MaxProxyFileBytes to abort via http.ErrAbortHandler instead of returning truncated 200 OK")
+	}
+}
+
+func TestRouterRecoveryLogsSanitizedStackTrace(t *testing.T) {
+	te := setupTestRouter(t, nil)
+	te.sync.proxyFileFn = func(_ context.Context, _ string, _ bool) (*FileStream, error) {
+		panic("boom Authorization: Bearer super-secret-pat-123456")
+	}
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	rec := doReq(t, te.handler, http.MethodGet, "/api/files/filepanic00000000000000001", nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on recovered panic, got %d", rec.Code)
+	}
+	logged := logBuf.String()
+	if strings.Contains(logged, "super-secret-pat-123456") {
+		t.Fatalf("recovery middleware leaked secret in log: %s", logged)
+	}
+	if !strings.Contains(logged, "goroutine ") {
+		t.Fatalf("recovery middleware missing stack trace in log: %s", logged)
 	}
 }
 

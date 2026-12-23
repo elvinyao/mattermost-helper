@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,15 +33,14 @@ const (
 	CSPHeader = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 	defaultSSEKeepalive = 25 * time.Second
-	maxRequestBodyBytes = 1 << 20 // 1 MiB
-	maxReplyRunes       = 16000
-	maxBulkRestoreItems = 500
-	maxBackfillHours    = 720
+	maxRequestBodyBytes      = 1 << 20 // 1 MiB
+	defaultMaxProxyFileBytes = int64(50 << 20)
+	maxReplyRunes            = 16000
+	maxBulkRestoreItems      = 500
+	maxBackfillHours         = 720
 )
 
 var (
-	// maxProxyFileBytes caps streamed attachment responses at 50 MiB (var for tests).
-	maxProxyFileBytes int64 = 50 << 20
 	// ErrNotFound maps to HTTP 404 in item action endpoints.
 	ErrNotFound = syncmgr.ErrNotFound
 	// ErrNotConnected maps to HTTP 409 in item action endpoints.
@@ -315,9 +315,10 @@ type RouterConfig struct {
 	Connections  *config.ConnectionStore
 	Sync         SyncController
 	Broadcaster  *Broadcaster
-	DesktopMode  bool
-	SSEKeepalive time.Duration
-	OpenURL      func(string) error
+	DesktopMode       bool
+	SSEKeepalive      time.Duration
+	MaxProxyFileBytes int64
+	OpenURL           func(string) error
 	OpenWindow   func(string) error
 	CloseWindow  func() error
 	WindowOpen   func() bool
@@ -657,6 +658,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	if keepalive <= 0 {
 		keepalive = defaultSSEKeepalive
 	}
+	maxProxyBytes := cfg.MaxProxyFileBytes
+	if maxProxyBytes <= 0 {
+		maxProxyBytes = defaultMaxProxyFileBytes
+	}
 	openURLFn := cfg.OpenURL
 	if openURLFn == nil {
 		openURLFn = OpenExternalURL
@@ -693,8 +698,17 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 				if rec == http.ErrAbortHandler {
 					panic(http.ErrAbortHandler)
 				}
-				log.Printf("[ERROR] web: panic recovered on %s %s: %v", c.Request.Method, c.Request.URL.Path, rec)
-				c.AbortWithStatus(http.StatusInternalServerError)
+				log.Printf("[ERROR] web: panic recovered on %s %s: %s\n%s",
+					c.Request.Method,
+					mm.SanitizeSecret(c.Request.URL.Path),
+					mm.SanitizeSecret(fmt.Sprint(rec)),
+					mm.SanitizeSecret(string(debug.Stack())),
+				)
+				if !c.Writer.Written() {
+					c.AbortWithStatus(http.StatusInternalServerError)
+				} else {
+					c.Abort()
+				}
 			}
 		}()
 		c.Next()
@@ -1438,10 +1452,10 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 				disposition = fmt.Sprintf("%s; filename=%q", dispType, fileID)
 			}
 
-			if stream.Size > maxProxyFileBytes {
+			if stream.Size > maxProxyBytes {
 				c.JSON(http.StatusRequestEntityTooLarge, gin.H{
-					"error":  fmt.Sprintf("file exceeds maximum proxy size of %d bytes", maxProxyFileBytes),
-					"detail": fmt.Sprintf("file exceeds maximum proxy size of %d bytes", maxProxyFileBytes),
+					"error":  fmt.Sprintf("file exceeds maximum proxy size of %d bytes", maxProxyBytes),
+					"detail": fmt.Sprintf("file exceeds maximum proxy size of %d bytes", maxProxyBytes),
 					"code":   "file_too_large",
 				})
 				return
@@ -1457,17 +1471,17 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 				c.Header("Content-Length", strconv.FormatInt(stream.Size, 10))
 			}
 			c.Status(http.StatusOK)
-			written, copyErr := io.Copy(c.Writer, io.LimitReader(stream.Body, maxProxyFileBytes))
+			written, copyErr := io.Copy(c.Writer, io.LimitReader(stream.Body, maxProxyBytes))
 			if copyErr != nil {
 				log.Printf("[WARN] web: file proxy stream interrupted (%s): %s", fileID, mm.SanitizeSecret(copyErr.Error()))
 				return
 			}
 			// For unknown/chunked upstream sizes, probe 1 extra byte so oversized files abort
 			// instead of delivering a silently truncated 200 OK body.
-			if stream.Size <= 0 && written == maxProxyFileBytes {
+			if stream.Size <= 0 && written == maxProxyBytes {
 				var extra [1]byte
 				if n, _ := stream.Body.Read(extra[:]); n > 0 {
-					log.Printf("[WARN] web: chunked file proxy exceeded %d bytes (%s); aborting stream", maxProxyFileBytes, fileID)
+					log.Printf("[WARN] web: chunked file proxy exceeded %d bytes (%s); aborting stream", maxProxyBytes, fileID)
 					panic(http.ErrAbortHandler)
 				}
 			}

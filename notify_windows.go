@@ -419,7 +419,9 @@ func (n *windowsNotifier) showBalloonOnUIThread(hwnd windows.Handle, title, body
 			res, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&modNID)))
 			return res != 0
 		},
-		hideIcon: func() {
+		// shortcut: Win32 Shell_NotifyIconW(NIF_INFO) briefly needs a visible icon to display the toast banner
+		// (hidden immediately on NIN_BALLOON* or 15s fallback); upgrade to WinRT ToastNotifier if zero flicker is required.
+		hideIcon: func() bool {
 			hideNID := notifyIconDataW{
 				CbSize:      uint32(unsafe.Sizeof(notifyIconDataW{})),
 				HWnd:        hwnd,
@@ -428,7 +430,8 @@ func (n *windowsNotifier) showBalloonOnUIThread(hwnd windows.Handle, title, body
 				DwState:     nisHidden,
 				DwStateMask: nisHidden,
 			}
-			_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&hideNID)))
+			res, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&hideNID)))
+			return res != 0
 		},
 		deleteIcon: func() {
 			delNID := notifyIconDataW{

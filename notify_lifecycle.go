@@ -9,7 +9,7 @@ const (
 type notifyIconActions struct {
 	addIcon     func() bool
 	modifyIcon  func() bool
-	hideIcon    func()
+	hideIcon    func() bool
 	deleteIcon  func()
 	resetTimer  func()
 	cancelTimer func()
@@ -60,7 +60,10 @@ func (l *notifyIconLifecycle) Hide() {
 		return
 	}
 	if l.actions.hideIcon != nil {
-		l.actions.hideIcon()
+		if !l.actions.hideIcon() {
+			// Explorer likely restarted or dropped the icon; force NIM_ADD on next Show().
+			l.iconAdded = false
+		}
 		return
 	}
 	l.Cleanup()

@@ -349,6 +349,7 @@ type Manager struct {
 	hasExpectedSeq   bool
 	needsInitialSync bool
 	botUserIDs       map[string]bool
+	fileFetchSig     map[string]string
 	recentPosts      *postLRU
 }
 
@@ -374,6 +375,7 @@ func NewManager(
 		state:                "idle",
 		teamNames:            make(map[string]string),
 		botUserIDs:           make(map[string]bool),
+		fileFetchSig:         make(map[string]string),
 		recentPosts:          newPostLRU(recentPostCacheLimit),
 	}
 	for _, opt := range opts {
@@ -2299,32 +2301,125 @@ func (m *Manager) enrichPostFiles(ctx context.Context, client mm.API, post *mode
 	return nil
 }
 
-func (m *Manager) enrichStoredPostFiles(ctx context.Context, client mm.API, post *model.Post, updated *store.Item) (*store.Item, error) {
-	if post == nil || post.Id == "" || len(post.FileIds) == 0 {
-		return updated, nil
+func sortedIDsSig(ids []string) string {
+	if len(ids) == 0 {
+		return ""
 	}
-	if post.Metadata != nil && len(post.Metadata.Files) >= len(post.FileIds) {
+	clean := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		clean = append(clean, id)
+	}
+	if len(clean) == 0 {
+		return ""
+	}
+	sort.Strings(clean)
+	return strings.Join(clean, ",")
+}
+
+func storedFilesSig(files []store.FileAttachment) string {
+	if len(files) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(files))
+	for _, f := range files {
+		if id := strings.TrimSpace(f.ID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return sortedIDsSig(ids)
+}
+
+func modelFilesSig(files []*model.FileInfo) string {
+	if len(files) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(files))
+	for _, f := range files {
+		if f != nil && f.DeleteAt == 0 {
+			if id := strings.TrimSpace(f.Id); id != "" {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return sortedIDsSig(ids)
+}
+
+func (m *Manager) enrichStoredPostFiles(ctx context.Context, client mm.API, post *model.Post, updated *store.Item) (*store.Item, error) {
+	if post == nil || post.Id == "" {
 		return updated, nil
 	}
 	stored, err := m.db.GetMessage(post.Id)
-	if err != nil || stored == nil || len(stored.Files) >= len(post.FileIds) {
+	if err != nil || stored == nil {
 		return updated, nil
 	}
-	if err := m.enrichPostFiles(ctx, client, post); err != nil {
-		return updated, err
-	}
-	if post.Metadata == nil || len(post.Metadata.Files) == 0 {
+
+	wantSig := sortedIDsSig(post.FileIds)
+	storedSig := storedFilesSig(stored.Files)
+
+	// If an edit removed all attachments from a stored message, clear stale file records locally.
+	if wantSig == "" {
+		if storedSig != "" {
+			if err := m.db.UpdateMessageFiles(post.Id, nil); err != nil {
+				log.Printf("[WARN] sync: UpdateMessageFiles(%s) clear failed: %s", post.Id, mm.SanitizeSecret(err.Error()))
+				return updated, nil
+			}
+		}
+		m.stateMu.Lock()
+		delete(m.fileFetchSig, post.Id)
+		m.stateMu.Unlock()
 		return updated, nil
 	}
-	files := engine.FilesFromModel(post.Metadata.Files)
-	if len(files) == 0 {
+
+	if storedSig == wantSig {
 		return updated, nil
 	}
+
+	// Avoid infinite re-fetch when Mattermost reports deleted files (DeleteAt > 0) for the same FileIds set.
+	m.stateMu.RLock()
+	prevSig := m.fileFetchSig[post.Id]
+	m.stateMu.RUnlock()
+	if prevSig == wantSig {
+		return updated, nil
+	}
+
+	var rawFiles []*model.FileInfo
+	if post.Metadata != nil && modelFilesSig(post.Metadata.Files) == wantSig {
+		rawFiles = post.Metadata.Files
+	} else {
+		// Clear stale Metadata.Files (if any) so enrichPostFiles fetches authoritative info for the new FileIds.
+		if post.Metadata != nil && len(post.Metadata.Files) > 0 {
+			post.Metadata.Files = nil
+		}
+		if err := m.enrichPostFiles(ctx, client, post); err != nil {
+			return updated, err
+		}
+		if post.Metadata != nil {
+			rawFiles = post.Metadata.Files
+		}
+	}
+
+	files := engine.FilesFromModel(rawFiles)
 	if err := m.db.UpdateMessageFiles(post.Id, files); err != nil {
 		log.Printf("[WARN] sync: UpdateMessageFiles(%s) failed: %s", post.Id, mm.SanitizeSecret(err.Error()))
+		return updated, nil
 	}
+	m.stateMu.Lock()
+	if len(m.fileFetchSig) >= 2048 {
+		m.fileFetchSig = make(map[string]string)
+	}
+	m.fileFetchSig[post.Id] = wantSig
+	m.stateMu.Unlock()
 	// Only replace preview with file placeholder when the post has neither message text nor attachment text.
-	if updated != nil && strings.TrimSpace(engine.EffectivePostText(post)) == "" && updated.LatestPostID == post.Id {
+	if updated != nil && len(files) > 0 && strings.TrimSpace(engine.EffectivePostText(post)) == "" && updated.LatestPostID == post.Id {
 		preview := engine.MakePostPreview("", files, post.FileIds)
 		if refreshed, uErr := m.db.UpdateItem(updated.UnitKey, map[string]any{"preview": preview}); uErr == nil && refreshed != nil {
 			updated = refreshed
@@ -2610,48 +2705,39 @@ func (m *Manager) LoadContext(ctx context.Context, unitKey, mode string) (*Conte
 		}
 	}
 
-	rxBudget := maxFallbackReactionFetches
-	wantChannelPreview := strings.TrimSpace(item.ChannelID) != "" && focalPostID != "" &&
-		(mode == "channel" || ((mode == "" || mode == "auto") && strings.TrimSpace(item.RootID) == "" && len(filtered) <= 1))
-	threadRxBudget := rxBudget
-	if wantChannelPreview && threadRxBudget > 10 {
-		threadRxBudget -= 10 // reserve up to 10 fallback reaction slots for surrounding channel context
+	// Compute wantChannel in one place and fetch surrounding channel posts up front when needed
+	// so we reserve fallback reaction budget only for actual surrounding posts lacking Metadata.
+	channelID := strings.TrimSpace(item.ChannelID)
+	wantChannel := false
+	if channelID != "" && focalPostID != "" {
+		if mode == "channel" {
+			wantChannel = true
+		} else if (mode == "" || mode == "auto") && strings.TrimSpace(item.RootID) == "" && len(filtered) <= 1 {
+			storedBefore, _ := m.db.ListMessages(unitKey, 2)
+			distinct := make(map[string]struct{}, len(filtered)+len(storedBefore))
+			for _, p := range filtered {
+				distinct[p.Id] = struct{}{}
+			}
+			for _, sm := range storedBefore {
+				distinct[sm.PostID] = struct{}{}
+			}
+			wantChannel = len(distinct) <= 1
+		}
 	}
-	fallbackRxIDs := selectFallbackReactionIDs(filtered, focalPostID, threadRxBudget)
 
-	for _, p := range filtered {
-		m.cachePost(p)
-		_, allowRxFallback := fallbackRxIDs[p.Id]
-		msg, gotReactions, mErr := m.postToMessage(ctx, client, p, unitKey, meID, meDisplay, false, allowRxFallback, &rxBudget)
-		if mErr != nil {
-			return nil, mErr
+	var surroundingPosts []*model.Post
+	if wantChannel {
+		inThread := make(map[string]struct{}, len(filtered))
+		for _, p := range filtered {
+			inThread[p.Id] = struct{}{}
 		}
-		if err := m.db.AddMessage(msg); err != nil {
-			return nil, err
-		}
-		if gotReactions && len(msg.Reactions) == 0 {
-			if err := m.db.UpdateMessageReactions(msg.PostID, nil); err != nil {
-				return nil, err
+		if storedBefore, lErr := m.db.ListMessages(unitKey, maxThreadMessages); lErr == nil {
+			for _, sm := range storedBefore {
+				inThread[sm.PostID] = struct{}{}
 			}
 		}
-	}
-
-	threadMsgs, err := m.db.ListMessages(unitKey, maxThreadMessages)
-	if err != nil {
-		return nil, err
-	}
-
-	channelID := strings.TrimSpace(item.ChannelID)
-	wantChannel := channelID != "" && focalPostID != "" &&
-		(mode == "channel" || ((mode == "" || mode == "auto") && strings.TrimSpace(item.RootID) == "" && len(threadMsgs) <= 1))
-
-	if wantChannel {
-		inThread := make(map[string]struct{}, len(threadMsgs))
-		for _, tm := range threadMsgs {
-			inThread[tm.PostID] = struct{}{}
-		}
 		seenCtx := make(map[string]struct{})
-		surroundingPosts := make([]*model.Post, 0, 10)
+		surroundingPosts = make([]*model.Post, 0, 10)
 
 		appendContextList := func(pl *model.PostList) {
 			for _, p := range mm.ExtractSortedPosts(pl) {
@@ -2690,7 +2776,47 @@ func (m *Manager) LoadContext(ctx context.Context, unitKey, mode string) (*Conte
 		} else {
 			appendContextList(afterList)
 		}
+	}
 
+	rxBudget := maxFallbackReactionFetches
+	ctxNeedRx := 0
+	for _, p := range surroundingPosts {
+		if p != nil && p.Metadata == nil {
+			ctxNeedRx++
+		}
+	}
+	if ctxNeedRx > 10 {
+		ctxNeedRx = 10
+	}
+	threadRxBudget := rxBudget - ctxNeedRx
+	if threadRxBudget < 1 {
+		threadRxBudget = 1
+	}
+	fallbackRxIDs := selectFallbackReactionIDs(filtered, focalPostID, threadRxBudget)
+
+	for _, p := range filtered {
+		m.cachePost(p)
+		_, allowRxFallback := fallbackRxIDs[p.Id]
+		msg, gotReactions, mErr := m.postToMessage(ctx, client, p, unitKey, meID, meDisplay, false, allowRxFallback, &rxBudget)
+		if mErr != nil {
+			return nil, mErr
+		}
+		if err := m.db.AddMessage(msg); err != nil {
+			return nil, err
+		}
+		if gotReactions && len(msg.Reactions) == 0 {
+			if err := m.db.UpdateMessageReactions(msg.PostID, nil); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	threadMsgs, err := m.db.ListMessages(unitKey, maxThreadMessages)
+	if err != nil {
+		return nil, err
+	}
+
+	if wantChannel {
 		merged := make([]store.Message, 0, len(threadMsgs)+len(surroundingPosts))
 		merged = append(merged, threadMsgs...)
 		for _, p := range surroundingPosts {

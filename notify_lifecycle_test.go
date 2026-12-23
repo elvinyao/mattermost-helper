@@ -46,11 +46,12 @@ func TestNotifyIconLifecycleHidesTransientIconAndPreservesActionCenter(t *testin
 	var adds, mods, hides, deletes, resets, cancels, clicks int
 	addOK := true
 	modOK := true
+	hideOK := true
 	lc := &notifyIconLifecycle{
 		actions: notifyIconActions{
 			addIcon:     func() bool { adds++; return addOK },
 			modifyIcon:  func() bool { mods++; return modOK },
-			hideIcon:    func() { hides++ },
+			hideIcon:    func() bool { hides++; return hideOK },
 			deleteIcon:  func() { deletes++ },
 			resetTimer:  func() { resets++ },
 			cancelTimer: func() { cancels++ },
@@ -99,7 +100,20 @@ func TestNotifyIconLifecycleHidesTransientIconAndPreservesActionCenter(t *testin
 		t.Fatalf("after fallback timer: hides=%d deletes=%d", hides, deletes)
 	}
 
-	// 5. If both modifyIcon and fallback addIcon fail (e.g. Explorer down), iconAdded resets to false.
+	// 5. If hideIcon fails (e.g. Explorer dropped the icon), iconAdded resets to false so next Show re-adds.
+	hideOK = false
+	lc.Show()
+	lc.HandleCleanupTimer()
+	if lc.iconAdded {
+		t.Fatal("expected iconAdded == false when hideIcon fails")
+	}
+	hideOK = true
+	lc.Show()
+	if !lc.iconAdded || adds != 2 {
+		t.Fatalf("expected re-add after hideIcon failure: added=%v adds=%d", lc.iconAdded, adds)
+	}
+
+	// 6. If both modifyIcon and fallback addIcon fail (e.g. Explorer down), iconAdded resets to false.
 	modOK = false
 	addOK = false
 	lc.Show()
@@ -107,7 +121,7 @@ func TestNotifyIconLifecycleHidesTransientIconAndPreservesActionCenter(t *testin
 		t.Fatal("expected iconAdded == false when both modifyIcon and fallback addIcon fail")
 	}
 
-	// 6. Re-add succeeds once Explorer recovers, and Cleanup() runs NIM_DELETE exactly once on shutdown.
+	// 7. Re-add succeeds once Explorer recovers, and Cleanup() runs NIM_DELETE exactly once on shutdown.
 	addOK = true
 	modOK = true
 	lc.Show()
