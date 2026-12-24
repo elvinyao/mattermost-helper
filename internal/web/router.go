@@ -311,6 +311,9 @@ type RouterConfig struct {
 	Sync         SyncController
 	Broadcaster  *Broadcaster
 	DesktopMode       bool
+	Version           string
+	BuildTime         string
+	BuildCommit       string
 	SSEKeepalive      time.Duration
 	MaxProxyFileBytes int64
 	OpenURL           func(string) error
@@ -822,10 +825,13 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 	// Health
 	api.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
-			"ok":          true,
-			"desktop":     cfg.DesktopMode,
-			"window_open": isWindowOpen(),
-			"sync":        syncStatus(),
+			"ok":           true,
+			"desktop":      cfg.DesktopMode,
+			"version":      cfg.Version,
+			"build_time":   cfg.BuildTime,
+			"build_commit": cfg.BuildCommit,
+			"window_open":  isWindowOpen(),
+			"sync":         syncStatus(),
 		})
 	})
 

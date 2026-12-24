@@ -1,6 +1,8 @@
 APP_NAME         := mattermost-helper
 BIN_NAME         := mm-helper
 VERSION          ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+BUILD_TIME       ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
+LDFLAGS_BASE     := -w -s -X main.buildVersion=$(VERSION) -X main.buildTime=$(BUILD_TIME)
 DIST_DIR         := dist
 USE_DOCKER       ?= 1
 BUILD_USE_DOCKER ?= 0
@@ -66,13 +68,13 @@ help:
 	@printf "  bash .agent/run.sh make package-all VERSION=v0.3.0\n"
 
 build:
-	@$(BUILD_SH) 'set -e; os="$(GOOS)"; [ -n "$$os" ] || os="$$(go env GOOS)"; arch="$(GOARCH)"; [ -n "$$arch" ] || arch="$$(go env GOARCH)"; if [ "$$os" = "windows" ]; then out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME).exe"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -tags desktop,production -ldflags="-w -s -H windowsgui" -o "$$out" .; else out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME)"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -ldflags="-w -s" -o "$$out" .; fi; echo "Built $$out"'
+	@$(BUILD_SH) 'set -e; os="$(GOOS)"; [ -n "$$os" ] || os="$$(go env GOOS)"; arch="$(GOARCH)"; [ -n "$$arch" ] || arch="$$(go env GOARCH)"; if [ "$$os" = "windows" ]; then out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME).exe"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -tags desktop,production -ldflags="$(LDFLAGS_BASE) -H windowsgui" -o "$$out" .; else out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME)"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -ldflags="$(LDFLAGS_BASE)" -o "$$out" .; fi; echo "Built $$out"'
 
 build-all: $(BUILD_TARGETS)
 
 $(BUILD_TARGETS): build-%:
 	@echo "==> Building $*"
-	@$(BUILD_SH) 'set -e; target="$*"; os="$${target%%-*}"; arch="$${target#*-}"; if [ "$$os" = "windows" ]; then out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME).exe"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -tags desktop,production -ldflags="-w -s -H windowsgui" -o "$$out" .; if [ "$$arch" = "amd64" ]; then cp "$$out" "$(DIST_DIR)/$(BIN_NAME)-windows-amd64.exe"; fi; else out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME)"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -ldflags="-w -s" -o "$$out" .; fi'
+	@$(BUILD_SH) 'set -e; target="$*"; os="$${target%%-*}"; arch="$${target#*-}"; if [ "$$os" = "windows" ]; then out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME).exe"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -tags desktop,production -ldflags="$(LDFLAGS_BASE) -H windowsgui" -o "$$out" .; if [ "$$arch" = "amd64" ]; then cp "$$out" "$(DIST_DIR)/$(BIN_NAME)-windows-amd64.exe"; fi; else out="$(DIST_DIR)/bin/$$os-$$arch/$(BIN_NAME)"; mkdir -p "$$(dirname "$$out")"; CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -ldflags="$(LDFLAGS_BASE)" -o "$$out" .; fi'
 
 $(PACKAGE_TARGETS): package-%: build-% $(BUNDLE_FILES)
 	@echo "==> Packaging $(DIST_DIR)/$(APP_NAME)-$(VERSION)-$*.tar.gz"

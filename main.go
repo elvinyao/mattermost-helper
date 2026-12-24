@@ -26,6 +26,62 @@ import (
 	"mattermost-helper/internal/web"
 )
 
+var (
+	// Injected at build time via -ldflags "-X main.buildVersion=... -X main.buildTime=...".
+	buildVersion = ""
+	buildTime    = ""
+)
+
+func resolveBuildInfo(rawVersion, rawTime string) (version, commit, builtAt string) {
+	commit = strings.TrimSpace(rawVersion)
+	builtAt = strings.TrimSpace(rawTime)
+
+	if commit == "" || builtAt == "" {
+		if info, ok := debug.ReadBuildInfo(); ok && info != nil {
+			var vcsRev, vcsTime string
+			var vcsDirty bool
+			for _, s := range info.Settings {
+				switch s.Key {
+				case "vcs.revision":
+					vcsRev = strings.TrimSpace(s.Value)
+				case "vcs.time":
+					vcsTime = strings.TrimSpace(s.Value)
+				case "vcs.modified":
+					vcsDirty = s.Value == "true"
+				}
+			}
+			if commit == "" && vcsRev != "" {
+				if len(vcsRev) > 7 {
+					vcsRev = vcsRev[:7]
+				}
+				if vcsDirty {
+					vcsRev += "-dirty"
+				}
+				commit = vcsRev
+			}
+			if builtAt == "" && vcsTime != "" {
+				builtAt = vcsTime
+			}
+		}
+	}
+
+	if ts, err := time.Parse(time.RFC3339, builtAt); err == nil {
+		builtAt = ts.UTC().Format(time.RFC3339)
+		stamp := ts.Local().Format("2006.01.02-15:04")
+		if commit != "" && commit != "dev" {
+			version = fmt.Sprintf("v%s (%s)", stamp, commit)
+		} else {
+			version = "v" + stamp
+		}
+		return version, commit, builtAt
+	}
+
+	if commit != "" {
+		return commit, commit, builtAt
+	}
+	return "dev", "", builtAt
+}
+
 type trayCallbacks struct {
 	OnShow func()
 	OnSync func()
@@ -302,6 +358,8 @@ func main() {
 		}),
 	)
 
+	appVersion, appCommit, appBuildTime := resolveBuildInfo(buildVersion, buildTime)
+
 	router, _, err := web.NewRouter(web.RouterConfig{
 		Env:         env,
 		DB:          db,
@@ -310,6 +368,9 @@ func main() {
 		Sync:        syncAdapter{m: manager},
 		Broadcaster: broadcaster,
 		DesktopMode: desktopMode,
+		Version:     appVersion,
+		BuildTime:   appBuildTime,
+		BuildCommit: appCommit,
 		OpenWindow:  openWindowFn,
 		CloseWindow: closeWindowFn,
 		WindowOpen:  windowOpenFn,

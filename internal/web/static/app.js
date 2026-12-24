@@ -118,6 +118,7 @@
     items: [],
     counts: {},
     sync: { state: "connecting", error: null },
+    buildInfo: { version: "", buildTime: "", buildCommit: "" },
     desktop: Boolean(window.__MM_DESKTOP__),
     windowOpen: false,
     windowClosing: false,
@@ -180,6 +181,7 @@
     linkWeb: document.getElementById("link-web"),
     railCloseWindow: document.getElementById("rail-close-window"),
     railCloseWindowLabel: document.getElementById("rail-close-window-label"),
+    appVersion: document.getElementById("app-version"),
     drawerActions: Array.from(document.querySelectorAll(".drawer-actions .state-btn")),
     snoozeBar: document.getElementById("snooze-bar"),
     snoozeButtons: Array.from(document.querySelectorAll("#snooze-bar .chip-btn")),
@@ -1213,6 +1215,40 @@
     }
   }
 
+  function renderAppVersion() {
+    if (!els.appVersion) return;
+    const { version, buildTime, buildCommit } = appState.buildInfo || {};
+    let label = "";
+    let tipDetail = "";
+
+    if (buildTime) {
+      const d = new Date(buildTime);
+      if (!Number.isNaN(d.getTime())) {
+        const p2 = (n) => String(n).padStart(2, "0");
+        const dateDot = `${d.getFullYear()}.${p2(d.getMonth() + 1)}.${p2(d.getDate())}`;
+        const dateDash = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+        const hm = `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+        label = `v${dateDot}-${hm}`;
+        tipDetail = buildCommit && buildCommit !== "dev" ? `${dateDash} ${hm} · ${buildCommit}` : `${dateDash} ${hm}`;
+      }
+    }
+
+    if (!label && version) {
+      label = version;
+      tipDetail = version;
+    }
+
+    if (!label) {
+      els.appVersion.classList.add("hidden");
+      return;
+    }
+
+    els.appVersion.textContent = label;
+    els.appVersion.setAttribute("data-tip", t("footer.versionTip", { detail: tipDetail || label }));
+    els.appVersion.classList.remove("hidden");
+    tooltipCtrl.refreshIfActive(els.appVersion);
+  }
+
   /* Data loading */
   async function loadHealth() {
     try {
@@ -1220,6 +1256,14 @@
       const prevDesktop = appState.desktop;
       if (data && typeof data.desktop === "boolean") {
         appState.desktop = Boolean(window.__MM_DESKTOP__ || data.desktop);
+      }
+      if (data) {
+        appState.buildInfo = {
+          version: typeof data.version === "string" ? data.version.trim() : "",
+          buildTime: typeof data.build_time === "string" ? data.build_time.trim() : "",
+          buildCommit: typeof data.build_commit === "string" ? data.build_commit.trim() : "",
+        };
+        renderAppVersion();
       }
       if (appState.desktop && data && typeof data.window_open === "boolean") {
         appState.windowOpen = data.window_open;
@@ -3925,6 +3969,7 @@
     tooltipCtrl.hide(true);
     syncOpenWindowUI();
     syncWindowOpenUI();
+    renderAppVersion();
     renderSyncStatus(appState.sync);
     renderFilterChips();
     renderList();

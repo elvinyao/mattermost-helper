@@ -400,6 +400,9 @@ func TestHealthAndDesktopFlag(t *testing.T) {
 	te := setupTestRouter(t, func(cfg *RouterConfig) {
 		cfg.Env.MMURL = "https://chat.example.com"
 		cfg.DesktopMode = true
+		cfg.Version = "v2026.12.24-10:05 (2991169)"
+		cfg.BuildTime = "2026-12-24T01:05:00Z"
+		cfg.BuildCommit = "2991169"
 	})
 
 	rec := doReq(t, te.handler, http.MethodGet, "/api/health", nil)
@@ -412,6 +415,9 @@ func TestHealthAndDesktopFlag(t *testing.T) {
 	}
 	if body["desktop"] != true {
 		t.Fatalf("expected desktop=true, got %v", body["desktop"])
+	}
+	if body["version"] != "v2026.12.24-10:05 (2991169)" || body["build_time"] != "2026-12-24T01:05:00Z" || body["build_commit"] != "2991169" {
+		t.Fatalf("unexpected build version fields: %+v", body)
 	}
 	if body["window_open"] != false {
 		t.Fatalf("expected window_open=false by default, got %v", body["window_open"])

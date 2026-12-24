@@ -172,3 +172,23 @@ func TestNotificationThrottle_GlobalAndPerUnitCooldown(t *testing.T) {
 		t.Fatal("thread:b should pass once 1.5s global and 5s per-unit windows elapse")
 	}
 }
+
+func TestResolveBuildInfoFormatsDateTimeAndCommit(t *testing.T) {
+	ver, commit, builtAt := resolveBuildInfo("2991169", "2026-12-24T01:05:30Z")
+	if commit != "2991169" || builtAt != "2026-12-24T01:05:30Z" {
+		t.Fatalf("unexpected commit=%q builtAt=%q", commit, builtAt)
+	}
+	if !strings.HasPrefix(ver, "v2026.12.24-") || !strings.HasSuffix(ver, " (2991169)") {
+		t.Fatalf("unexpected formatted version %q", ver)
+	}
+
+	verOnlyTime, commitDev, _ := resolveBuildInfo("dev", "2026-12-24T01:05:00Z")
+	if commitDev != "dev" || strings.Contains(verOnlyTime, "(dev)") || !strings.HasPrefix(verOnlyTime, "v2026.12.24-") {
+		t.Fatalf("unexpected dev-timed version=%q commit=%q", verOnlyTime, commitDev)
+	}
+
+	verCommitOnly, _, _ := resolveBuildInfo("v0.3.0", "not-a-timestamp")
+	if verCommitOnly != "v0.3.0" {
+		t.Fatalf("expected commit fallback v0.3.0, got %q", verCommitOnly)
+	}
+}
