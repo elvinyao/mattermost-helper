@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -309,6 +312,71 @@ func TestDirectoryEndpointFiltering(t *testing.T) {
 		}
 		if ch.TeamName != "eng" || ch.Name == "" || ch.DisplayName == "" {
 			t.Fatalf("incomplete channel metadata in /api/directory: %+v", ch)
+		}
+	}
+}
+
+func TestDirectoryUserAliasesMergeAndMentionContracts(t *testing.T) {
+	te := setupTestRouter(t, func(cfg *RouterConfig) {
+		// Also verify fallback to filepath.Dir(cfg.Settings.Path()) when Env.DataDir is empty.
+		cfg.Env.DataDir = ""
+	})
+	_ = te.db.UpsertUser("u-nts1", "nts03174", "nts03174")
+	_ = te.db.UpsertUser("u-alice", "alice", "Alice Cached")
+
+	dataDir := filepath.Dir(te.settings.Path())
+	aliasContent := "# local employee directory\n" +
+		"nts03174,张三\n" +
+		"@zxd00248,王五\n"
+	if err := os.WriteFile(filepath.Join(dataDir, config.UserAliasesFilename), []byte(aliasContent), 0o600); err != nil {
+		t.Fatalf("write aliases: %v", err)
+	}
+
+	rec := doReq(t, te.handler, http.MethodGet, "/api/directory", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/directory expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Users []directoryUser `json:"users"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal directory: %v", err)
+	}
+	if len(resp.Users) != 3 {
+		t.Fatalf("expected 3 merged users, got %+v", resp.Users)
+	}
+	// Sorted by lowercase username: alice, nts03174 (overridden), zxd00248 (file-only).
+	if resp.Users[0].Username != "alice" || resp.Users[0].DisplayName != "Alice Cached" ||
+		resp.Users[1].Username != "nts03174" || resp.Users[1].ID != "u-nts1" || resp.Users[1].DisplayName != "张三" ||
+		resp.Users[2].Username != "zxd00248" || resp.Users[2].ID != "" || resp.Users[2].DisplayName != "王五" {
+		t.Fatalf("unexpected merged users: %+v", resp.Users)
+	}
+
+	// Frontend mention-resolution contract checks.
+	mdBytes, err := fs.ReadFile(StaticFS, "static/markdown.js")
+	if err != nil {
+		t.Fatalf("read markdown.js: %v", err)
+	}
+	mdSrc := string(mdBytes)
+	for _, want := range []string{`opts.resolveMention`, `span.setAttribute("data-tip", m[0])`} {
+		if !strings.Contains(mdSrc, want) {
+			t.Fatalf("markdown.js missing %q", want)
+		}
+	}
+
+	appBytes, err := fs.ReadFile(StaticFS, "static/app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	appSrc := string(appBytes)
+	for _, want := range []string{
+		`resolveMention: resolveMentionName`,
+		`formatPreviewMentions(item.preview || "")`,
+		`userNameMap`,
+		`loadDirectory();`,
+	} {
+		if !strings.Contains(appSrc, want) {
+			t.Fatalf("app.js missing %q", want)
 		}
 	}
 }

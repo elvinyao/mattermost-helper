@@ -14,8 +14,10 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1641,28 +1643,60 @@ func NewRouter(cfg RouterConfig) (*gin.Engine, *Broadcaster, error) {
 		})
 	})
 
-	// Cached users & public/private channels for Settings autocomplete
+	// Cached users (+ optional local data/user_aliases.txt overrides) & channels for mention display and Settings autocomplete
 	api.GET("/directory", func(c *gin.Context) {
 		users, uErr := cfg.DB.ListUsers()
 		if uErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"detail": uErr.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": safeErrMsg(uErr)})
 			return
 		}
 		channels, chErr := cfg.DB.ListChannels()
 		if chErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"detail": chErr.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"detail": safeErrMsg(chErr)})
 			return
 		}
 
 		dirUsers := make([]directoryUser, 0, len(users))
+		idxByUser := make(map[string]int, len(users))
 		for _, u := range users {
-			if strings.TrimSpace(u.Username) == "" {
+			uname := strings.TrimSpace(u.Username)
+			if uname == "" {
 				continue
 			}
+			key := strings.ToLower(uname)
+			idxByUser[key] = len(dirUsers)
 			dirUsers = append(dirUsers, directoryUser{
 				ID:          u.ID,
-				Username:    u.Username,
+				Username:    uname,
 				DisplayName: u.DisplayName,
+			})
+		}
+
+		aliasDir := strings.TrimSpace(cfg.Env.DataDir)
+		if aliasDir == "" && cfg.Settings != nil {
+			aliasDir = filepath.Dir(cfg.Settings.Path())
+		}
+		if aliases, aErr := config.LoadUserAliases(aliasDir); aErr != nil {
+			log.Printf("[WARN] web: load %s failed: %s", config.UserAliasesFilename, safeErrMsg(aErr))
+		} else if len(aliases) > 0 {
+			for uname, display := range aliases {
+				if idx, exists := idxByUser[uname]; exists {
+					dirUsers[idx].DisplayName = display
+				} else {
+					idxByUser[uname] = len(dirUsers)
+					dirUsers = append(dirUsers, directoryUser{
+						Username:    uname,
+						DisplayName: display,
+					})
+				}
+			}
+			sort.Slice(dirUsers, func(i, j int) bool {
+				li := strings.ToLower(dirUsers[i].Username)
+				lj := strings.ToLower(dirUsers[j].Username)
+				if li != lj {
+					return li < lj
+				}
+				return dirUsers[i].ID < dirUsers[j].ID
 			})
 		}
 

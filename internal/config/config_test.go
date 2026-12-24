@@ -600,3 +600,42 @@ func TestConfigEdgeCasesAndConcurrency(t *testing.T) {
 		<-done
 	}
 }
+
+func TestLoadUserAliases(t *testing.T) {
+	// Blank dir or missing file returns empty map without error.
+	if m, err := LoadUserAliases(""); err != nil || len(m) != 0 {
+		t.Fatalf("empty dir: m=%v err=%v", m, err)
+	}
+	dir := t.TempDir()
+	if m, err := LoadUserAliases(dir); err != nil || len(m) != 0 {
+		t.Fatalf("missing file: m=%v err=%v", m, err)
+	}
+
+	content := "\uFEFF# User ID to display name mappings\r\n" +
+		"\r\n" +
+		"nts03174,张三\r\n" +
+		"@NTS03984，李四\n" +
+		"zxd00248\t王五\n" +
+		"\"zxd00475\",\"田中 太郎\"\n" +
+		"nts03174,张三(覆盖)\n" +
+		"malformed_no_delimiter\n" +
+		",missing_user\n" +
+		"missing_name,\n"
+	if err := os.WriteFile(filepath.Join(dir, UserAliasesFilename), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := LoadUserAliases(dir)
+	if err != nil {
+		t.Fatalf("LoadUserAliases failed: %v", err)
+	}
+	want := map[string]string{
+		"nts03174": "张三(覆盖)",
+		"nts03984": "李四",
+		"zxd00248": "王五",
+		"zxd00475": "田中 太郎",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LoadUserAliases mismatch:\ngot:  %#v\nwant: %#v", got, want)
+	}
+}

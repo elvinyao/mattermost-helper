@@ -144,6 +144,8 @@
     lastUndo: null,
     settings: null,
     directory: { users: [], channels: [] },
+    userNameMap: new Map(),
+    lastDirectoryAt: 0,
     connection: { mm_url: "", has_token: false, token_hint: "", verify_ssl: true, source: "none" },
     connClearToken: false,
     localeBootSynced: false,
@@ -1116,7 +1118,7 @@
 
       const preview = document.createElement("div");
       preview.className = "row-preview";
-      preview.textContent = item.preview || "";
+      preview.textContent = formatPreviewMentions(item.preview || "");
 
       main.appendChild(top);
       main.appendChild(preview);
@@ -1308,6 +1310,9 @@
     clearTimeout(appState.refreshTimer);
     appState.refreshTimer = setTimeout(() => {
       loadItems();
+      if (Date.now() - appState.lastDirectoryAt > 30000) {
+        loadDirectory();
+      }
     }, 140);
   }
 
@@ -2163,6 +2168,7 @@
     const focalId = appState.openFocalPostId || item.latest_post_id || item.root_id || "";
     const mdOpts = {
       onOpenLink: appState.desktop ? (href) => openUrl(href) : null,
+      resolveMention: resolveMentionName,
       copyLabel: t("markdown.copy"),
       copiedLabel: t("markdown.copied"),
       copyTip: t("markdown.copyTip"),
@@ -3152,18 +3158,67 @@
     return appState.connection;
   }
 
+  const PREVIEW_MENTION_RE = /@(all|channel|here|[A-Za-z0-9][A-Za-z0-9._-]{0,63})(?![A-Za-z0-9._-])/g;
+
+  function resolveMentionName(username) {
+    if (!username) return "";
+    const key = String(username).trim().toLowerCase();
+    if (!key) return "";
+    return appState.userNameMap.get(key) || "";
+  }
+
+  function formatPreviewMentions(text) {
+    if (!text || appState.userNameMap.size === 0 || !text.includes("@")) {
+      return text || "";
+    }
+    return text.replace(PREVIEW_MENTION_RE, (match, rawUser, offset, full) => {
+      if (offset > 0 && /[A-Za-z0-9._%+-]/.test(full[offset - 1])) {
+        return match;
+      }
+      const tok = rawUser.toLowerCase();
+      if (tok === "all" || tok === "channel" || tok === "here") {
+        return match;
+      }
+      const name = appState.userNameMap.get(tok);
+      return name ? `@${name}` : match;
+    });
+  }
+
+  function mapsEqual(a, b) {
+    if (a.size !== b.size) return false;
+    for (const [k, v] of a) {
+      if (b.get(k) !== v) return false;
+    }
+    return true;
+  }
+
   async function loadDirectory() {
+    appState.lastDirectoryAt = Date.now();
     try {
       const data = await api("/api/directory");
       appState.directory = {
         users: Array.isArray(data && data.users) ? data.users : [],
         channels: Array.isArray(data && data.channels) ? data.channels : [],
       };
+      const nextMap = new Map();
+      for (const u of appState.directory.users) {
+        const uname = String((u && u.username) || "").trim().toLowerCase();
+        const dname = String((u && u.display_name) || "").trim();
+        if (uname && dname && dname.toLowerCase() !== uname) {
+          nextMap.set(uname, dname);
+        }
+      }
+      const changed = !mapsEqual(appState.userNameMap, nextMap);
+      appState.userNameMap = nextMap;
       for (const box of Object.values(chipBoxes)) {
         box.refreshAutocomplete();
       }
+      if (changed) {
+        if (appState.items.length > 0) renderList();
+        if (appState.openItem) renderDrawerMessages();
+      }
     } catch {
-      appState.directory = { users: [], channels: [] };
+      // keep existing directory & userNameMap on transient error
     }
   }
 
@@ -3376,7 +3431,7 @@
     try {
       const res = await api("/api/sync", { method: "POST" });
       if (res.sync) renderSyncStatus(res.sync);
-      await loadItems();
+      await Promise.all([loadItems(), loadDirectory()]);
     } catch (err) {
       showToast(err.message);
     } finally {
@@ -3998,6 +4053,7 @@
   renderFilterChips();
   renderSyncStatus(appState.sync);
   loadHealth();
+  loadDirectory();
   loadSettings().catch(() => {});
   loadItems();
   connectEvents();

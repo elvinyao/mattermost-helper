@@ -75,8 +75,10 @@ Supported actions: `task`, `done`, `waiting`, `snooze`, `reply`, `fyi`, `ignore`
 - `--demo` — run offline with realistic multilingual sample data (zero network requests)
 - `--host` — bind host (overrides `MM_HOST`, default `127.0.0.1`)
 - `--port` — bind port (overrides `MM_PORT`, default `8787`; desktop mode uses an ephemeral local port unless explicitly set)
-- `--data-dir` — directory for `mm_helper.db`, `settings.json`, `connection.json`, and `error.log` (overrides `MM_DATA_DIR`)
+- `--data-dir` — directory for `mm_helper.db`, `settings.json`, `connection.json`, `error.log`, and optional `user_aliases.txt` (overrides `MM_DATA_DIR`)
 - `--headless` — disable desktop window in `desktop`-tagged builds and serve HTTP only
+
+Optional local `@mention` name mapping (zero extra Mattermost API calls): create `<data_dir>/user_aliases.txt` (UTF-8, one `username,Display Name` per line, e.g. `nts03174,张三`; supports `,`, `，`, or tab delimiters and `#` comments). Entries merge with and override locally cached SQLite user display names so `@nts03174` renders as `@张三` (hovering shows `@nts03174`) in both the Detail Drawer and the left item preview; unmatched IDs stay `@id`.
 
 Warnings, errors, and panics are written lazily (with secrets redacted) to `<data_dir>/error.log` (`0600`, rotates to `error.log.1` at 5 MB).
 

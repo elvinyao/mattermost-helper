@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,11 +25,14 @@ const (
 	DefaultInitialLookbackHours = 72
 	DefaultDoneRetentionDays    = 30
 
+	UserAliasesFilename = "user_aliases.txt"
+
 	maxWaitingTimeoutHrs    = 24 * 90 // 2160
 	maxFYIAutoArchiveDays   = 365
 	maxSnoozeHrs            = 24 * 30 // 720
 	maxInitialLookbackHours = 720
 	maxDoneRetentionDays    = 3650
+	maxUserAliasesBytes     = 2 << 20 // 2 MiB
 )
 
 var (
@@ -894,4 +898,69 @@ func writeFileAtomic(dir, targetPath, prefix string, payload []byte, perm os.Fil
 	}
 	cleanup = false
 	return nil
+}
+
+func trimOptionalQuotes(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func splitAliasLine(line string) (string, string, bool) {
+	for i, r := range line {
+		if r == ',' || r == '，' || r == '\t' {
+			return line[:i], line[i+len(string(r)):], true
+		}
+	}
+	return "", "", false
+}
+
+// LoadUserAliases reads optional 2-column username->name mappings from <dataDir>/user_aliases.txt
+// (format: "nts03174,张三" per line; supports comma, full-width comma, or tab delimiters,
+// optional leading "@", and "#" comments). Returns an empty map if the file does not exist.
+func LoadUserAliases(dataDir string) (map[string]string, error) {
+	out := make(map[string]string)
+	trimmedDir := strings.TrimSpace(dataDir)
+	if trimmedDir == "" {
+		return out, nil
+	}
+	aliasPath := filepath.Join(filepath.Clean(trimmedDir), UserAliasesFilename)
+	f, err := os.Open(aliasPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return out, err
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(io.LimitReader(f, maxUserAliasesBytes))
+	firstLine := true
+	for scanner.Scan() {
+		line := scanner.Text()
+		if firstLine {
+			line = strings.TrimPrefix(line, "\uFEFF")
+			firstLine = false
+		}
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		rawUser, rawName, ok := splitAliasLine(line)
+		if !ok {
+			continue
+		}
+		uname := strings.ToLower(strings.TrimLeft(trimOptionalQuotes(rawUser), "@"))
+		display := trimOptionalQuotes(rawName)
+		if uname == "" || display == "" {
+			continue
+		}
+		out[uname] = display
+	}
+	if err := scanner.Err(); err != nil {
+		return out, err
+	}
+	return out, nil
 }

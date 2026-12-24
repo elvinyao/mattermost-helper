@@ -503,7 +503,16 @@
           const tok = m[1].toLowerCase();
           const isBroadcast = tok === "all" || tok === "channel" || tok === "here";
           span.className = "md-mention" + (isBroadcast ? " md-mention-broadcast" : "");
-          span.textContent = m[0];
+          const resolved =
+            !isBroadcast && opts && typeof opts.resolveMention === "function"
+              ? String(opts.resolveMention(m[1]) || "").trim()
+              : "";
+          if (resolved) {
+            span.textContent = `@${resolved}`;
+            span.setAttribute("data-tip", m[0]);
+          } else {
+            span.textContent = m[0];
+          }
           frag.appendChild(span);
           i += m[0].length;
           continue;
